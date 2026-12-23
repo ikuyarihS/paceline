@@ -1,0 +1,22 @@
+{
+  "poll_secs": 5,
+  "budget_pct": 0.5,
+  "total_mb": 32704,
+  "ts": 1797763669,
+  "threshold_mb": 16352,
+  "cost_pct": 0.012,
+  "paused_by_learner": false,
+  "standby_min_mb": 1024,
+  "standby_mb": 5210,
+  "helper_status": {
+    "manual": 2,
+    "auto": 35,
+    "last_ts": 1797762171,
+    "last_ok": true,
+    "last_error": "",
+    "purges": 37,
+    "ram_mb": 5.6
+  },
+  "helper": true,
+  "free_mb": 3870
+}

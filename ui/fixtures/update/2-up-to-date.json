@@ -1,0 +1,13 @@
+{
+    "state":  {
+                  "current":  "0.2.0",
+                  "last_check":  1797763371,
+                  "previous":  "0.1.0"
+              },
+    "status":  {
+                   "notes":  "",
+                   "version":  "0.2.0",
+                   "ts":  1797763371,
+                   "state":  "up_to_date"
+               }
+}

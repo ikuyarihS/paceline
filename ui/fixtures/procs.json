@@ -1,0 +1,1127 @@
+{
+  "ts": 1797821008.814,
+  "secs": 3.013,
+  "total_pct": 96.28,
+  "cores": 16,
+  "core_pct": [
+    97.4,
+    96.9,
+    94.3,
+    96.9,
+    94.3,
+    93.3,
+    98.4,
+    98.4,
+    96.4,
+    95.3,
+    99,
+    96.4,
+    95.9,
+    99,
+    95.9,
+    92.7
+  ],
+  "other_cores": 5.296,
+  "groups": [
+    {
+      "name": "MsMpEng.exe",
+      "path": null,
+      "path_why": "Path unknown: a protected Windows process (Windows lets no program look inside it)",
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 3.947,
+      "ram_mb": 1442.7
+    },
+    {
+      "name": "dwm.exe",
+      "path": null,
+      "priority": "High",
+      "cat": "system",
+      "count": 1,
+      "cores": 0.685,
+      "ram_mb": 190.7
+    },
+    {
+      "name": "node.exe",
+      "path": "C:\\Program Files\\nodejs\\node.exe",
+      "priority": "Mixed: Low, Normal, Below normal",
+      "cat": "jobs",
+      "count": 49,
+      "cores": 0.586,
+      "ram_mb": 2232.2
+    },
+    {
+      "name": "python.exe",
+      "path": null,
+      "path_why": "Path unknown: Windows denied Paceline a look (the program runs as administrator or as another user)",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 3,
+      "cores": 1.214,
+      "ram_mb": 2210.4
+    },
+    {
+      "name": "System",
+      "path": null,
+      "priority": "Normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0.487,
+      "ram_mb": 0
+    },
+    {
+      "name": "msedge.exe",
+      "path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 11,
+      "cores": 0.462,
+      "ram_mb": 212.6
+    },
+    {
+      "name": "remoting_desktop.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.358,
+      "ram_mb": 14.2
+    },
+    {
+      "name": "steamwebhelper.exe",
+      "path": "C:\\Program Files (x86)\\Steam\\bin\\cef\\cef.win64\\steamwebhelper.exe",
+      "priority": "Mixed: Normal, Above normal, Low",
+      "cat": "apps",
+      "count": 7,
+      "cores": 0.337,
+      "ram_mb": 467.1
+    },
+    {
+      "name": "remoting_host.exe",
+      "path": "C:\\Program Files (x86)\\Google\\Chrome Remote Desktop\\152.0.7977.9\\remoting_host.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0.275,
+      "ram_mb": 237
+    },
+    {
+      "name": "claude.exe",
+      "path": "C:\\Program Files\\WindowsApps\\Claude_19.39161.4.0_x64__pzs8sxrjxfjjc\\app\\claude.exe",
+      "priority": "Mixed: Normal, Above normal, Low",
+      "cat": "jobs",
+      "count": 19,
+      "cores": 0.27,
+      "ram_mb": 1598.4
+    },
+    {
+      "name": "Taskmgr.exe",
+      "path": "C:\\Windows\\System32\\Taskmgr.exe",
+      "priority": "Normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0.207,
+      "ram_mb": 258.6
+    },
+    {
+      "name": "brave.exe",
+      "path": "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+      "priority": "Mixed: Normal, Above normal, Low",
+      "cat": "apps",
+      "count": 29,
+      "cores": 0.197,
+      "ram_mb": 2907.3
+    },
+    {
+      "name": "WmiPrvSE.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "system",
+      "count": 4,
+      "cores": 0.176,
+      "ram_mb": 133.9
+    },
+    {
+      "name": "powershell.exe",
+      "path": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      "priority": "Mixed: Below normal, Low, Normal",
+      "cat": "jobs",
+      "count": 6,
+      "cores": 0.166,
+      "ram_mb": 403.9
+    },
+    {
+      "name": "svchost.exe",
+      "path": null,
+      "priority": "Mixed: Normal, Above normal, Low",
+      "cat": "system",
+      "count": 86,
+      "cores": 0.13,
+      "ram_mb": 604.6
+    },
+    {
+      "name": "csrss.exe",
+      "path": null,
+      "priority": "High",
+      "cat": "system",
+      "count": 2,
+      "cores": 0.099,
+      "ram_mb": 3.7
+    },
+    {
+      "name": "CefSharp.BrowserSubprocess.exe",
+      "path": "C:\\Program Files (x86)\\Razer\\Razer Services\\Razer Central\\CefSharp.BrowserSubprocess.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 5,
+      "cores": 0.088,
+      "ram_mb": 82.4
+    },
+    {
+      "name": "RazerCortex.exe",
+      "path": "C:\\Program Files (x86)\\Razer\\Razer Cortex\\RazerCortex.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.073,
+      "ram_mb": 73.4
+    },
+    {
+      "name": "explorer.exe",
+      "path": "C:\\Windows\\explorer.exe",
+      "priority": "Normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0.047,
+      "ram_mb": 161.4
+    },
+    {
+      "name": "GameManagerService3.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.047,
+      "ram_mb": 105
+    },
+    {
+      "name": "conhost.exe",
+      "path": "C:\\Windows\\System32\\conhost.exe",
+      "priority": "Mixed: Below normal, Low, Normal",
+      "cat": "system",
+      "count": 57,
+      "cores": 0.026,
+      "ram_mb": 51.6
+    },
+    {
+      "name": "PacelineApp.exe",
+      "path": "C:\\Apps\\Paceline\\PacelineApp.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0.026,
+      "ram_mb": 118
+    },
+    {
+      "name": "Discord.exe",
+      "path": "C:\\Users\\me\\AppData\\Local\\Discord\\app-1.0.9275\\Discord.exe",
+      "priority": "Mixed: Normal, Above normal",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0.021,
+      "ram_mb": 581.7
+    },
+    {
+      "name": "FanCurveApp.exe",
+      "path": "C:\\Program Files (x86)\\auto-fan-curve\\FanCurveApp.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.021,
+      "ram_mb": 152.6
+    },
+    {
+      "name": "bash.exe",
+      "path": "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+      "priority": "Mixed: Low, Normal",
+      "cat": "jobs",
+      "count": 22,
+      "cores": 0.021,
+      "ram_mb": 34.8
+    },
+    {
+      "name": "lsass.exe",
+      "path": null,
+      "priority": "Above normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0.021,
+      "ram_mb": 14.9
+    },
+    {
+      "name": "wenativehost.exe",
+      "path": "C:\\Program Files\\Softdeluxe\\Free Download Manager\\wenativehost.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0.021,
+      "ram_mb": 6.7
+    },
+    {
+      "name": "git.exe",
+      "path": "C:\\Program Files\\Git\\mingw64\\bin\\git.exe",
+      "priority": "Low",
+      "cat": "jobs",
+      "count": 7,
+      "cores": 0.021,
+      "ram_mb": 5.2
+    },
+    {
+      "name": "taskhostw.exe",
+      "path": "C:\\Windows\\System32\\taskhostw.exe",
+      "priority": "Mixed: Low, Normal",
+      "cat": "system",
+      "count": 2,
+      "cores": 0.016,
+      "ram_mb": 8
+    },
+    {
+      "name": "RazerAppEngine.exe",
+      "path": "C:\\Program Files\\Razer\\RazerAppEngine\\app-4.0.896\\RazerAppEngine.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 10,
+      "cores": 0.01,
+      "ram_mb": 309.5
+    },
+    {
+      "name": "llama-server.exe",
+      "path": "C:\\Apps\\llama\\llama-server.exe",
+      "priority": "Low",
+      "cat": "jobs",
+      "count": 3,
+      "cores": 0.01,
+      "ram_mb": 61.4
+    },
+    {
+      "name": "GCC.exe",
+      "path": "C:\\Program Files\\GIGABYTE\\Control Center\\GCC.exe",
+      "priority": "Below normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.005,
+      "ram_mb": 211
+    },
+    {
+      "name": "mongod.exe",
+      "path": "C:\\Apps\\mongodb\\bin\\mongod.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.005,
+      "ram_mb": 210.7
+    },
+    {
+      "name": "Razer Central.exe",
+      "path": "C:\\Program Files (x86)\\Razer\\Razer Services\\Razer Central\\Razer Central.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.005,
+      "ram_mb": 57.8
+    },
+    {
+      "name": "Intelligent standby list cleaner ISLC.exe",
+      "path": "C:\\Program Files\\ISLC\\Intelligent standby list cleaner ISLC.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.005,
+      "ram_mb": 16.8
+    },
+    {
+      "name": "paceline-engine.exe",
+      "path": "C:\\Apps\\Paceline\\app\\0.1.0\\paceline-engine.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0.005,
+      "ram_mb": 8.8
+    },
+    {
+      "name": "services.exe",
+      "path": null,
+      "priority": "Above normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0.005,
+      "ram_mb": 6.5
+    },
+    {
+      "name": "ctfmon.exe",
+      "path": "C:\\Windows\\System32\\ctfmon.exe",
+      "priority": "High",
+      "cat": "system",
+      "count": 1,
+      "cores": 0.005,
+      "ram_mb": 6.3
+    },
+    {
+      "name": "UniKeyNT.exe",
+      "path": "C:\\Apps\\UniKey\\UniKeyNT.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.005,
+      "ram_mb": 1.5
+    },
+    {
+      "name": "paceline-recbox.exe",
+      "path": "C:\\Apps\\Paceline\\paceline-recbox.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.005,
+      "ram_mb": 0.9
+    },
+    {
+      "name": "NVDisplay.Container.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0,
+      "ram_mb": 183.4
+    },
+    {
+      "name": "fdm.exe",
+      "path": "C:\\Program Files\\Softdeluxe\\Free Download Manager\\fdm.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 179
+    },
+    {
+      "name": "VBCSCompiler.exe",
+      "path": "C:\\Program Files\\dotnet\\sdk\\11.0.101\\Roslyn\\bincore\\VBCSCompiler.exe",
+      "priority": "Low",
+      "cat": "jobs",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 164.6
+    },
+    {
+      "name": "Secure System",
+      "path": null,
+      "priority": "Normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 125.7
+    },
+    {
+      "name": "msedgewebview2.exe",
+      "path": "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\159.0.4402.72\\msedgewebview2.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0,
+      "ram_mb": 117.3
+    },
+    {
+      "name": "jellyfin.exe",
+      "path": "C:\\Program Files\\Jellyfin\\Server\\jellyfin.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 114.2
+    },
+    {
+      "name": "tailscaled.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0,
+      "ram_mb": 111.7
+    },
+    {
+      "name": "MSBuild.exe",
+      "path": "C:\\Program Files\\dotnet\\sdk\\11.0.101\\MSBuild.exe",
+      "priority": "Low",
+      "cat": "jobs",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 92.9
+    },
+    {
+      "name": "TextInputHost.exe",
+      "path": "C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\TextInputHost.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 81.6
+    },
+    {
+      "name": "CompactGUI.exe",
+      "path": "C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Packages\\IridiumIO.CompactGUI_Microsoft.Winget.Source_8wekyb3d8bbwe\\CompactGUI.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 73.4
+    },
+    {
+      "name": "nvcontainer.exe",
+      "path": null,
+      "priority": "Mixed: Normal, Low",
+      "cat": "apps",
+      "count": 3,
+      "cores": 0,
+      "ram_mb": 73
+    },
+    {
+      "name": "StartMenuExperienceHost.exe",
+      "path": "C:\\Windows\\SystemApps\\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\\StartMenuExperienceHost.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 65.2
+    },
+    {
+      "name": "steam.exe",
+      "path": "C:\\Program Files (x86)\\Steam\\steam.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 56.8
+    },
+    {
+      "name": "SearchHost.exe",
+      "path": "C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\SearchHost.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 42
+    },
+    {
+      "name": "cmd.exe",
+      "path": "C:\\Windows\\System32\\cmd.exe",
+      "priority": "Mixed: Normal, Low",
+      "cat": "jobs",
+      "count": 11,
+      "cores": 0,
+      "ram_mb": 31.4
+    },
+    {
+      "name": "OfficeClickToRun.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 30.8
+    },
+    {
+      "name": "RuntimeBroker.exe",
+      "path": "C:\\Windows\\System32\\RuntimeBroker.exe",
+      "priority": "Mixed: Low, Normal",
+      "cat": "system",
+      "count": 7,
+      "cores": 0,
+      "ram_mb": 30.5
+    },
+    {
+      "name": "SearchIndexer.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 25.7
+    },
+    {
+      "name": "RazerCentralService.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 21.7
+    },
+    {
+      "name": "ApplicationFrameHost.exe",
+      "path": "C:\\Windows\\System32\\ApplicationFrameHost.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 18.5
+    },
+    {
+      "name": "backgroundTaskHost.exe",
+      "path": "C:\\Windows\\System32\\backgroundTaskHost.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 17.8
+    },
+    {
+      "name": "EasyTuneEngineService.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 17.6
+    },
+    {
+      "name": "TabTip.exe",
+      "path": "C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe",
+      "priority": "High",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 15.5
+    },
+    {
+      "name": "CrossDeviceResume.exe",
+      "path": "C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\CrossDeviceResume.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 15.1
+    },
+    {
+      "name": "tailscale-ipn.exe",
+      "path": "C:\\Program Files\\Tailscale\\tailscale-ipn.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 14.6
+    },
+    {
+      "name": "ShellHost.exe",
+      "path": "C:\\Windows\\System32\\ShellHost.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 13.8
+    },
+    {
+      "name": "MpDefenderCoreService.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 10.6
+    },
+    {
+      "name": "vmms.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 9.7
+    },
+    {
+      "name": "RtkAudUService64.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0,
+      "ram_mb": 9.6
+    },
+    {
+      "name": "AorusLcdService.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 8.6
+    },
+    {
+      "name": "SecurityHealthService.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 8.5
+    },
+    {
+      "name": "Jellyfin.Windows.Tray.exe",
+      "path": "C:\\Program Files\\Jellyfin\\Server\\jellyfin-windows-tray\\Jellyfin.Windows.Tray.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 8.2
+    },
+    {
+      "name": "AppActions.exe",
+      "path": "C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\AppActions.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 8.1
+    },
+    {
+      "name": "steamservice.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 7.4
+    },
+    {
+      "name": "audiodg.exe",
+      "path": "C:\\Windows\\System32\\audiodg.exe",
+      "priority": "Normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 7.2
+    },
+    {
+      "name": "spoolsv.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 7
+    },
+    {
+      "name": "cowork-svc.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 6.6
+    },
+    {
+      "name": "fontdrvhost.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "system",
+      "count": 2,
+      "cores": 0,
+      "ram_mb": 6.5
+    },
+    {
+      "name": "sihost.exe",
+      "path": "C:\\Windows\\System32\\sihost.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 6.4
+    },
+    {
+      "name": "dasHost.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0,
+      "ram_mb": 5.5
+    },
+    {
+      "name": "DiscordSystemHelper.exe",
+      "path": "C:\\Users\\me\\AppData\\Local\\Discord\\app-1.0.9275\\modules\\discord_utils-1\\discord_utils\\DiscordSystemHelper.exe",
+      "priority": "High",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0,
+      "ram_mb": 4.9
+    },
+    {
+      "name": "wslservice.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 4.4
+    },
+    {
+      "name": "wscript.exe",
+      "path": "C:\\Windows\\System32\\wscript.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 2,
+      "cores": 0,
+      "ram_mb": 4.4
+    },
+    {
+      "name": "SearchProtocolHost.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0,
+      "ram_mb": 4.1
+    },
+    {
+      "name": "atieclxx.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 4
+    },
+    {
+      "name": "GBT_DL_LIB.exe",
+      "path": "C:\\Program Files\\WindowsApps\\65d483df-b37e-4fcf-94de-8b795233db63_25.1.23.0_x64__1mmjbktjj1mkp\\GBT_DL_LIB.exe",
+      "priority": "Below normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 4
+    },
+    {
+      "name": "NisSrv.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 3.8
+    },
+    {
+      "name": "CorsairDeviceControlService.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 3.7
+    },
+    {
+      "name": "AggregatorHost.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 3.6
+    },
+    {
+      "name": "atiesrxx.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 2.9
+    },
+    {
+      "name": "Registry",
+      "path": null,
+      "priority": "Normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 2.9
+    },
+    {
+      "name": "AppleMobileDeviceService.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 2.7
+    },
+    {
+      "name": "razer_elevation_service.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 2.4
+    },
+    {
+      "name": "GigabyteUpdateService.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 2.1
+    },
+    {
+      "name": "WUDFHost.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.9
+    },
+    {
+      "name": "WmiApSrv.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.8
+    },
+    {
+      "name": "smartscreen.exe",
+      "path": "C:\\Windows\\System32\\smartscreen.exe",
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.8
+    },
+    {
+      "name": "SecurityHealthSystray.exe",
+      "path": "C:\\Windows\\System32\\SecurityHealthSystray.exe",
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.7
+    },
+    {
+      "name": "sshd.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.7
+    },
+    {
+      "name": "winlogon.exe",
+      "path": null,
+      "priority": "High",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.7
+    },
+    {
+      "name": "vmcompute.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.6
+    },
+    {
+      "name": "amdfendrsr.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.4
+    },
+    {
+      "name": "RtkBtManServ.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.3
+    },
+    {
+      "name": "wininit.exe",
+      "path": null,
+      "priority": "High",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.2
+    },
+    {
+      "name": "AmdPpkgSvc.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.1
+    },
+    {
+      "name": "RzEngineMon.exe",
+      "path": "C:\\Program Files\\Razer\\RazerAppEngine\\app-4.0.896\\CommonDLL\\RzEngineMon.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1.1
+    },
+    {
+      "name": "CortexLauncherService.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1
+    },
+    {
+      "name": "crashpad_handler.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 1
+    },
+    {
+      "name": "DefenderAiPlatformHost.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.9
+    },
+    {
+      "name": "paceline-fans.exe",
+      "path": "C:\\Apps\\Paceline\\paceline-fans.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.9
+    },
+    {
+      "name": "NgcIso.exe",
+      "path": null,
+      "priority": "High",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.9
+    },
+    {
+      "name": "DefenderSessionHelper.exe",
+      "path": "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\4.18.26110.10-0\\DefenderSessionHelper.exe",
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.8
+    },
+    {
+      "name": "sleep.exe",
+      "path": "C:\\Program Files\\Git\\usr\\bin\\sleep.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.8
+    },
+    {
+      "name": "LsaIso.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.7
+    },
+    {
+      "name": "paceline.exe",
+      "path": "C:\\Apps\\Paceline\\paceline.exe",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.7
+    },
+    {
+      "name": "BraveCrashHandler.exe",
+      "path": null,
+      "priority": "Below normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.5
+    },
+    {
+      "name": "BraveCrashHandler64.exe",
+      "path": null,
+      "priority": "Below normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.3
+    },
+    {
+      "name": "smss.exe",
+      "path": null,
+      "priority": "High",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.3
+    },
+    {
+      "name": "helperservice.exe",
+      "path": null,
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.2
+    },
+    {
+      "name": "LockApp.exe",
+      "path": "C:\\Windows\\SystemApps\\Microsoft.LockApp_cw5n1h2txyewy\\LockApp.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.1
+    },
+    {
+      "name": "ShellExperienceHost.exe",
+      "path": "C:\\Windows\\SystemApps\\ShellExperienceHost_cw5n1h2txyewy\\ShellExperienceHost.exe",
+      "priority": "Low",
+      "cat": "system",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.1
+    },
+    {
+      "name": "RtkUWP.exe",
+      "path": "C:\\Program Files\\WindowsApps\\RealtekSemiconductorCorp.RealtekAudioControl_1.53.385.0_x64__dt26b99r8h8gj\\RtkUWP.exe",
+      "priority": "Low",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0,
+      "ram_mb": 0.1
+    }
+  ]
+}

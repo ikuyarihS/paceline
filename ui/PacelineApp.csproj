@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Paceline's desktop app: window, tray, Start with Windows. It shows the running engine's data
+       (http://127.0.0.1:47610/api/status) and starts the engine when it is not running. Modelled on
+       auto-fan-curve's FanCurveApp (code-only WPF window, WinForms tray icon, single instance). -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>PacelineApp</AssemblyName>
+    <RootNamespace>PacelineApp</RootNamespace>
+    <Version>0.1.0</Version>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- memory (MainWindow.cs TrimMemory): no background GC thread and its extra heap for a mostly idle tray app -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- no folder of the build PC in the exe (the .pdb path) -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <PathMap>$(MSBuildProjectDirectory)=/ui</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="fixtures\**" CopyToOutputDirectory="PreserveNewest" />
+    <!-- the plugin manifests (repo plugins/): built in (Plugins.cs), and next to the exe in plugins\ -->
+    <EmbeddedResource Include="..\plugins\*.json" LogicalName="plugins/%(Filename)%(Extension)" />
+    <None Include="..\plugins\*.json" Link="plugins\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

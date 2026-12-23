@@ -1,0 +1,132 @@
+{
+    "best_cores":  "fast cores",
+    "best_cpu_set":  "PCORE",
+    "goals":  [
+                  {
+                      "did":  "Calmed 3 busy background apps in the last hour, each undone when it settled or came to the front.",
+                      "key":  "smooth",
+                      "name":  "Keep the app in front smooth",
+                      "on":  true
+                  },
+                  {
+                      "did":  "Placed 5 apps on the right cores in the last hour.",
+                      "key":  "cores",
+                      "name":  "Use cores efficiently",
+                      "on":  true
+                  },
+                  {
+                      "did":  "Applied your rules to 2 apps in the last hour.",
+                      "key":  "prioritize",
+                      "name":  "Prioritize my games and listed apps",
+                      "on":  true
+                  }
+              ],
+    "hybrid":  true,
+    "rules":  [
+                  {
+                      "added":  "2026-12-21",
+                      "cpu_set":  "PCORE",
+                      "from":  "app",
+                      "gets":  [
+                                   "High priority",
+                                   "fast cores",
+                                   "never slowed"
+                               ],
+                      "kind":  "always",
+                      "last_applied":  1797763251,
+                      "name":  "valorant.exe",
+                      "never_slowed":  true,
+                      "priority":  "high",
+                      "running":  true
+                  },
+                  {
+                      "added":  "2026-12-21",
+                      "cpu_set":  "PCORE",
+                      "from":  "app",
+                      "gets":  [
+                                   "High priority",
+                                   "fast cores",
+                                   "never slowed"
+                               ],
+                      "kind":  "always",
+                      "last_applied":  1797760721,
+                      "name":  "EpicGamesLauncher.exe",
+                      "never_slowed":  true,
+                      "priority":  "high",
+                      "running":  true
+                  },
+                  {
+                      "added":  "2026-12-20",
+                      "cpu_set":  "LIST:0,1,2,3,4,5,6,7",
+                      "from":  "imported",
+                      "gets":  [
+                                   "High priority",
+                                   "cores 0,1,2,3,4,5,6,7"
+                               ],
+                      "kind":  "custom",
+                      "last_applied":  1797673671,
+                      "name":  "cs2.exe",
+                      "never_slowed":  false,
+                      "priority":  "high",
+                      "running":  false
+                  },
+                  {
+                      "added":  "2026-12-20",
+                      "cpu_set":  null,
+                      "from":  "imported",
+                      "gets":  [
+                                   "Below normal priority"
+                               ],
+                      "kind":  "custom",
+                      "last_applied":  null,
+                      "name":  "steamwebhelper.exe",
+                      "never_slowed":  false,
+                      "priority":  "below_normal",
+                      "running":  false
+                  },
+                  {
+                      "added":  "2026-12-19",
+                      "cpu_set":  null,
+                      "from":  "app",
+                      "gets":  [
+                                   "no rule changes it",
+                                   "never slowed"
+                               ],
+                      "kind":  "never",
+                      "last_applied":  null,
+                      "name":  "obs64.exe",
+                      "never_slowed":  true,
+                      "priority":  null,
+                      "running":  true
+                  }
+              ],
+    "running":  [
+                    "Discord.exe",
+                    "EpicGamesLauncher.exe",
+                    "EpicWebHelper.exe",
+                    "RiotClientServices.exe",
+                    "brave.exe",
+                    "explorer.exe",
+                    "obs64.exe",
+                    "steam.exe",
+                    "steamservice.exe",
+                    "valorant.exe"
+                ],
+    "ts":  1797763671,
+    "protected":  [
+                      "audiodg.exe",
+                      "csrss.exe",
+                      "dwm.exe",
+                      "fontdrvhost.exe",
+                      "LsaIso.exe",
+                      "lsass.exe",
+                      "MsMpEng.exe",
+                      "paceline.exe",
+                      "paceline-engine.exe",
+                      "services.exe",
+                      "smss.exe",
+                      "svchost.exe",
+                      "wininit.exe",
+                      "winlogon.exe"
+                  ]
+}

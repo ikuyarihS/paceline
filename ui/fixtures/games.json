@@ -1,0 +1,55 @@
+{
+  "games": [
+    {
+      "override": null,
+      "last": 1797763651,
+      "exe": "helldivers2.exe",
+      "running": true,
+      "first": 1797504471,
+      "why": "fullscreen in front, drawing 3D",
+      "never_by_default": null
+    },
+    {
+      "override": null,
+      "last": 1797745671,
+      "exe": "PathOfExile_x64.exe",
+      "running": false,
+      "first": 1797245271,
+      "why": "a known game, drawing 3D",
+      "never_by_default": null
+    },
+    {
+      "override": "always",
+      "last": 1797677271,
+      "exe": "yuzu.exe",
+      "running": false,
+      "first": 1797590871,
+      "why": "you marked it a game",
+      "never_by_default": null
+    },
+    {
+      "override": "never",
+      "last": 1797590871,
+      "exe": "blender.exe",
+      "running": false,
+      "first": 1797418071,
+      "why": "sustained 3D",
+      "never_by_default": null
+    },
+    {
+      "override": null,
+      "last": 1797763071,
+      "exe": "python.exe",
+      "running": true,
+      "first": 1797677271,
+      "why": "sustained 3D",
+      "never_by_default": "one of our jobs"
+    }
+  ],
+  "never": [
+    "blender.exe"
+  ],
+  "always": [
+    "yuzu.exe"
+  ]
+}

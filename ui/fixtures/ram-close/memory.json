@@ -1,0 +1,32 @@
+{
+  "poll_secs": 5,
+  "budget_pct": 0.5,
+  "total_mb": 32372,
+  "ts": 1797818489,
+  "threshold_mb": 16352,
+  "cost_pct": 0.012,
+  "paused_by_learner": false,
+  "standby_min_mb": 1024,
+  "standby_mb": 4120,
+  "helper_status": {
+    "manual": 4,
+    "auto": 45,
+    "last_ts": 1797816989,
+    "last_ok": true,
+    "last_error": "",
+    "purges": 49,
+    "ram_mb": 5.6,
+    "measures": true,
+    "released_mb": 8601.4,
+    "released_days": {
+      "2026-12-19": 3105,
+      "2026-12-20": 4261.9,
+      "2026-12-21": 1234.5
+    },
+    "released_since": 1797642089,
+    "measured_purges": 12,
+    "last_released_mb": 410.2
+  },
+  "helper": true,
+  "free_mb": 8246
+}

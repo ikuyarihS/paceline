@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/ikuyarihS/paceline/main/schema/config.schema.json",
+  "title": "Paceline config",
+  "description": "One JSON file. Hand edits, the MCP server (LLM) and the rules ini importer pass the same engine validator (src/config.rs validate). Hard limits (no Realtime, protected and anti-cheat processes read-only, never suspend a process we did not start) are in the engine, not in this schema. The LLM cannot edit enforce, update, collective, terminate/restart actions, or remove readonly entries.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "description": "exe name, case-insensitive, * and ? wildcards" },
+          "priority": { "enum": ["idle", "below_normal", "normal", "above_normal", "high"] },
+          "io_priority": { "enum": ["very_low", "low", "normal"] },
+          "cpu_set": { "type": "string", "pattern": "^(ALL|PCORE|ECORE|PCORE_PLUS_ECORE|NO_SMT_SIBLING|CACHE_CCD|LIST:[0-9]+(,[0-9]+)*)$" },
+          "power_plan": { "enum": ["balanced", "high_performance"] },
+          "exclude_restraint": { "type": "boolean" },
+          "action": { "enum": ["terminate", "restart"], "description": "owner-written rules only" },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "readonly": { "type": "array", "items": { "type": "string" }, "description": "extra read-only exe names (added to the built-in deny list)" },
+    "exclusions": { "type": "array", "items": { "type": "string" }, "description": "never restrained" },
+    "learner": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "keep_probability": { "type": "number", "minimum": 0.8, "maximum": 0.99 },
+        "min_trials": { "type": "integer", "minimum": 3, "maximum": 50 },
+        "regression_share": { "type": "number", "minimum": 0.05, "maximum": 0.5 },
+        "regression_margin": { "type": "number", "minimum": 0.01, "maximum": 0.2 },
+        "half_life_days": { "type": "number", "minimum": 1, "maximum": 365 },
+        "warmup_secs": { "type": "integer", "minimum": 60, "maximum": 3600 },
+        "trials_per_session": { "type": "integer", "minimum": 1, "maximum": 3 },
+        "sub_window_secs": { "type": "integer", "minimum": 5, "maximum": 120 },
+        "sub_windows": { "type": "integer", "minimum": 3, "maximum": 30 },
+        "cooldown_hours": { "type": "integer", "minimum": 1, "maximum": 720 }
+      }
+    },
+    "restraint": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "total_cpu_pct": { "type": "number", "minimum": 50, "maximum": 100 },
+        "proc_cpu_pct": { "type": "number", "minimum": 1, "maximum": 100 },
+        "window": { "type": "integer", "minimum": 3, "maximum": 120 },
+        "share": { "type": "number", "minimum": 0.1, "maximum": 1 },
+        "min_dwell_secs": { "type": "integer", "minimum": 5, "maximum": 3600 },
+        "level": { "enum": ["light", "full"] }
+      }
+    },
+    "power": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "high_pct": { "type": "number", "minimum": 1, "maximum": 100 },
+        "low_pct": { "type": "number", "minimum": 0, "maximum": 99 },
+        "samples": { "type": "integer", "minimum": 1, "maximum": 60 },
+        "min_dwell_secs": { "type": "integer", "minimum": 1, "maximum": 3600 }
+      }
+    },
+    "hold": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "locked for the LLM (hand edit only): the hold of your background jobs while a game runs",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "gpu_3d_pct": { "type": "number", "minimum": 0.5, "maximum": 50 },
+        "job_roots": { "type": "array", "description": "your background jobs, held while a game runs: command-line regexes with a path (default: none, so nothing is held); no * and no bare exe names; same user SID only", "items": { "type": "string" } }
+      }
+    },
+    "games": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "the games list: exe names the owner marked Always a game or Never a game; they win over game detection and the hold",
+      "properties": {
+        "always": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "never": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "the Memory plugin: purge the standby list when it is over standby_min_mb and free memory is under free_below_mb (0 = half of RAM); needs the one-time admin helper",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "standby_min_mb": { "type": "integer", "minimum": 0 },
+        "free_below_mb": { "type": "integer", "minimum": 0 },
+        "poll_secs": { "type": "integer", "minimum": 1, "maximum": 60 },
+        "min_gap_secs": { "type": "integer", "minimum": 0 },
+        "cpu_budget_pct": { "type": "number", "minimum": 0.05, "maximum": 10 }
+      }
+    },
+    "enforce": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "locked for the LLM; the health report window only (every part acts from day 1, no part waits on the report)",
+      "properties": {
+        "baseline_days": { "type": "integer", "minimum": 1, "maximum": 90 },
+        "live": { "deprecated": true, "description": "legacy: read and dropped, never written" },
+        "auto_promote": { "deprecated": true, "description": "legacy: read and dropped, never written" }
+      }
+    },
+    "update": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "locked for the LLM",
+      "properties": {
+        "auto": { "type": "boolean" },
+        "channel": { "enum": ["stable", "beta"] },
+        "repo": { "type": "string" },
+        "public_key": { "type": "string", "pattern": "^([0-9a-fA-F]{64})?$" },
+        "check_hours": { "type": "integer", "minimum": 1, "maximum": 168 }
+      }
+    },
+    "collective": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "locked for the LLM (consent)",
+      "properties": {
+        "download_packs": { "type": "boolean" },
+        "upload": { "type": "boolean" },
+        "pack_url": { "type": "string" }
+      }
+    },
+    "presentmon": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string" },
+        "args": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "view": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      }
+    },
+    "bus": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      }
+    }
+  }
+}

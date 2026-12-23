@@ -1,0 +1,2 @@
+# sh reads its scripts with LF line ends only
+*.sh text eol=lf

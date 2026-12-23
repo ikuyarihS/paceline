@@ -1,0 +1,5 @@
+{
+  "how": "never",
+  "exe": "Telegram.exe",
+  "message": "config is not valid: EOF while parsing a list at line 1 column 11"
+}

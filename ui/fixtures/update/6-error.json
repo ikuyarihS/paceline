@@ -1,0 +1,14 @@
+{
+    "state":  {
+                  "current":  "0.2.0",
+                  "last_check":  1797763551,
+                  "auto_off":  false,
+                  "channel":  "beta",
+                  "previous":  "0.1.0"
+              },
+    "status":  {
+                   "error":  "Could not reach the update server",
+                   "ts":  1797763551,
+                   "state":  "error"
+               }
+}

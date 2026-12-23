@@ -1,0 +1,669 @@
+//! paceline: CLI (launcher, MCP server, import, validate, status, update, install, signing).
+use paceline::config::{ConfigStore, Source};
+use paceline::updater::{self, FileEntry, Launch, Manifest, Version};
+use paceline::util::{data_dir, install_root, sha256_hex};
+use std::path::{Path, PathBuf};
+
+const USAGE: &str = "paceline <command>
+  run                         launcher: starts the engine, restores N-1 if a new version never turns healthy
+  engine                      run the engine in this process
+  stop                        ask the engine to undo its changes and stop
+  status                      engine state, modes and last self-meter sample
+  mcp                         stdio MCP server for Claude Code (config edits)
+  validate <config.json>      validate a config file
+  import <rules.ini> [--apply] [--json]   import process control rules from an ini file (dry run unless --apply)
+  rules [--json]              your rules, the Never touch list and the three goals (the app's Your rules page)
+  rules always <exe>          Always prioritize: High priority, never slowed, the best cores of this CPU
+  rules never <exe>           Never touch: never slowed, its rule removed
+  rules remove <exe>          remove the rule (and the Never touch entry) of that app
+  rules edit <exe> [--priority normal|above_normal|high|none] [--cores ROLE|none] [--never-slowed yes|no]
+  goal smooth|cores|prioritize on|off   the three goal switches
+  games [--json]              every process Paceline treats as a game, why, when last seen, your overrides
+  games always|never|auto <exe>   Always a game / Never a game / let detection decide
+  update check                check GitHub releases now; a newer one is downloaded and verified, not applied
+  update apply                make the downloaded update current (it starts at the next engine start)
+  update rollback             go back to N-1
+  update auto on|off          check for updates when Paceline starts (default on)
+  update channel stable|beta  the update channel (overrides the config's update.channel)
+  update status               the hub's update state line (state/update-status.json) as JSON
+  install                     copy into the install root, turn on Start with Windows (user Run key)
+  uninstall                   turn off Start with Windows (files stay)
+  startup [on|off]            Start with Windows: show, turn on, turn off
+  keygen <keyfile>            new release signing key, sealed with a passphrase you type twice (not shown); never overwrites a file
+  sign-release <keyfile> <version> <stable|beta> <base-url> <out-dir> <exe>...
+  sign-file <keyfile> <file>  detached signature (priors packs) -> <file>.sig
+  aggregate <stats.jsonl> <seq> <out pack.json>   build a priors pack from stats records";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let root = install_root();
+    let r = match args.first().map(|s| s.as_str()) {
+        Some("run") => launcher(&root),
+        Some("engine") if !paceline::util::single_instance(paceline::util::ENGINE_MUTEX) => Err("another Paceline engine already runs in this session".into()),
+        Some("engine") => run_engine(&root).map(|c| println!("engine exited {c}")),
+        Some("stop") => {
+            // state/stop is the request (the engine removes it when its undo is saved); state/stop-asked stays, with a new
+            // text for every stop: the app compares it with the text it found at its start (ui/Engine.cs Ensure)
+            let d = root.join("state");
+            let _ = std::fs::create_dir_all(&d);
+            let _ = std::fs::write(d.join("stop-asked"), format!("{} {}", paceline::util::now_ms(), std::process::id()));
+            std::fs::write(d.join("stop"), "stop").map_err(|e| e.to_string())
+        }
+        Some("status") => status(&root),
+        Some("mcp") => keep_job_roots(&root).and_then(|_| paceline::mcp::serve_stdio(&mut ConfigStore::new(&data_dir(&root))).map_err(|e| e.to_string())),
+        Some("validate") if args.len() == 2 => validate(&args[1]),
+        Some("import") if args.len() >= 2 => import(&root, &args[1], args.iter().any(|a| a == "--apply"), args.iter().any(|a| a == "--json")),
+        Some("rules") => rules_cmd(&root, &args[1..]),
+        Some("games") => games_cmd(&root, &args[1..]),
+        Some("goal") if args.len() == 3 && (args[2] == "on" || args[2] == "off") => goal_cmd(&root, &args[1], args[2] == "on"),
+        // the Memory plugin's switch on the Plugins page: config.json memory.enabled
+        Some("memory") if args.len() == 2 && (args[1] == "on" || args[1] == "off") => {
+            let on = args[1] == "on";
+            edit_config(
+                &root,
+                |c| {
+                    let mut n = c.clone();
+                    n.memory.enabled = on;
+                    Ok(n)
+                },
+                &format!("memory {}", args[1]),
+            )
+        }
+        Some("update") if args.get(1).map(|s| s.as_str()) == Some("check") => update_check(&root),
+        Some("update") if args.get(1).map(|s| s.as_str()) == Some("apply") => {
+            updater::apply_ready(&root).map(|v| match v {
+                Some(v) => {
+                    settle_status(&root);
+                    println!("{v} is now current; it starts the next time the engine starts")
+                }
+                None => println!("no downloaded update waiting"),
+            })
+        }
+        Some("update") if args.get(1).map(|s| s.as_str()) == Some("rollback") => {
+            updater::go_back(&root).map(|v| {
+                settle_status(&root);
+                println!("rolled back to {v}; restart the launcher")
+            })
+        }
+        // the app, at its start, when it is newer than the version in use (a zip unpacked over the install)
+        Some("update") if args.len() == 3 && args[1] == "adopt" => {
+            let ver = env!("CARGO_PKG_VERSION");
+            if args[2] != ver {
+                Err(format!("{}this paceline.exe is {ver}, not {}", updater::NOT_TAKEN, args[2]))
+            } else {
+                std::env::current_exe().map_err(|e| e.to_string()).and_then(|me| take_over(&root, me.parent().unwrap_or(&root), ver, false)).map(|_| {
+                    settle_status(&root);
+                    println!("{ver} is now the version in use")
+                })
+            }
+        }
+        Some("update") if args.get(1).map(|s| s.as_str()) == Some("auto") && matches!(args.get(2).map(|s| s.as_str()), Some("on" | "off")) => {
+            let _held = updater::lock_state(&root);
+            let mut st = updater::load_state(&root);
+            st.auto_off = args[2] == "off";
+            updater::save_state(&root, &st).map(|_| println!("check for updates when Paceline starts: {}", args[2]))
+        }
+        Some("update") if args.get(1).map(|s| s.as_str()) == Some("channel") && matches!(args.get(2).map(|s| s.as_str()), Some("stable" | "beta")) => {
+            let _held = updater::lock_state(&root);
+            let mut st = updater::load_state(&root);
+            st.channel = args[2].clone();
+            updater::save_state(&root, &st).map(|_| println!("update channel: {}", args[2]))
+        }
+        Some("update") if args.get(1).map(|s| s.as_str()) == Some("status") => {
+            println!("{}", serde_json::to_string_pretty(&updater::read_status(&root)).unwrap());
+            Ok(())
+        }
+        Some("install") => install(&root),
+        Some("uninstall") => paceline::startup::set(false, &root).map(|_| println!("Start with Windows removed")),
+        Some("startup") => match args.get(1).map(|s| s.as_str()) {
+            Some("on") => paceline::startup::set(true, &root).map(|_| println!("on: {}", paceline::startup::command_for(&root))),
+            Some("off") => paceline::startup::set(false, &root).map(|_| println!("off")),
+            _ => paceline::startup::is_on_for(&root).map(|on| println!("{}", if on { "on" } else { "off" })),
+        },
+        Some("keygen") if args.len() == 2 => keygen(&args[1]),
+        Some("sign-release") if args.len() >= 7 => sign_release(&args[1..]),
+        Some("sign-file") if args.len() == 3 => sign_file(&args[1], &args[2]),
+        Some("aggregate") if args.len() == 4 => aggregate(&args[1], &args[2], &args[3]),
+        _ => {
+            println!("{USAGE}");
+            Ok(())
+        }
+    };
+    if let Err(e) = r {
+        eprintln!("error: {e}");
+        // the app tells a refusal (put the version in use back) from a failure that may pass (ui/Updates.cs Adopt)
+        std::process::exit(if e.starts_with(updater::NOT_TAKEN) { 3 } else if e.starts_with(updater::NOT_NEWER) { 4 } else { 1 });
+    }
+}
+
+/// The files in `from` become the version in use. Its engine is started once first (to say its version), except when the
+/// app only asks and the answer is no anyway.
+fn take_over(root: &Path, from: &Path, ver: &str, asked: bool) -> Result<(), String> {
+    paceline::util::no_error_boxes();
+    let st = updater::load_state(root);
+    let newer = Version::parse(ver)? > Version::parse(&st.current).unwrap_or(Version::parse("0.0.0")?);
+    if asked || newer && !st.bad.iter().any(|b| b == ver) {
+        updater::engine_answers(&from.join("paceline-engine.exe"), ver)?;
+    }
+    updater::adopt(root, from, ver, asked)
+}
+
+/// After a switch made without the engine: the hub's line must not speak of the version before.
+fn settle_status(root: &Path) {
+    let key = ConfigStore::new(&data_dir(root)).load().map(|c| updater::release_key(&c.update)).unwrap_or_else(|_| updater::release_key(&Default::default()));
+    if let Some(s) = updater::start_status(&updater::load_state(root), &updater::read_status(root), &key, paceline::util::now_secs()) {
+        updater::write_status(root, &s);
+    }
+}
+
+fn run_engine(root: &Path) -> Result<i32, String> {
+    let r = paceline::engine::run(root);
+    updater::stop_checks(root);
+    r
+}
+
+fn launcher(root: &Path) -> Result<(), String> {
+    paceline::util::no_error_boxes();
+    // one launcher per session: a second chain (two starters, or the app starting one while this
+    // session runs) leaves supervising, and the stop file, to the running one
+    if !paceline::util::single_instance(paceline::util::SESSION_MUTEX) {
+        return Ok(());
+    }
+    // a stop file left from before this session (Exit or `paceline stop` while no Paceline ran)
+    // is judged ONCE, here, against the session's start (the starter's creation time when the
+    // starter started this launcher, else this launcher's). Never again in this session: every engine below is told
+    // so (SESSION_ENV) and obeys any stop file it finds, so a stop asked while an engine starts or
+    // in a restart gap is obeyed whatever the clock did meanwhile. An engine still running from an
+    // ended launcher owns the stop file: not judged then.
+    let session_t0 = paceline::util::launcher_session_t0(root);
+    let mut session = paceline::util::SESSION_JUDGED;
+    if !paceline::util::mutex_exists(paceline::util::ENGINE_MUTEX) && paceline::engine::discard_stale_stop(&root.join("state").join("stop"), session_t0) {
+        session = paceline::util::SESSION_STALE_DROPPED;
+    }
+    {
+        let _held = updater::lock_state(root);
+        updater::clean_replaced(root);
+    }
+    loop {
+        let held = updater::lock_state(root);
+        let mut st = updater::load_state(root);
+        if st.current.is_empty() {
+            st.current = env!("CARGO_PKG_VERSION").into();
+        }
+        let launch = st.on_launch();
+        updater::save_state(root, &st)?;
+        drop(held);
+        let ver = match &launch {
+            Launch::Normal(v) | Launch::Probation(v) => v.clone(),
+            Launch::RolledBack { to, .. } => to.clone(),
+        };
+        let mut exe = updater::app_dir(root, &ver).join("paceline-engine.exe");
+        if !exe.exists() {
+            exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("paceline-engine.exe");
+        }
+        let probation = matches!(launch, Launch::Probation(_));
+        let started = std::time::SystemTime::now();
+        let child = paceline::util::hidden(&exe.to_string_lossy()).env("PACELINE_ROOT", root).env(paceline::util::SESSION_ENV, session).spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            // an update that cannot be started at all (damaged, blocked by an antivirus) is a failed launch too:
+            // counted by on_launch, and the previous version comes back after MAX_ATTEMPTS
+            Err(_) if probation => {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        session = paceline::util::SESSION_JUDGED;
+        let mut marked = false;
+        let code = loop {
+            if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+                break s.code().unwrap_or(1);
+            }
+            if !marked {
+                let h = updater::health_path(root, &ver);
+                if std::fs::metadata(&h).and_then(|m| m.modified()).map(|m| m >= started).unwrap_or(false) {
+                    let _held = updater::lock_state(root);
+                    let mut s = updater::load_state(root);
+                    s.on_healthy(&ver);
+                    updater::save_state(root, &s)?;
+                    marked = true;
+                }
+            }
+            // a build on probation that never writes its health file within the window is a
+            // failed launch: stop the child we started, relaunch (N-1 after MAX_ATTEMPTS)
+            let waited = started.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+            if updater::probation_failed(probation, marked, false, waited) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break -1;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        };
+        if !marked && std::fs::metadata(updater::health_path(root, &ver)).and_then(|m| m.modified()).map(|m| m >= started).unwrap_or(false) {
+            let _held = updater::lock_state(root);
+            let mut s = updater::load_state(root);
+            s.on_healthy(&ver);
+            updater::save_state(root, &s)?;
+            marked = true;
+        }
+        if code == paceline::engine::EXIT_ALREADY_RUNNING || code == paceline::engine::EXIT_STOPPED {
+            // another engine already runs in this session, or the engine stopped on a stop request
+            // (Exit, `paceline stop`) after undoing its changes: nothing more to supervise, and a
+            // stop is never counted as a failed probation launch (a health file the engine wrote is marked
+            // first, above, so a stop during probation never leaves it unmarked; on_stopped takes the try back)
+            if probation && !marked {
+                let _held = updater::lock_state(root);
+                let mut s = updater::load_state(root);
+                s.on_stopped(&ver);
+                updater::save_state(root, &s)?;
+            }
+            return Ok(());
+        }
+        // on probation, an exit before the health file (code 0 included) is a failed launch too
+        if updater::probation_failed(probation, marked, true, 0) {
+            continue;
+        }
+        match code {
+            0 => return Ok(()),
+            paceline::engine::EXIT_UPDATE => continue,
+            _ => std::thread::sleep(std::time::Duration::from_secs(10)),
+        }
+    }
+}
+
+fn status(root: &Path) -> Result<(), String> {
+    let d = data_dir(root);
+    let st: paceline::engine::EngineState = paceline::engine::load_json(&d.join("state.json"));
+    let up = updater::load_state(root);
+    let cfg = ConfigStore::new(&d).load().map_err(|e| e.join("; "))?;
+    // the engine's own budget verdict (its last self-meter sample), as the engine derives it;
+    // no sample = budget unproven (the health report shows it unmet)
+    let store = paceline::storage::Store::new(&d.join("store"), 30, u64::MAX);
+    let last_meter = store.read_stored("meter").last().cloned();
+    // the ONE health report evidence the engine uses too
+    let ev = paceline::engine::promotion_evidence(&store, &st, paceline::util::now_secs(), cfg.enforce.baseline_days, &mut Default::default());
+    println!("root {}\nversion {} (pending {:?}, previous {})", root.display(), up.current, up.pending, up.previous);
+    println!("baseline data {:.1} days, rules live for {:.1} days, learning {}", ev.baseline_days, ev.rules_live_days, if st.learning_off { "off" } else { "on" });
+    use paceline::shadow::{mode_for, promotion_conditions, Feature};
+    for (n, f) in [("rules", Feature::Rules), ("restraint", Feature::Restraint), ("power", Feature::Power), ("hold", Feature::Hold), ("learner", Feature::Learner)] {
+        println!("{n}: {:?}", mode_for(f, &cfg, &ev));
+    }
+    let conds = promotion_conditions(&cfg, &ev);
+    let met = conds.iter().filter(|c| c.met).count();
+    println!("health checks: {met} of {} met (a report only: every part acts from day 1, none waits on these)", conds.len());
+    for c in &conds {
+        println!("  [{}] {} - {}", if c.met { "met" } else { "unmet" }, c.label, c.detail);
+    }
+    match &last_meter {
+        Some(m) => println!("last self-meter: {m}"),
+        None => println!("last self-meter: none yet (budget unproven)"),
+    }
+    // changes Paceline could not undo, with the manual fix
+    let journal: Vec<paceline::shadow::Entry> = store.read_stored("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let stuck = paceline::shadow::could_not_undo(&journal);
+    println!("changes Paceline could not undo: {}", stuck.len());
+    for e in stuck {
+        println!("  {} (pid {}): {:?} - {}", e.exe, e.pid, e.action, paceline::shadow::manual_fix(e));
+    }
+    println!("store {} bytes", store.total_bytes());
+    Ok(())
+}
+
+fn validate(path: &str) -> Result<(), String> {
+    let t = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    paceline::config::parse(&t).map_err(|e| e.join("\n"))?;
+    println!("valid");
+    Ok(())
+}
+
+/// One edit of the app ("Your rules" page, row actions, goal switches): a whole new config through
+/// ConfigStore::apply_owner (validate, backup, write; no probation) as Source::User, under the
+/// config lock (no lost update when two edits run at once); prints the diff it wrote.
+/// The Games view's list and its overrides: `games [--json]`, `games always|never|auto <exe>`.
+fn games_cmd(root: &Path, a: &[String]) -> Result<(), String> {
+    let arg = |i: usize| a.get(i).map(|s| s.as_str()).unwrap_or("");
+    match arg(0) {
+        "" | "--json" => {
+            let d = data_dir(root);
+            let cfg = ConfigStore::new(&d).load().map_err(|e| e.join("; "))?;
+            let st: paceline::engine::EngineState = paceline::engine::load_json(&d.join("state.json"));
+            let running: Vec<String> = paceline::collectors::live::processes().into_iter().map(|p| p.exe).collect();
+            let v = paceline::engine::games_list(&st, &cfg.games, &running);
+            if arg(0) == "--json" {
+                println!("{v}");
+            } else {
+                for g in v["games"].as_array().into_iter().flatten() {
+                    println!("{:<32} {:<10} {}", g["exe"].as_str().unwrap_or(""), g["override"].as_str().unwrap_or("detected"), g["why"].as_str().unwrap_or(""));
+                }
+            }
+            Ok(())
+        }
+        how @ ("always" | "never" | "auto") if a.len() == 2 => {
+            let exe = arg(1).to_string();
+            edit_config(
+                root,
+                |c| {
+                    let mut n = c.clone();
+                    n.games.set(&exe, how)?;
+                    Ok(n)
+                },
+                &format!("{exe}: {}", match how { "always" => "always a game", "never" => "never a game", _ => "detection decides" }),
+            )
+        }
+        _ => Err("usage: paceline games [--json] | games always|never|auto <exe>".into()),
+    }
+}
+
+/// Before a config write: an older install's job patterns (engine::keep_job_roots).
+fn keep_job_roots(root: &Path) -> Result<(), String> {
+    paceline::engine::keep_job_roots(&data_dir(root), paceline::collectors::governor2_root).map(|_| ())
+}
+
+fn edit_config(root: &Path, f: impl Fn(&paceline::config::Config) -> Result<paceline::config::Config, String>, what: &str) -> Result<(), String> {
+    keep_job_roots(root)?;
+    let d = data_dir(root);
+    let mut store = ConfigStore::new(&d);
+    store.hold_lock(std::time::Duration::from_secs(15))?;
+    let base = store.load().map_err(|e| e.join("; "))?;
+    let new = f(&base)?;
+    // refused (a protected name, an invalid value): nothing written; else the config and the backups a rollback
+    // restores get the edit as one step, so a rollback never drops it and a killed edit never half lands
+    let rep = paceline::rules::save(&mut store, &base, &new).map_err(|e| e.join("\n"))?;
+    for l in &rep.diff {
+        println!("{l}");
+    }
+    println!("{what}: {}", if rep.applied { "saved" } else { "nothing to change" });
+    Ok(())
+}
+
+/// A goal switch: "smooth" is restraint.enabled in config.json; "cores" and "prioritize" are in
+/// data/goals.json (never config.json keys, so the previous version still reads the config).
+fn goal_cmd(root: &Path, which: &str, on: bool) -> Result<(), String> {
+    let d = data_dir(root);
+    let what = format!("goal {which} {}", if on { "on" } else { "off" });
+    // an unreadable goals.json is never rewritten from the defaults: the edit is refused
+    let read_goals = || paceline::config::GoalsCfg::read(&d).map(|g| g.unwrap_or_default()).map_err(|e| format!("{e}; nothing changed"));
+    if which == "smooth" {
+        let g = read_goals()?;
+        return edit_config(root, |c| paceline::rules::goal(c, &g, which, on).map(|x| x.0), &what);
+    }
+    let _lock = paceline::config::ConfigLock::take(&d, std::time::Duration::from_secs(15))?;
+    let cfg = ConfigStore::new(&d).load().map_err(|e| e.join("; "))?;
+    let g = read_goals()?;
+    let (_, ng) = paceline::rules::goal(&cfg, &g, which, on)?;
+    let changed = ng != g;
+    if changed {
+        ng.save(&d).map_err(|e| e.to_string())?;
+    }
+    println!("{what}: {}", if changed { "saved" } else { "nothing to change" });
+    Ok(())
+}
+
+fn rules_cmd(root: &Path, a: &[String]) -> Result<(), String> {
+    let arg = |i: usize| a.get(i).map(|s| s.as_str()).unwrap_or("");
+    let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).map(|s| s.as_str());
+    let today = paceline::util::local_day_string(paceline::util::now_secs());
+    match arg(0) {
+        "" | "--json" => rules_list(root, arg(0) == "--json"),
+        "always" if a.len() == 2 => {
+            let topo = paceline::collectors::Topology { sets: paceline::collectors::live::cpu_sets() };
+            let best = paceline::rules::best_cpu_set(&topo, &paceline::rules::cpu_brand());
+            edit_config(root, |c| paceline::rules::always(c, arg(1), best, &today), &format!("always prioritize {} (High priority, never slowed, {best})", arg(1)))
+        }
+        "never" if a.len() == 2 => edit_config(root, |c| paceline::rules::never(c, arg(1), &today), &format!("never touch {}", arg(1))),
+        "remove" if a.len() == 2 => edit_config(root, |c| paceline::rules::remove(c, arg(1)), &format!("remove {}", arg(1))),
+        "edit" if a.len() >= 2 => {
+            let pr = opt("--priority").map(|p| if p == "none" { "" } else { p });
+            let cores = opt("--cores").map(|p| if p == "none" { "" } else { p });
+            let calm = match opt("--never-slowed") {
+                Some("yes") => Some(true),
+                Some("no") => Some(false),
+                None => None,
+                Some(x) => return Err(format!("--never-slowed {x}: yes or no")),
+            };
+            edit_config(root, |c| paceline::rules::edit(c, arg(1), pr, cores, calm), &format!("edit {}", arg(1)))
+        }
+        _ => Err("usage: paceline rules [--json] | rules always|never|remove <exe> | rules edit <exe> [--priority P] [--cores ROLE] [--never-slowed yes|no]".into()),
+    }
+}
+
+fn rules_list(root: &Path, as_json: bool) -> Result<(), String> {
+    let d = data_dir(root);
+    let cfg = ConfigStore::new(&d).load().map_err(|e| e.join("; "))?;
+    let store = paceline::storage::Store::new(&d.join("store"), 30, u64::MAX);
+    // the last week of the journal: enough for the last hour and a recent "last applied", and the
+    // page's read stays small however long the store keeps journals
+    let now = paceline::util::now_secs();
+    let week = paceline::util::parse_day(&paceline::util::day_string(now)).map(|t| t - 7).unwrap_or(i64::MIN);
+    let journal: Vec<paceline::shadow::Entry> = store.read_stored_since("journal", week).iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let running: Vec<String> = paceline::collectors::live::processes().into_iter().map(|p| p.exe).collect();
+    let topo = paceline::collectors::Topology { sets: paceline::collectors::live::cpu_sets() };
+    let best = paceline::rules::best_cpu_set(&topo, &paceline::rules::cpu_brand());
+    let (goals, goals_warning) = paceline::config::GoalsCfg::load_checked(&d, None);
+    let mut v = paceline::rules::list(&cfg, &goals, &journal, &running, now, best, topo.hybrid());
+    // the app shows this above the goal switches (an unreadable goals.json never reads as "on")
+    v["goals_warning"] = serde_json::json!(goals_warning);
+    if let Some(w) = &goals_warning {
+        if !as_json {
+            println!("warning: {w}");
+        }
+    }
+    if as_json {
+        println!("{v}");
+        return Ok(());
+    }
+    for g in v["goals"].as_array().into_iter().flatten() {
+        println!("[{}] {}: {}", if g["on"] == true { "on " } else { "off" }, g["name"].as_str().unwrap_or(""), g["did"].as_str().unwrap_or(""));
+    }
+    for r in v["rules"].as_array().into_iter().flatten() {
+        let gets: Vec<&str> = r["gets"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+        println!("{} ({}): {}{}", r["name"].as_str().unwrap_or(""), r["from"].as_str().unwrap_or(""), gets.join(", "), if r["running"] == true { "; running now" } else { "" });
+    }
+    Ok(())
+}
+
+fn import(root: &Path, ini: &str, apply: bool, as_json: bool) -> Result<(), String> {
+    let t = paceline::import::read_text(Path::new(ini))?;
+    if apply {
+        keep_job_roots(root)?;
+    }
+    let d = data_dir(root);
+    let mut store = ConfigStore::new(&d);
+    if apply {
+        store.hold_lock(std::time::Duration::from_secs(15))?;
+    }
+    let base = store.load().map_err(|e| e.join("; "))?;
+    // a rule the import adds carries the day it was added in its note (the app's "since")
+    let today = paceline::util::local_day_string(paceline::util::now_secs());
+    let run = |base: &paceline::config::Config| {
+        let mut r = paceline::import::import(&t, base);
+        for rule in r.config.rules.iter_mut() {
+            if rule.note == paceline::rules::IMPORT_NOTE && !base.rules.iter().any(|b| b.name.eq_ignore_ascii_case(&rule.name)) {
+                rule.note = format!("{} on {today}", paceline::rules::IMPORT_NOTE);
+            }
+        }
+        r
+    };
+    let r = run(&base);
+    if as_json {
+        // the app's Import rules from .ini file preview (dry run) and apply: the rules it adds or changes
+        let changed: Vec<serde_json::Value> = r
+            .config
+            .rules
+            .iter()
+            .filter(|n| !base.rules.iter().any(|b| b == *n))
+            .map(|n| serde_json::json!({"name": n.name, "gets": paceline::rules::gets(n), "new": !base.rules.iter().any(|b| b.name.eq_ignore_ascii_case(&n.name))}))
+            .collect();
+        let excl: Vec<&String> = r.config.exclusions.iter().filter(|x| !base.exclusions.contains(x)).collect();
+        let mut applied = false;
+        let mut errors: Vec<String> = Vec::new();
+        if apply && (!changed.is_empty() || !excl.is_empty()) {
+            // the app's import is the owner's own edit: never on probation, and in the backups a
+            // rollback restores too (only once it validates)
+            match paceline::rules::save_as(&mut store, &base, &r.config, Source::Import) {
+                Ok(rep) => applied = rep.applied,
+                Err(e) => errors = e,
+            }
+        }
+        println!(
+            "{}",
+            serde_json::json!({"file": ini, "rules": changed, "never_touch": excl, "notes": r.notes, "imported": r.imported, "applied": applied, "errors": errors,
+                "skipped_never_touch": r.never_touch_skipped, "listed_twice": r.twice})
+        );
+        return if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) };
+    }
+    for n in &r.notes {
+        println!("note: {n}");
+    }
+    for n in &r.never_touch_skipped {
+        println!("{n}: Skipped: you set Never touch");
+    }
+    for n in &r.twice {
+        println!("{n}: listed twice, last one used");
+    }
+    let new_exclusions = r.config.exclusions.len().saturating_sub(base.exclusions.len());
+    if r.imported == 0 && new_exclusions == 0 {
+        return Err(format!("nothing imported from {ini}: no process rules or exclusions found (see the notes above)"));
+    }
+    let rep = store.apply(&serde_json::to_string_pretty(&r.config).unwrap(), Source::Import, !apply).map_err(|e| e.join("\n"))?;
+    for l in &rep.diff {
+        println!("{l}");
+    }
+    println!("{} processes imported; {}", r.imported, if rep.applied { "applied" } else { "dry run (add --apply to write)" });
+    Ok(())
+}
+
+fn update_check(root: &Path) -> Result<(), String> {
+    let cfg = ConfigStore::new(&data_dir(root)).load().map_err(|e| e.join("; "))?;
+    // the version in use, not this program's own: right after an update this may still be the old paceline.exe
+    let cur = Version::parse(&updater::load_state(root).current).or_else(|_| Version::parse(env!("CARGO_PKG_VERSION")))?;
+    let now = paceline::util::now_secs();
+    let r = updater::check_and_download(root, &cfg.update, &cur, &mut updater::Curl(root), now, &mut |s| updater::write_status(root, s));
+    match r? {
+        Some(v) => println!("{v} downloaded and verified; it is applied on Restart to update in the app, or at the next start (the previous version comes back by itself if {v} never turns healthy)"),
+        None => println!("up to date ({cur})"),
+    }
+    Ok(())
+}
+
+fn install(root: &Path) -> Result<(), String> {
+    let ver = env!("CARGO_PKG_VERSION");
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    take_over(root, me.parent().ok_or("no folder")?, ver, true)?;
+    settle_status(root);
+    let launcher = root.join("paceline.exe");
+    if me != launcher {
+        std::fs::copy(&me, &launcher).map_err(|e| e.to_string())?;
+    }
+    // logon task target: the GUI-subsystem engine exe in "run" mode starts this console
+    // launcher hidden, so no console window opens at logon
+    let starter = root.join("paceline-engine.exe");
+    let engine_src = me.with_file_name("paceline-engine.exe");
+    if engine_src != starter {
+        std::fs::copy(&engine_src, &starter).map_err(|e| format!("paceline-engine.exe: {e}"))?;
+    }
+    // Start with Windows: the user's Run key (no scheduled task, no admin), like auto-fan-curve;
+    // the view and `paceline startup on|off` turn it on and off
+    // a value that starts another folder (another install) is left alone, as the app does
+    match paceline::startup::set(true, root) {
+        Ok(()) => println!("installed {ver} under {}; starts when you sign in", root.display()),
+        Err(e) => println!("installed {ver} under {}; Start with Windows not changed: {e}", root.display()),
+    }
+    Ok(())
+}
+
+/// A passphrase: PACELINE_KEY_PASS (a script's), else one line typed without being shown.
+fn passphrase(ask: &str) -> Result<String, String> {
+    if let Ok(p) = std::env::var("PACELINE_KEY_PASS") {
+        return Ok(p);
+    }
+    let mut s = String::new();
+    let hidden = paceline::util::HiddenInput::start()?;
+    eprint!("{ask}: ");
+    let n = std::io::stdin().read_line(&mut s).map_err(|e| e.to_string())?;
+    drop(hidden);
+    eprintln!();
+    if n == 0 {
+        return Err("no passphrase typed".into());
+    }
+    Ok(s.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn open_key(keyfile: &str) -> Result<[u8; 32], String> {
+    let k = std::fs::read_to_string(keyfile).map_err(|e| e.to_string())?;
+    updater::open_key(&k, &passphrase("passphrase (not shown)")?)
+}
+
+/// A new key's passphrase: typed twice, asked again until both are the same and long enough.
+fn new_passphrase() -> Result<String, String> {
+    let given = std::env::var("PACELINE_KEY_PASS").is_ok();
+    loop {
+        let p = passphrase("new passphrase, 12 characters or more (not shown)")?;
+        if p.len() < 12 {
+            if given {
+                return Err("passphrase must be at least 12 characters".into());
+            }
+            eprintln!("too short: 12 characters or more");
+        } else if given || passphrase("the same passphrase again")? == p {
+            return Ok(p);
+        } else {
+            eprintln!("the two are not the same: type it again");
+        }
+    }
+}
+
+fn keygen(out: &str) -> Result<(), String> {
+    use std::io::Write;
+    let refuse = || format!("{out} exists; refusing to overwrite a key");
+    if Path::new(out).exists() {
+        return Err(refuse());
+    }
+    let seed: [u8; 32] = paceline::util::random_bytes();
+    let text = updater::seal_key(&seed, &new_passphrase()?);
+    // create_new: a file made while the passphrase was typed is not overwritten either
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { refuse() } else { e.to_string() })?;
+    f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+    println!("public key (put in config update.public_key): {}", paceline::pack::public_key_hex(&seed));
+    Ok(())
+}
+
+fn sign_release(a: &[String]) -> Result<(), String> {
+    let (keyfile, version, channel, base, out) = (&a[0], &a[1], &a[2], a[3].trim_end_matches('/'), PathBuf::from(&a[4]));
+    Version::parse(version)?;
+    let mut files = Vec::new();
+    for exe in &a[5..] {
+        let b = std::fs::read(exe).map_err(|e| format!("{exe}: {e}"))?;
+        let name = Path::new(exe).file_name().unwrap().to_string_lossy().to_string();
+        files.push(FileEntry { url: format!("{base}/{name}"), name, sha256: sha256_hex(&b) });
+    }
+    let mut m = Manifest { format: updater::MANIFEST_FORMAT.into(), version: version.clone(), channel: channel.clone(), files, sig: String::new() };
+    let seed = open_key(keyfile)?;
+    updater::sign_manifest(&mut m, &seed);
+    updater::verify_manifest(&m, &paceline::pack::public_key_hex(&seed))?;
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    std::fs::write(out.join("release.json"), serde_json::to_string_pretty(&m).unwrap()).map_err(|e| e.to_string())?;
+    println!("wrote {}", out.join("release.json").display());
+    Ok(())
+}
+
+fn sign_file(keyfile: &str, file: &str) -> Result<(), String> {
+    let b = std::fs::read(file).map_err(|e| e.to_string())?;
+    let seed = open_key(keyfile)?;
+    std::fs::write(format!("{file}.sig"), paceline::pack::sign_bytes(&b, &seed)).map_err(|e| e.to_string())?;
+    println!("wrote {file}.sig");
+    Ok(())
+}
+
+fn aggregate(stats: &str, seq: &str, out: &str) -> Result<(), String> {
+    let t = std::fs::read_to_string(stats).map_err(|e| e.to_string())?;
+    let recs: Vec<paceline::pack::StatsRecord> = t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let (priors, rejected) = paceline::pack::aggregate(&recs);
+    for r in &rejected {
+        println!("rejected: {r}");
+    }
+    let p = paceline::pack::Pack { format: paceline::pack::PACK_FORMAT.into(), seq: seq.parse().map_err(|_| "seq must be a number")?, created: paceline::util::day_string(paceline::util::now_secs()), priors };
+    std::fs::write(out, serde_json::to_string_pretty(&p).unwrap()).map_err(|e| e.to_string())?;
+    println!("{} priors written to {out}; review the diff, then sign-file it", p.priors.len());
+    Ok(())
+}

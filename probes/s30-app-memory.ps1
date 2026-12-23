@@ -1,0 +1,116 @@
+# Probe ("PacelineApp uses about 320 MB"): the desktop app's memory, measured. Runs a
+# PacelineApp.exe as the owner runs it (the window, then closed to the tray), on a desktop of its own (never seen,
+# never in the taskbar or the tray) against the live fixture: ui/fixtures/status.json served live over HTTP at
+# /api/status (the engine's reply) with ui/fixtures/data as its data folder. Same view for every build: the window as
+# it opens (Overview), SettleSecs after start; then the window closed to the tray, TraySecs later.
+# Prints private bytes and working set for both, as one line "MEM window_private=.. window_ws=.. tray_private=.. tray_ws=.." (MB).
+# -MaxTrayPrivateMb: pass when the tray private bytes are at most this (0 = measure only). Exit 0 = pass, 1 = fail,
+# 2 = unmeasured. Build outputs stay off E: and D: (-Out).
+# -Live: the live fixture is this PC's running engine instead (its /api/status at -LivePort, read only, GET; nothing is
+# posted) with a copy of its data folder (-LiveData); the app's own ports stay apart from the live app's.
+param([string]$Exe = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }), [int]$SettleSecs = 45, [int]$TraySecs = 30, [double]$MaxTrayPrivateMb = 0, [int]$Port = 47691, [switch]$Live, [int]$LivePort = 47610, [string]$LiveData = $env:PACELINE_LIVE_DATA)
+$repo = Split-Path -Parent $PSScriptRoot
+if (-not $Exe) {
+    $art = Join-Path $Out 's30-app'
+    & dotnet build (Join-Path $repo 'ui') -c Release -v q -nologo --artifacts-path $art | Out-Null
+    if ($LASTEXITCODE -ne 0) { "unmeasured: the app did not build"; exit 2 }
+    $Exe = Join-Path $art 'bin\PacelineApp\release\PacelineApp.exe'
+}
+if (-not (Test-Path $Exe)) { "unmeasured: no $Exe"; exit 2 }
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) { "unmeasured: node missing (the fixture server)"; exit 2 }
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices; using System.Text; using System.Collections.Generic;
+public static class S30Desk {
+  [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr CreateDesktop(string name, IntPtr dev, IntPtr mode, int flags, uint access, IntPtr sa);
+  [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr h);
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct SI { public int cb; public string reserved; public string desktop; public string title; public int x, y, xs, ys, xc, yc, fill, flags; public short show, r2; public IntPtr r3, i, o, e; }
+  [StructLayout(LayoutKind.Sequential)] public struct PI { public IntPtr hp, ht; public int pid, tid; }
+  [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool CreateProcess(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref SI si, out PI pi);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumDesktopWindows(IntPtr d, EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static int Start(string desk, string exe) {
+    var si = new SI(); si.cb = Marshal.SizeOf(typeof(SI)); si.desktop = @"WinSta0\" + desk;
+    PI pi;
+    // BELOW_NORMAL_PRIORITY_CLASS
+    if (!CreateProcess(exe, new StringBuilder("\"" + exe + "\""), IntPtr.Zero, IntPtr.Zero, false, 0x4000, IntPtr.Zero, System.IO.Path.GetDirectoryName(exe), ref si, out pi)) return -Marshal.GetLastWin32Error();
+    CloseHandle(pi.ht); CloseHandle(pi.hp); return pi.pid;
+  }
+  // the visible titled top-level windows of pid on the desktop
+  public static List<IntPtr> Windows(IntPtr desk, int pid) {
+    var r = new List<IntPtr>();
+    EnumDesktopWindows(desk, (h, l) => { int p; GetWindowThreadProcessId(h, out p); var sb = new StringBuilder(256); GetWindowText(h, sb, 256); if (p == pid && IsWindowVisible(h) && sb.Length > 0) r.Add(h); return true; }, IntPtr.Zero);
+    return r;
+  }
+  public static void Close(IntPtr h) { PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); }
+}
+"@
+New-Item -ItemType Directory -Force $Out | Out-Null
+$root = Join-Path $Out ('s30-root-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force "$root\data" | Out-Null
+if ($Live) {
+    try { $null = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$LivePort/api/status" -TimeoutSec 3 } catch { "unmeasured: no live engine at 127.0.0.1:$LivePort"; exit 2 }
+    if (-not $LiveData -or -not (Test-Path $LiveData)) { "unmeasured: no live data at '$LiveData' (-LiveData or PACELINE_LIVE_DATA: the install's data folder)"; exit 2 }
+    Get-ChildItem $LiveData -Force | Where-Object { $_.Name -notin 'config.json', 'app.json' } | Copy-Item -Destination "$root\data" -Recurse
+    $viewPort = $LivePort
+} else {
+    Copy-Item -Recurse (Join-Path $repo 'ui\fixtures\data\*') "$root\data"
+    $viewPort = $Port
+}
+[IO.File]::WriteAllText("$root\data\config.json", "{`"view`":{`"port`":$viewPort},`"bus`":{`"port`":$($Port + 1)}}")
+[IO.File]::WriteAllText("$root\data\app.json", '{"pacelineOn":true,"startWithWindows":false}')
+$srv = Join-Path $root 'serve.js'
+$hits = Join-Path $root 'hits.txt'
+[IO.File]::WriteAllText($srv, @"
+const http = require('http'), fs = require('fs');
+const status = fs.readFileSync(process.argv[2]);
+let n = 0;
+http.createServer((q, r) => {
+  if (q.url.startsWith('/api/status')) { n++; fs.writeFileSync(process.argv[3], String(n)); r.writeHead(200, {'Content-Type': 'application/json'}); r.end(status); return; }
+  if (q.method === 'POST') { r.writeHead(200, {'Content-Type': 'application/json'}); r.end('{}'); return; }
+  r.writeHead(404); r.end();
+}).listen(+process.argv[4], '127.0.0.1');
+"@)
+$server = if ($Live) { $null } else { Start-Process node -ArgumentList "`"$srv`"", "`"$(Join-Path $repo 'ui\fixtures\status.json')`"", "`"$hits`"", $Port -WindowStyle Hidden -PassThru }
+$deskName = 'PacelineS30-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+$desk = [S30Desk]::CreateDesktop($deskName, [IntPtr]::Zero, [IntPtr]::Zero, 0, 0x10000000, [IntPtr]::Zero)
+if ($desk -eq [IntPtr]::Zero) { if ($server) { Stop-Process -Id $server.Id -Force }; "unmeasured: no desktop of its own"; exit 2 }
+$env:PACELINE_ROOT = $root
+$env:PACELINE_RUN_KEY = 'HKCU\Software\PacelineProbeS30\Run'
+$env:PACELINE_APPROVED_KEY = 'HKCU\Software\PacelineProbeS30\Approved'
+$appPid = [S30Desk]::Start($deskName, (Resolve-Path $Exe).Path)
+$res = $null
+try {
+    if ($appPid -le 0) { "unmeasured: the app did not start (error $(-$appPid))"; exit 2 }
+    Start-Sleep -Seconds $SettleSecs
+    $p = Get-Process -Id $appPid -ErrorAction SilentlyContinue
+    if (-not $p) { "unmeasured: the app ended"; exit 2 }
+    $w = @([S30Desk]::Windows($desk, $appPid))
+    $n = if ($Live) { 1 } elseif (Test-Path $hits) { [int](Get-Content $hits) } else { 0 }
+    if ($w.Count -eq 0 -or $n -eq 0) { "unmeasured: window shown $($w.Count), status reads $n"; exit 2 }
+    $p.Refresh(); $winPriv = $p.PrivateMemorySize64 / 1MB; $winWs = $p.WorkingSet64 / 1MB
+    foreach ($h in $w) { [S30Desk]::Close($h) }
+    Start-Sleep -Seconds $TraySecs
+    $p.Refresh()
+    if ($p.HasExited) { "unmeasured: the app ended when closed"; exit 2 }
+    if (@([S30Desk]::Windows($desk, $appPid)).Count -ne 0) { "unmeasured: the window did not go to the tray"; exit 2 }
+    $trayPriv = $p.PrivateMemorySize64 / 1MB; $trayWs = $p.WorkingSet64 / 1MB
+    $res = "MEM window_private={0:N1} window_ws={1:N1} tray_private={2:N1} tray_ws={3:N1} status_reads={4}" -f $winPriv, $winWs, $trayPriv, $trayWs, $(if ($Live) { 'live' } else { [int](Get-Content $hits) })
+    $res
+}
+finally {
+    if ($appPid -gt 0) { Stop-Process -Id $appPid -Force -ErrorAction SilentlyContinue }
+    if ($server) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 500
+    [void][S30Desk]::CloseDesktop($desk)
+    foreach ($k in 'HKCU:\Software\PacelineProbeS30') { if (Test-Path $k) { Remove-Item -Recurse -Force $k } }
+}
+if ($MaxTrayPrivateMb -gt 0) {
+    if ($trayPriv -gt $MaxTrayPrivateMb) { "FAIL: tray private bytes {0:N1} MB over {1} MB" -f $trayPriv, $MaxTrayPrivateMb; exit 1 }
+    "PASS"
+}
+exit 0

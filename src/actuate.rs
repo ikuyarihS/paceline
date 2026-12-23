@@ -1,0 +1,787 @@
+//! The only code that changes a process or the power plan. Every call already passed
+//! `safety::check`; raw priority values pass `safety::guard_class` again here.
+use crate::safety::{guard_class, Action, Restraint};
+
+/// The process a change or an undo is meant for: exe file name + creation time (100 ns).
+#[derive(Clone, Copy, Debug)]
+pub struct Ident<'a> {
+    pub exe: &'a str,
+    pub created: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActError {
+    /// The pid is not (or no longer) that process, or its identity cannot be read: nothing written.
+    NotSame(String),
+    /// The durable journal row could not be written: nothing changed.
+    Journal(String),
+    /// Refused (protected, anti-cheat) or the OS failed the open, the read or the write.
+    Os(String),
+}
+
+impl std::fmt::Display for ActError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ActError::NotSame(x) | ActError::Journal(x) | ActError::Os(x) => f.write_str(x),
+        }
+    }
+}
+
+/// no check-then-reopen. Each call opens the process ONCE, verifies its identity
+/// (exe + creation time) ON THAT HANDLE, and acts through the same handle. `change` also reads
+/// the "before" value on it and hands it to `journal` (the durable row) BEFORE it writes; a
+/// journal error writes nothing.
+pub trait Actuator {
+    fn change(&mut self, pid: u32, who: Ident, a: &Action, journal: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<String, ActError>;
+    fn undo(&mut self, pid: u32, who: Ident, a: &Action, before: &str) -> Result<(), ActError>;
+}
+
+/// Records calls; used by tests and by `paceline` dry tooling.
+#[derive(Default, Debug)]
+pub struct FakeActuator {
+    /// Process identities (pid -> exe, creation time); None = every pid is still its process.
+    pub procs: Option<std::collections::HashMap<u32, (String, u64)>>,
+    pub applied: Vec<(u32, Action)>,
+    pub undone: Vec<(u32, Action, String)>,
+    pub fail: bool,
+    /// Every undo is refused (as the anti-cheat guard refuses one).
+    pub fail_undo: bool,
+    /// Identities checked, in order, by the same call that wrote (tests assert no separate check).
+    pub verified: Vec<(u32, String, u64)>,
+}
+
+impl FakeActuator {
+    fn verify(&mut self, pid: u32, who: Ident) -> Result<(), ActError> {
+        self.verified.push((pid, who.exe.to_string(), who.created));
+        match &self.procs {
+            None => Ok(()),
+            Some(m) if m.get(&pid).is_some_and(|(x, c)| x.eq_ignore_ascii_case(who.exe) && *c == who.created) => Ok(()),
+            Some(_) => Err(ActError::NotSame(format!("pid {pid} is not {} (exe or creation time differ)", who.exe))),
+        }
+    }
+}
+
+impl Actuator for FakeActuator {
+    fn change(&mut self, pid: u32, who: Ident, a: &Action, journal: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<String, ActError> {
+        if !matches!(a, Action::PowerPlan(_)) {
+            self.verify(pid, who)?;
+        }
+        if self.fail {
+            return Err(ActError::Os("access denied".into()));
+        }
+        if let Action::Priority(p) = a {
+            guard_class(p.class()).map_err(ActError::Os)?;
+        }
+        let before = format!("before-{}", self.applied.len() + 1);
+        journal(&before).map_err(ActError::Journal)?;
+        self.applied.push((pid, a.clone()));
+        Ok(before)
+    }
+    fn undo(&mut self, pid: u32, who: Ident, a: &Action, before: &str) -> Result<(), ActError> {
+        if !matches!(a, Action::PowerPlan(_)) {
+            self.verify(pid, who)?;
+        }
+        if self.fail_undo {
+            return Err(ActError::Os("refused: never opened for write".into()));
+        }
+        self.undone.push((pid, a.clone(), before.to_string()));
+        Ok(())
+    }
+}
+
+pub const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+pub const HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+pub fn plan_guid(name: &str) -> Option<&'static str> {
+    match name {
+        "balanced" => Some(BALANCED),
+        "high_performance" => Some(HIGH_PERFORMANCE),
+        _ => None,
+    }
+}
+
+pub fn plan_name(guid: &str) -> Option<&'static str> {
+    match guid.to_ascii_lowercase().as_str() {
+        BALANCED => Some("balanced"),
+        HIGH_PERFORMANCE => Some("high_performance"),
+        _ => None,
+    }
+}
+
+/// `powercfg /getactivescheme` output -> GUID.
+pub fn parse_active_scheme(out: &str) -> Option<String> {
+    let i = out.find("GUID:")?;
+    out[i + 5..].split_whitespace().next().map(|s| s.to_ascii_lowercase())
+}
+
+/// Encoded "before" of a restraint: priority class and io priority.
+pub fn encode_restraint_before(class: u32, io: u32) -> String {
+    format!("{class:#x},{io}")
+}
+
+pub fn decode_restraint_before(s: &str) -> Option<(u32, u32)> {
+    let (a, b) = s.split_once(',')?;
+    Some((u32::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, b.parse().ok()?))
+}
+
+#[cfg(windows)]
+pub use win::WinActuator;
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetPriorityClass, OpenProcess, SetPriorityClass, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+        PROCESS_SUSPEND_RESUME,
+    };
+
+    thread_local! {
+        /// Write-access handles this thread obtained for another process (tests assert that
+        /// shadow mode and target checks never add one). Per thread: tests run in
+        /// parallel threads.
+        static WRITE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn write_opens() -> usize {
+        WRITE_OPENS.with(|c| c.get())
+    }
+    const WRITE_ACCESS: u32 = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SUSPEND_RESUME;
+
+    type NtOne = unsafe extern "system" fn(*mut c_void) -> i32;
+    type NtSet = unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+    type NtQuery = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *mut u32) -> i32;
+    type CpuSetsFn = unsafe extern "system" fn(*mut c_void, *const u32, u32) -> i32;
+    type SetInfoFn = unsafe extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32;
+
+    const PROCESS_IO_PRIORITY: u32 = 33;
+    const PROCESS_MEMORY_PRIORITY: i32 = 0;
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+
+    unsafe fn sym(dll: &str, name: &[u8]) -> Result<unsafe extern "system" fn() -> isize, String> {
+        let w: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
+        let m = GetModuleHandleW(w.as_ptr());
+        if m as isize == 0 {
+            return Err(format!("{dll} not loaded"));
+        }
+        GetProcAddress(m, name.as_ptr()).ok_or_else(|| format!("{} missing", String::from_utf8_lossy(name)))
+    }
+
+    #[derive(Default)]
+    pub struct WinActuator {
+        /// EcoQoS only on hybrid CPUs (plan: full restraint = ... + EcoQoS on hybrid).
+        pub hybrid: bool,
+        /// The kernel anti-cheat guard: what it refuses is never
+        /// opened for write, for a change or its undo. The engine refreshes it every loop.
+        pub ac: crate::safety::AcGuard,
+    }
+
+    struct H(HANDLE);
+    impl Drop for H {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    impl H {
+        fn p(&self) -> *mut c_void {
+            self.0 as *mut c_void
+        }
+    }
+
+    /// The ONE write-access open. In order:
+    /// 1. the expected exe on the built-in protected/anti-cheat list: refused, nothing opened;
+    /// 2. one QUERY-only handle; identity (exe + creation time) read ON IT must equal `who`, and
+    ///    the real path must pass `ac_guard` (names + anti-cheat install markers) and must not be
+    ///    refused by the anti-cheat guard `ac` (safety::AcGuard: a game, a game library exe, a
+    ///    known game or a process too new to tell, while a kernel anti-cheat is there);
+    /// 3. write rights on that SAME process object: the query handle is duplicated with write
+    ///    access. The query handle pins the process, so its pid cannot be reused meanwhile; if the
+    ///    OS refuses the duplicate, the pid is opened again WHILE pinned (so it is the same
+    ///    process) and the identity is read again on the write handle itself.
+    fn open_verified(pid: u32, who: Ident, ac: &crate::safety::AcGuard) -> Result<H, ActError> {
+        if let Some(why) = crate::safety::readonly_reason(who.exe, &[]) {
+            return Err(ActError::Os(format!("{why}: not opened for write")));
+        }
+        if who.created == 0 {
+            return Err(ActError::NotSame(format!("pid {pid}: no creation time recorded, identity cannot be verified: not opened for write")));
+        }
+        let q = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if q as isize == 0 {
+            return Err(ActError::NotSame(format!("pid {pid} is gone or not openable")));
+        }
+        let q = H(q);
+        let (path, created) = unsafe { crate::collectors::live::handle_identity(q.0) }.ok_or_else(|| ActError::NotSame(format!("pid {pid}: identity unreadable")))?;
+        let exe = crate::collectors::live::exe_name(&path);
+        if created != who.created || !exe.eq_ignore_ascii_case(who.exe) {
+            return Err(ActError::NotSame(format!("pid {pid} is now {exe}, not {} (exe or creation time differ)", who.exe)));
+        }
+        if let Some(why) = crate::safety::ac_guard(&path) {
+            return Err(ActError::Os(why));
+        }
+        if let Some(why) = ac.refuse(pid, &path, created, crate::util::now_secs()) {
+            return Err(ActError::Os(why));
+        }
+        let mut w: HANDLE = std::ptr::null_mut();
+        let me = unsafe { GetCurrentProcess() };
+        let dup = unsafe { DuplicateHandle(me, q.0, me, &mut w, WRITE_ACCESS, 0, 0) } != 0 && w as isize != 0;
+        if !dup {
+            w = unsafe { OpenProcess(WRITE_ACCESS, 0, pid) };
+            if w as isize == 0 {
+                return Err(ActError::Os(format!("cannot open pid {pid} for set-information (protected or refused)")));
+            }
+        }
+        WRITE_OPENS.with(|c| c.set(c.get() + 1));
+        let w = H(w);
+        match unsafe { crate::collectors::live::handle_identity(w.0) } {
+            Some((p, c)) if c == created && p.eq_ignore_ascii_case(&path) => Ok(w),
+            _ => Err(ActError::NotSame(format!("pid {pid}: the write handle is not {} (closed unused)", who.exe))),
+        }
+    }
+
+    fn set_class(h: &H, c: u32) -> Result<(), String> {
+        let c = guard_class(c)?;
+        if unsafe { SetPriorityClass(h.0, c) } == 0 {
+            return Err("SetPriorityClass failed".into());
+        }
+        Ok(())
+    }
+
+    fn get_class(h: &H) -> u32 {
+        unsafe { GetPriorityClass(h.0) }
+    }
+
+    fn get_io(h: &H) -> Result<u32, String> {
+        unsafe {
+            let f: NtQuery = std::mem::transmute(sym("ntdll.dll", b"NtQueryInformationProcess\0")?);
+            let mut v = 0u32;
+            let mut ret = 0u32;
+            let s = f(h.p(), PROCESS_IO_PRIORITY, &mut v as *mut u32 as *mut c_void, 4, &mut ret);
+            if s < 0 {
+                return Err(format!("query io priority failed {s:#x}"));
+            }
+            Ok(v)
+        }
+    }
+
+    fn set_io(h: &H, v: u32) -> Result<(), String> {
+        if v > 2 {
+            return Err("io priority above normal is not allowed".into());
+        }
+        unsafe {
+            let f: NtSet = std::mem::transmute(sym("ntdll.dll", b"NtSetInformationProcess\0")?);
+            let s = f(h.p(), PROCESS_IO_PRIORITY, &v as *const u32 as *const c_void, 4);
+            if s < 0 {
+                return Err(format!("set io priority failed {s:#x}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The process's default CPU sets ("" when it has none, i.e. all cores).
+    fn get_cpusets(h: &H) -> Result<Vec<u32>, String> {
+        type GetCpuSetsFn = unsafe extern "system" fn(*mut c_void, *mut u32, u32, *mut u32) -> i32;
+        unsafe {
+            let f: GetCpuSetsFn = std::mem::transmute(sym("kernel32.dll", b"GetProcessDefaultCpuSets\0")?);
+            let mut buf = vec![0u32; 64];
+            loop {
+                let mut need = 0u32;
+                if f(h.p(), buf.as_mut_ptr(), buf.len() as u32, &mut need) != 0 {
+                    buf.truncate(need as usize);
+                    return Ok(buf);
+                }
+                if need as usize <= buf.len() {
+                    return Err("GetProcessDefaultCpuSets failed".into());
+                }
+                buf.resize(need as usize, 0);
+            }
+        }
+    }
+
+    /// Every CPU set id of the machine (tests pick real ids from it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn system_cpuset_ids() -> Vec<u32> {
+        type SysCpuSetFn = unsafe extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32;
+        unsafe {
+            let Ok(p) = sym("kernel32.dll", b"GetSystemCpuSetInformation\0") else { return vec![] };
+            let f: SysCpuSetFn = std::mem::transmute(p);
+            let mut len = 0u32;
+            f(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0);
+            if len == 0 {
+                return vec![];
+            }
+            let mut buf = vec![0u8; len as usize];
+            if f(buf.as_mut_ptr(), len, &mut len, std::ptr::null_mut(), 0) == 0 {
+                return vec![];
+            }
+            let rd = |o: usize| u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+            let (mut ids, mut off) = (vec![], 0usize);
+            while off + 12 <= len as usize {
+                let size = rd(off) as usize;
+                if rd(off + 4) == 0 {
+                    ids.push(rd(off + 8));
+                }
+                if size == 0 {
+                    break;
+                }
+                off += size;
+            }
+            ids
+        }
+    }
+
+    /// The ONE reader of the "before" value: `apply` and `Actuator::before` both call it, so the
+    /// value journaled before a change is the value `apply` would have returned. Exhaustive on
+    /// purpose: a new Action variant cannot compile without its undo value.
+    fn read_before(h: &H, a: &Action) -> Result<String, String> {
+        Ok(match a {
+            Action::Priority(_) => format!("{:#x}", get_class(h)),
+            Action::IoPriority(_) => get_io(h)?.to_string(),
+            Action::CpuSets(_) => encode_cpusets(&get_cpusets(h)?),
+            Action::Restrain(_) => encode_restraint_before(get_class(h), get_io(h).unwrap_or(2)),
+            // resume needs no value
+            Action::Suspend => String::new(),
+            Action::PowerPlan(_) => return Err("power plan has no process handle".into()),
+        })
+    }
+
+    fn set_info(h: &H, class: i32, data: &[u32]) -> Result<(), String> {
+        unsafe {
+            let f: SetInfoFn = std::mem::transmute(sym("kernel32.dll", b"SetProcessInformation\0")?);
+            if f(h.p(), class, data.as_ptr() as *const c_void, (data.len() * 4) as u32) == 0 {
+                return Err("SetProcessInformation failed".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn set_cpusets(h: &H, ids: &[u32]) -> Result<(), String> {
+        unsafe {
+            let f: CpuSetsFn = std::mem::transmute(sym("kernel32.dll", b"SetProcessDefaultCpuSets\0")?);
+            let p = if ids.is_empty() { std::ptr::null() } else { ids.as_ptr() };
+            if f(h.p(), p, ids.len() as u32) == 0 {
+                return Err("SetProcessDefaultCpuSets failed".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Test only: suspend/resume a pid with no name check, as an OLDER binary (whose built-in
+    /// list lacked the name) would have done. Production writes always go through `open`.
+    #[cfg(test)]
+    pub(crate) fn raw_suspend_resume(pid: u32, suspend: bool) -> Result<(), String> {
+        let h = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
+        if h as isize == 0 {
+            return Err("open failed".into());
+        }
+        let h = H(h);
+        nt_one(&h, if suspend { b"NtSuspendProcess\0" } else { b"NtResumeProcess\0" })
+    }
+    fn nt_one(h: &H, name: &[u8]) -> Result<(), String> {
+        unsafe {
+            let f: NtOne = std::mem::transmute(sym("ntdll.dll", name)?);
+            let s = f(h.p());
+            if s < 0 {
+                return Err(format!("{} failed {s:#x}", String::from_utf8_lossy(name)));
+            }
+        }
+        Ok(())
+    }
+
+    fn powercfg(args: &[&str]) -> Result<String, String> {
+        let o = crate::util::hidden("powercfg.exe").args(args).output().map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(format!("powercfg {:?} failed", args));
+        }
+        Ok(String::from_utf8_lossy(&o.stdout).to_string())
+    }
+
+    impl WinActuator {
+        fn apply_on(&self, h: &H, a: &Action) -> Result<(), String> {
+            match a {
+                Action::Priority(p) => set_class(h, p.class()),
+                Action::IoPriority(io) => set_io(h, io.value()),
+                Action::CpuSets(ids) => set_cpusets(h, ids),
+                Action::Restrain(level) => {
+                    match level {
+                        Restraint::Light => {
+                            set_class(h, 0x4000)?;
+                            let _ = set_io(h, 1);
+                        }
+                        Restraint::Full => {
+                            set_class(h, 0x40)?;
+                            let _ = set_io(h, 0);
+                            let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[2]);
+                            if self.hybrid {
+                                let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 1, 1]);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Action::Suspend => nt_one(h, b"NtSuspendProcess\0"),
+                Action::PowerPlan(_) => Err("power plan has no process handle".into()),
+            }
+        }
+
+        fn undo_on(&self, h: &H, a: &Action, before: &str) -> Result<(), String> {
+            match a {
+                Action::Priority(_) => set_class(h, u32::from_str_radix(before.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?),
+                Action::IoPriority(_) => set_io(h, before.parse().map_err(|_| "bad before")?),
+                // restore the CPU sets the process had ("" = none = all cores)
+                Action::CpuSets(_) => set_cpusets(h, &decode_cpusets(before)?),
+                Action::Restrain(level) => {
+                    let (c, io) = decode_restraint_before(before).ok_or("bad before")?;
+                    set_class(h, c)?;
+                    let _ = set_io(h, io);
+                    if *level == Restraint::Full {
+                        let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[5]);
+                        if self.hybrid {
+                            let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 0, 0]);
+                        }
+                    }
+                    Ok(())
+                }
+                Action::Suspend => nt_one(h, b"NtResumeProcess\0"),
+                Action::PowerPlan(_) => Ok(()),
+            }
+        }
+
+        /// Test only: the current "before" value of a pid, read through a verified handle.
+        #[cfg(test)]
+        pub(crate) fn state(&self, pid: u32, a: &Action) -> Result<String, String> {
+            let (exe, created) = crate::collectors::live::identity(pid).ok_or("gone")?;
+            let h = open_verified(pid, Ident { exe: &exe, created }, &self.ac).map_err(|e| e.to_string())?;
+            read_before(&h, a)
+        }
+    }
+
+    impl Actuator for WinActuator {
+        fn change(&mut self, pid: u32, who: Ident, a: &Action, journal: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<String, ActError> {
+            if let Action::PowerPlan(p) = a {
+                let guid = plan_guid(p).ok_or_else(|| ActError::Os("unknown plan".into()))?;
+                let before = parse_active_scheme(&powercfg(&["/getactivescheme"]).map_err(ActError::Os)?).ok_or_else(|| ActError::Os("no active scheme".into()))?;
+                journal(&before).map_err(ActError::Journal)?;
+                powercfg(&["/setactive", guid]).map_err(ActError::Os)?;
+                return Ok(before);
+            }
+            // one handle: identity verified on it, the before read on it, the change written through it
+            let h = open_verified(pid, who, &self.ac)?;
+            let before = read_before(&h, a).map_err(ActError::Os)?;
+            journal(&before).map_err(ActError::Journal)?;
+            self.apply_on(&h, a).map_err(ActError::Os)?;
+            Ok(before)
+        }
+
+        fn undo(&mut self, pid: u32, who: Ident, a: &Action, before: &str) -> Result<(), ActError> {
+            if let Action::PowerPlan(_) = a {
+                powercfg(&["/setactive", before]).map_err(ActError::Os)?;
+                return Ok(());
+            }
+            let h = open_verified(pid, who, &self.ac)?;
+            self.undo_on(&h, a, before).map_err(ActError::Os)
+        }
+    }
+}
+/// CPU set ids as the journal's "before" text: decimal ids joined by ",", "" = no default sets.
+pub fn encode_cpusets(ids: &[u32]) -> String {
+    ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+}
+
+pub fn decode_cpusets(s: &str) -> Result<Vec<u32>, String> {
+    if s.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    s.split(',').map(|x| x.trim().parse::<u32>().map_err(|_| format!("bad cpu set before '{s}'"))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpuset_before_roundtrip() {
+        assert_eq!(encode_cpusets(&[]), "");
+        assert_eq!(decode_cpusets("").unwrap(), Vec::<u32>::new());
+        assert_eq!(decode_cpusets(&encode_cpusets(&[256, 258])).unwrap(), vec![256, 258]);
+        assert!(decode_cpusets("x").is_err());
+    }
+
+    /// for every process Action, on a process whose state is already non-default,
+    /// before() equals apply()'s returned before, and undo with it restores that state.
+    #[cfg(windows)]
+    #[test]
+    fn before_equals_apply_and_undo_restores_every_variant() {
+        use crate::safety::{IoPriority, Priority};
+        struct Kill(std::process::Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let ids = win::system_cpuset_ids();
+        assert!(!ids.is_empty(), "no system cpu sets");
+        let child = crate::util::hidden("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let k = Kill(child);
+        let pid = k.0.id();
+        let mut w = WinActuator::default();
+        let (exe, created) = crate::collectors::live::identity(pid).expect("identity");
+        let who = Ident { exe: &exe, created };
+        let (first, last) = (ids[0], *ids.last().unwrap());
+        let cases: Vec<(Action, Action)> = vec![
+            (Action::CpuSets(vec![first]), Action::CpuSets(vec![last])),
+            (Action::Priority(Priority::BelowNormal), Action::Priority(Priority::AboveNormal)),
+            (Action::IoPriority(IoPriority::Low), Action::IoPriority(IoPriority::Normal)),
+            (Action::Priority(Priority::AboveNormal), Action::Restrain(Restraint::Light)),
+            (Action::Priority(Priority::Normal), Action::Suspend),
+        ];
+        // A job governor on the test machine (governor2) may re-prioritise this test's own child
+        // between two reads; journaled == returned is one read and is checked strictly on every
+        // attempt, the comparisons against a separate read need one quiet attempt out of five.
+        for (setup, act) in &cases {
+            let mut last = String::new();
+            for attempt in 0..5 {
+                w.change(pid, who, setup, &mut |_| Ok(())).unwrap_or_else(|e| panic!("setup {setup:?}: {e}"));
+                let b = w.state(pid, act).unwrap_or_else(|e| panic!("before {act:?}: {e}"));
+                let mut journaled = String::new();
+                let r = w.change(pid, who, act, &mut |x| {
+                    journaled = x.to_string();
+                    Ok(())
+                });
+                let r = r.unwrap_or_else(|e| panic!("change {act:?}: {e}"));
+                assert_eq!(journaled, r, "{act:?}: the journaled before is not the returned before");
+                w.undo(pid, who, act, &r).unwrap_or_else(|e| panic!("undo {act:?}: {e}"));
+                let after = w.state(pid, act).unwrap();
+                if b == r && after == r {
+                    if let Action::CpuSets(_) = act {
+                        assert_eq!(b, first.to_string(), "the existing CPU set is the undo value, not empty");
+                    }
+                    last.clear();
+                    break;
+                }
+                last = format!("{act:?} attempt {attempt}: state before {b}, returned before {r}, state after undo {after}");
+            }
+            assert!(last.is_empty(), "before, apply and undo disagree: {last}");
+        }
+        // a journal write that fails writes nothing
+        let before = w.state(pid, &Action::Priority(Priority::High)).unwrap();
+        let r = w.change(pid, who, &Action::Priority(Priority::High), &mut |_| Err("disk full".into()));
+        assert_eq!(r, Err(ActError::Journal("disk full".into())));
+        assert_eq!(w.state(pid, &Action::Priority(Priority::High)).unwrap(), before);
+    }
+
+    /// identity is verified on the handle the write goes through. A caller that
+    /// names the right pid with another creation time (the pid reused) or another exe gets
+    /// NotSame and NOTHING is written, for a change and for an undo; no separate check exists.
+    #[cfg(windows)]
+    #[test]
+    fn identity_is_verified_on_the_writing_handle() {
+        use crate::safety::Priority;
+        let mut child = crate::util::hidden("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let pid = child.id();
+        let mut w = WinActuator::default();
+        let (exe, created) = crate::collectors::live::identity(pid).expect("identity");
+        let normal = w.state(pid, &Action::Priority(Priority::High)).unwrap();
+        let wrong_time = Ident { exe: &exe, created: created + 1 };
+        let wrong_exe = Ident { exe: "other.exe", created };
+        let unknown = Ident { exe: &exe, created: 0 };
+        let mut journaled = 0;
+        for who in [wrong_time, wrong_exe, unknown] {
+            let c = w.change(pid, who, &Action::Priority(Priority::BelowNormal), &mut |_| {
+                journaled += 1;
+                Ok(())
+            });
+            assert!(matches!(c, Err(ActError::NotSame(_))), "{who:?}: {c:?}");
+            let u = w.undo(pid, who, &Action::Priority(Priority::BelowNormal), "0x4000");
+            assert!(matches!(u, Err(ActError::NotSame(_))), "{who:?}: {u:?}");
+        }
+        let after = w.state(pid, &Action::Priority(Priority::High)).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(journaled, 0, "no journal row for a process that is not the one meant");
+        assert_eq!(after, normal, "nothing written to a pid whose identity differs");
+        // the process is gone: NotSame, nothing written
+        let gone = w.undo(pid, Ident { exe: &exe, created }, &Action::Priority(Priority::BelowNormal), "0x20");
+        assert!(matches!(gone, Err(ActError::NotSame(_))), "{gone:?}");
+    }
+
+    /// a kernel anti-cheat runs, no game is detected yet
+    /// (`pids` empty: a rule acts at first sight, before the game draws 3D). A new process is
+    /// refused before any write open, so no change exists whose undo the guard would refuse later.
+    #[cfg(windows)]
+    #[test]
+    fn first_sight_change_under_a_kernel_anti_cheat_is_refused() {
+        use crate::safety::{AcGuard, Priority};
+        let mut child = crate::util::hidden("ping.exe").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("spawn");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let pid = child.id();
+        let (exe, created) = crate::collectors::live::identity(pid).unwrap();
+        let who = Ident { exe: &exe, created };
+        let mut w = WinActuator { ac: AcGuard { installed: vec!["vgk".into()], running: vec!["vgk".into()], ..Default::default() }, ..Default::default() };
+        let w0 = win::write_opens();
+        let r = w.change(pid, who, &Action::Priority(Priority::BelowNormal), &mut |_| Ok(()));
+        let w1 = win::write_opens();
+        // the same process once it is old enough and is not a game: acted on normally
+        w.ac.installed.clear();
+        w.ac.running.clear();
+        let ok = w.change(pid, who, &Action::Priority(Priority::BelowNormal), &mut |_| Ok(()));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("kernel anti-cheat is installed")), "{r:?}");
+        assert_eq!(w1, w0, "refused before any write open");
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    /// target checks (shadow and live) use query rights only; only a live change
+    /// asks for write rights; an exe with an anti-cheat install marker next to it is never opened
+    /// for write, nor a game while a kernel anti-cheat runs (ac.pids).
+    #[cfg(windows)]
+    #[test]
+    fn shadow_checks_never_open_for_write_and_ac_guarded_games_are_refused() {
+        use crate::safety::Priority;
+        let d = crate::util::test_dir("ac-guarded");
+        let bin = d.join("Game").join("Binaries");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(d.join("Game").join("BattlEye")).unwrap();
+        let g = bin.join("shooter.exe");
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &g).expect("copy ping as shooter.exe");
+        let spawn = |exe: &str| {
+            crate::util::hidden(exe).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("spawn")
+        };
+        let mut guarded = spawn(&g.to_string_lossy());
+        let mut plain = spawn("ping.exe");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (gp, pp) = (guarded.id(), plain.id());
+        let w0 = win::write_opens();
+        let q_guarded = crate::collectors::live::query_check(gp);
+        let q_plain = crate::collectors::live::query_check(pp);
+        let w1 = win::write_opens();
+        let mut w = WinActuator::default();
+        let (ge, gc) = crate::collectors::live::identity(gp).unwrap();
+        let c_guarded = w.change(gp, Ident { exe: &ge, created: gc }, &Action::Priority(Priority::BelowNormal), &mut |_| Ok(()));
+        let w2 = win::write_opens();
+        let (pe, pc) = crate::collectors::live::identity(pp).unwrap();
+        w.ac.pids.insert(pp);
+        let c_kernel_ac = w.change(pp, Ident { exe: &pe, created: pc }, &Action::Priority(Priority::BelowNormal), &mut |_| Ok(()));
+        let w3 = win::write_opens();
+        w.ac.pids.clear();
+        let c_plain = w.change(pp, Ident { exe: &pe, created: pc }, &Action::Priority(Priority::BelowNormal), &mut |_| Ok(()));
+        let w4 = win::write_opens();
+        for c in [&mut guarded, &mut plain] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(q_guarded.as_ref().is_err_and(|e| e.contains("BattlEye")), "{q_guarded:?}");
+        assert!(q_plain.is_ok(), "{q_plain:?}");
+        assert_eq!(w1, w0, "a target check (shadow) never takes write rights");
+        // the rights the target check really asked for are query rights only
+        assert_eq!(crate::collectors::live::query_access(), 0x1000, "query_check opens with PROCESS_QUERY_LIMITED_INFORMATION only");
+        assert!(matches!(&c_guarded, Err(ActError::Os(e)) if e.contains("BattlEye")), "{c_guarded:?}");
+        assert_eq!(w2, w1, "an anti-cheat guarded game is never opened for write");
+        assert!(matches!(&c_kernel_ac, Err(ActError::Os(e)) if e.contains("kernel anti-cheat")), "{c_kernel_ac:?}");
+        assert_eq!(w3, w2, "a game under a running kernel anti-cheat is never opened for write");
+        assert!(c_plain.is_ok(), "{c_plain:?}");
+        assert!(w4 >= w3 + 1, "the live change took write rights");
+    }
+    /// an anti-cheat exe is never opened with write access, by any path.
+    #[cfg(windows)]
+    #[test]
+    fn anti_cheat_process_is_never_opened_for_write() {
+        let d = crate::util::test_dir("ac-open");
+        let ac = d.join("vgc.exe");
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", &ac).expect("copy ping as vgc.exe");
+        let mut child = crate::util::hidden(&ac.to_string_lossy())
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn vgc.exe");
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut w = WinActuator::default();
+        let (exe, created) = crate::collectors::live::identity(pid).expect("identity");
+        let who = Ident { exe: &exe, created };
+        let w0 = win::write_opens();
+        let b = w.change(pid, who, &Action::Priority(crate::safety::Priority::High), &mut |_| Ok(()));
+        let a = w.change(pid, who, &Action::Suspend, &mut |_| Ok(()));
+        let u = w.undo(pid, who, &Action::Priority(crate::safety::Priority::High), "0x20");
+        let wr = crate::collectors::live::query_check(pid);
+        let w1 = win::write_opens();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(b.as_ref().is_err_and(|e| e.to_string().contains("anti-cheat")), "{b:?}");
+        assert!(a.as_ref().is_err_and(|e| e.to_string().contains("anti-cheat")), "{a:?}");
+        assert!(u.as_ref().is_err_and(|e| e.to_string().contains("anti-cheat")), "{u:?}");
+        assert!(wr.is_err(), "query_check refuses an anti-cheat process");
+        assert_eq!(w0, w1, "no write-access handle was ever taken");
+    }
+
+    /// PROBE rt-3 item 2, on a REAL process: an older binary suspended "vgc.exe" (now on the
+    /// built-in anti-cheat list); this binary's replay leaves it suspended (decision 3: no
+    /// write-access open) and reports it as stranded. The freeze is measured by CPU time: the
+    /// child is a busy loop (cmd.exe copied as vgc.exe), so its CPU time only stops while suspended.
+    /// Run: cargo test --lib probe_stranded_suspend_real_process -- --nocapture
+    #[cfg(windows)]
+    #[test]
+    fn probe_stranded_suspend_real_process() {
+        use crate::collectors::live::{identity, usage};
+        use crate::shadow::{stranded_suspends, Enforcer, Entry};
+        let d = crate::util::test_dir("probe-stranded");
+        let ac = d.join("vgc.exe");
+        std::fs::copy(r"C:\Windows\System32\cmd.exe", &ac).expect("copy cmd as vgc.exe");
+        let mut child = crate::util::hidden(&ac.to_string_lossy())
+            .args(["/d", "/c", "for /L %i in (1,1,2000000000) do @rem"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn vgc.exe");
+        let pid = child.id();
+        let cpu = || usage(pid).map(|u| u.cpu_100ns).unwrap_or(0);
+        let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        wait(300);
+        let c0 = cpu();
+        wait(700);
+        let running = cpu() - c0;
+        // the older binary suspended it and journaled the row
+        win::raw_suspend_resume(pid, true).expect("older-binary suspend");
+        let (exe, created) = identity(pid).expect("identity");
+        let row = Entry { id: 1, ts: 1, kind: "live".into(), feature: "hold".into(), pid, exe, action: Action::Suspend, reason: "older binary".into(), before: String::new(), undo_of: None, created };
+        let mut enf = Enforcer::new(WinActuator::default(), 2);
+        let res = enf.replay(&[row], 2);
+        wait(200);
+        let c1 = cpu();
+        wait(1500);
+        let frozen_delta = cpu() - c1;
+        let stranded: Vec<u32> = stranded_suspends(&res).iter().map(|e| e.pid).collect();
+        println!("pid {pid}: cpu 100ns in 0.7 s before suspend={running}; replay kinds={:?} reason={:?}", res.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), res.first().map(|e| e.reason.clone()));
+        println!("pid {pid}: cpu 100ns in 1.5 s after replay={frozen_delta} (still suspended={}); stranded_suspends={stranded:?}", frozen_delta == 0);
+        // cleanup: the probe resumes and ends its own child
+        let _ = win::raw_suspend_resume(pid, false);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(running > 0, "the busy loop ran before the suspend");
+        assert_eq!(res.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), vec!["dropped"]);
+        assert_eq!(frozen_delta, 0, "the process stays suspended after replay (decision 3: no resume)");
+        assert_eq!(stranded, vec![pid], "the left-suspended process is reported");
+    }
+    #[test]
+    fn helpers() {
+        assert_eq!(parse_active_scheme("Power Scheme GUID: 381B4222-F694-41F0-9685-FF5BB260DF2E  (Balanced)").as_deref(), Some(BALANCED));
+        assert_eq!(plan_name(HIGH_PERFORMANCE), Some("high_performance"));
+        assert_eq!(decode_restraint_before(&encode_restraint_before(0x20, 2)), Some((0x20, 2)));
+    }
+}

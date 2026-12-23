@@ -1,0 +1,82 @@
+[package]
+name = "paceline"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Paceline: adaptive process control for Windows with a learning core"
+repository = "https://github.com/ikuyarihS/paceline"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "paceline"
+path = "src/main.rs"
+
+[[bin]]
+name = "paceline-engine"
+path = "src/bin/engine.rs"
+
+# plugins (plugins/*.json): each its own process, started by the hub (ui/Plugins.cs)
+[[bin]]
+name = "paceline-fans"
+path = "src/bin/fans.rs"
+
+[[bin]]
+name = "paceline-recbox"
+path = "src/bin/recbox.rs"
+
+# the Memory plugin's one-time admin helper (a Windows service; purges the standby list on request)
+[[bin]]
+name = "paceline-memsvc"
+path = "src/bin/memsvc.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ed25519-dalek = "2"
+getrandom = "0.2"
+# governor2 job roots: command-line regex match
+regex = "1"
+
+[features]
+# probes/s4-crash-mid-undo.ps1 only: arms engine::probe_fault (a crash at a chosen step); never shipped
+probe-faults = []
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+  # the key passphrase is typed without being shown: util::HiddenInput
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_ProcessStatus",
+  # no Windows error box in the launcher: util::no_error_boxes
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_SystemInformation",
+  "Win32_System_Power",
+  "Win32_System_Performance",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+  "Win32_Graphics_Gdi",
+  # user SID compare for the hold: live::user_sid
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  # durable journal rows: file flush on Windows handles
+  "Win32_Storage_FileSystem",
+  # process command line for the job-root regex: live::command_line
+  "Wdk_System_Threading",
+  # running kernel anti-cheat services: live::kernel_ac_running
+  "Win32_System_Services",
+  # the helper keeps its release ledger in its service key: memory::ledger_write
+  "Win32_System_Registry",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

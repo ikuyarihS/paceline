@@ -1,0 +1,4 @@
+{
+    "state":  { "current":  "0.3.0-beta.9", "last_check":  1797763371, "previous":  "0.2.0", "channel":  "beta", "bad":  ["0.3.0-beta.10"] },
+    "status":  { "state":  "up_to_date", "version":  "0.3.0-beta.9", "ts":  1797763371 }
+}

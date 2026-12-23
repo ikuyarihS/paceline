@@ -1,0 +1,828 @@
+//! Shadow-decision logger, undo journal, day-1 modes and the health report (no gate).
+//! Every decision is journaled: `shadow` (would do), `live` (done, with the before value),
+//! `denied` (safety), `failed` (OS refused), `undo` (reverted, `undo_of` = the entry id).
+use crate::actuate::{ActError, Actuator, Ident};
+use crate::config::Config;
+use crate::safety::{self, Action, Target};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Shadow,
+    Live,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub id: u64,
+    pub ts: u64,
+    pub kind: String,
+    pub feature: String,
+    pub pid: u32,
+    pub exe: String,
+    pub action: Action,
+    pub reason: String,
+    pub before: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_of: Option<u64>,
+    /// Creation time of the process (100 ns; 0 = unknown, an undo then writes nothing).
+    #[serde(default)]
+    pub created: u64,
+}
+
+/// Durable journal writer: called for every entry as it is made, before a live change is applied.
+pub type Sink = Box<dyn FnMut(&Entry) -> Result<(), String>>;
+
+/// Journal writer: ids, the pending rows for the view, and the durable sink.
+pub struct Journal {
+    pending: Vec<Entry>,
+    next_id: u64,
+    /// The engine's durable journal (fsync per row). None = in-memory only (tests, tools).
+    pub sink: Option<Sink>,
+    sink_err: Option<String>,
+}
+
+impl Journal {
+    #[allow(clippy::too_many_arguments)]
+    fn entry(&mut self, ts: u64, kind: &str, feature: &str, pid: u32, exe: &str, action: Action, reason: String, before: String, undo_of: Option<u64>, created: u64) -> Entry {
+        let e = Entry { id: self.next_id, ts, kind: kind.into(), feature: feature.into(), pid, exe: exe.into(), action, reason, before, undo_of, created };
+        self.next_id += 1;
+        if let Some(s) = self.sink.as_mut() {
+            if let Err(x) = s(&e) {
+                self.sink_err = Some(x);
+            }
+        }
+        self.pending.push(e.clone());
+        e
+    }
+}
+
+pub struct Enforcer<A: Actuator> {
+    pub act: A,
+    pub j: Journal,
+    open: Vec<Entry>,
+    /// Ids of rows reopened from the journal (`reopen`) and not undone yet.
+    reopened: HashSet<u64>,
+    /// Rows an undo took along from above the rows it was asked for (`undo_rows`), for the
+    /// loop to apply again.
+    collateral: Vec<Entry>,
+}
+
+/// Kind of a journal row that names a change Paceline could not undo because the row cannot be
+/// verified (no `created`: written by the never-released round-1 binary). Never written to;
+/// reported loudly (event + the view's "could not undo" list) with the manual fix.
+pub const UNRESTORABLE: &str = "unrestorable";
+pub const REPLAY_WHY: &str = "replay after engine restart";
+
+impl<A: Actuator> Enforcer<A> {
+    pub fn new(act: A, next_id: u64) -> Self {
+        Enforcer { act, j: Journal { pending: vec![], next_id: next_id.max(1), sink: None, sink_err: None }, open: vec![], reopened: HashSet::new(), collateral: vec![] }
+    }
+    pub fn set_sink(&mut self, s: Sink) {
+        self.j.sink = Some(s);
+    }
+    /// Safety check, then log (shadow) or change (live). A live change goes through ONE actuator
+    /// call: it opens the process once, verifies its identity on that handle,
+    /// reads the "before" there, hands it to the journal (written and synced BEFORE the change),
+    /// then writes through the same handle. A journal write that fails applies nothing; a pid
+    /// that is no longer the target process is not touched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn act(&mut self, mode: Mode, feature: &str, t: &Target, action: Action, reason: &str, readonly: &[String], now: u64) -> Entry {
+        if let Err(e) = safety::check(&action, t, readonly) {
+            return self.j.entry(now, "denied", feature, t.pid, &t.exe, action, format!("{reason}; denied: {e}"), String::new(), None, t.created);
+        }
+        match mode {
+            Mode::Shadow => self.j.entry(now, "shadow", feature, t.pid, &t.exe, action, format!("would do: {reason}"), String::new(), None, t.created),
+            Mode::Live if self.waits_for_replay(t, &action) => {
+                // base undid every reopened row at start, before any new change. While
+                // a reopened row's undo is deferred, a new change on that process (or the power
+                // plan) waits too, so the changes never stack on a row that is not undone yet.
+                let why = format!("{reason}; not changed yet: an older change on this process from before the restart is waiting to be undone");
+                self.j.entry(now, "denied", feature, t.pid, &t.exe, action, why, String::new(), None, t.created)
+            }
+            Mode::Live => {
+                let j = &mut self.j;
+                let mut row: Option<Entry> = None;
+                let who = Ident { exe: &t.exe, created: t.created };
+                let r = self.act.change(t.pid, who, &action, &mut |before: &str| {
+                    j.sink_err = None;
+                    let e = j.entry(now, "live", feature, t.pid, &t.exe, action.clone(), reason.to_string(), before.to_string(), None, t.created);
+                    let err = j.sink_err.take();
+                    row = Some(e);
+                    match err {
+                        Some(x) => Err(x),
+                        None => Ok(()),
+                    }
+                });
+                match (r, row) {
+                    (Ok(_), Some(e)) => {
+                        self.open.push(e.clone());
+                        e
+                    }
+                    (Ok(_), None) => self.j.entry(now, "failed", feature, t.pid, &t.exe, action, format!("{reason}; actuator wrote no journal row"), String::new(), None, t.created),
+                    (Err(ActError::Journal(x)), Some(e)) => {
+                        let why = format!("{reason}; journal write failed, change not applied: {x}");
+                        self.j.entry(now, "failed", feature, t.pid, &t.exe, action, why, String::new(), Some(e.id), t.created)
+                    }
+                    (Err(x), Some(e)) => self.j.entry(now, "failed", feature, t.pid, &t.exe, action, format!("{reason}; {x}"), String::new(), Some(e.id), t.created),
+                    (Err(x), None) => self.j.entry(now, "failed", feature, t.pid, &t.exe, action, format!("{reason}; {x}: not changed"), String::new(), None, t.created),
+                }
+            }
+        }
+    }
+    /// A reopened row (undo still deferred) changes the same target as `action` on `t`.
+    fn waits_for_replay(&self, t: &Target, action: &Action) -> bool {
+        let power = matches!(action, Action::PowerPlan(_));
+        self.open.iter().any(|e| {
+            self.reopened.contains(&e.id)
+                && match (power, matches!(e.action, Action::PowerPlan(_))) {
+                    (true, true) => true,
+                    (false, false) => e.pid == t.pid && t.pid != 0 && e.created == t.created,
+                    _ => false,
+                }
+        })
+    }
+    pub fn open(&self) -> &[Entry] {
+        &self.open
+    }
+    /// Undo every open (live, not yet undone) entry that matches.
+    /// Rows reopened from the journal whose replay is still deferred are left alone: only the
+    /// replay (`undo_reopened`) and the stop (`undo_all`) undo them, as base undid them at start
+    /// before any feature could (a feature undo before the replay is due would go
+    /// through a guard that is not ready, and a young process's row would fail for good).
+    /// Background calming switched off (`restraint.enabled` false, by hand or a config reload)
+    /// while calmings are open: every one is undone at once, as power and learning do when they
+    /// switch off. Nothing open: nothing written.
+    pub fn calming_switched_off(&mut self, now: u64) -> Vec<Entry> {
+        self.part_switched_off(now, &["restraint"], "background calming switched off")
+    }
+    /// The one rule for every part that is switched off (and its siblings):
+    /// a part that does not act holds no live change, so its open rows (`features`) are undone
+    /// at once with `why`. Nothing open: nothing written.
+    pub fn part_switched_off(&mut self, now: u64, features: &[&str], why: &str) -> Vec<Entry> {
+        if !self.open().iter().any(|e| features.contains(&e.feature.as_str())) {
+            return Vec::new();
+        }
+        self.undo_where(now, why, |e| features.contains(&e.feature.as_str()))
+    }
+    pub fn undo_where(&mut self, now: u64, why: &str, f: impl Fn(&Entry) -> bool) -> Vec<Entry> {
+        let reopened = std::mem::take(&mut self.reopened);
+        let out = self.undo_rows(now, why, |e| !reopened.contains(&e.id) && f(e));
+        self.reopened = reopened;
+        out
+    }
+    /// Reopened rows `ids` become this engine's own open rows (no longer waiting for a replay):
+    /// the game hold's suspends a crash left, which the staged release lets go (engine::startup_replay).
+    pub fn adopt(&mut self, ids: &HashSet<u64>) {
+        self.reopened.retain(|id| !ids.contains(id));
+    }
+    /// The replay's undo of reopened rows `ids`, newest first.
+    pub fn undo_reopened(&mut self, now: u64, why: &str, ids: &HashSet<u64>) -> Vec<Entry> {
+        self.undo_rows(now, why, |e| ids.contains(&e.id))
+    }
+    fn undo_rows(&mut self, now: u64, why: &str, f: impl Fn(&Entry) -> bool) -> Vec<Entry> {
+        let all = std::mem::take(&mut self.open);
+        let mut take: Vec<bool> = all.iter().map(&f).collect();
+        let asked = take.clone();
+        // changes on one setting of one process stack; each row's
+        // `before` is the value the row under it left. Undoing a row from under a newer open row
+        // on the same setting would write a stale value now and let the newer row put this row's
+        // change back at its own undo. So an undo takes the newer open rows on an overlapping
+        // setting with it (pop from the top, newest first); the loop applies those again
+        // (`take_collateral`). Different settings (a suspend under a priority change) are left.
+        for i in 0..all.len() {
+            if take[i] {
+                for j in i + 1..all.len() {
+                    if !take[j] && stacks_on(&all[i], &all[j]) && (!self.reopened.contains(&all[j].id) || self.reopened.contains(&all[i].id)) {
+                        take[j] = true;
+                    }
+                }
+            }
+        }
+        for (k, e) in all.iter().enumerate() {
+            if take[k] && !asked[k] {
+                self.collateral.push(e.clone());
+            }
+        }        let (mut hit, mut keep) = (vec![], vec![]);
+        for (e, t) in all.into_iter().zip(take) {
+            if t {
+                self.reopened.remove(&e.id);
+                hit.push(e);
+            } else {
+                keep.push(e);
+            }
+        }
+        self.open = keep;
+        let mut out = Vec::new();
+        for e in hit.into_iter().rev() {
+            // before any open: the built-in protected/anti-cheat list (no OpenProcess for write on
+            // those, ever), then a row with no creation time (cannot be verified: unrestorable).
+            // The config's read-only names are NOT checked here: an undo restores
+            // the process's own state from before our change, and a name marked read-only after
+            // the change must not strand it (a suspended job would stay frozen).
+            if !matches!(e.action, Action::PowerPlan(_)) {
+                let early = if !safety::may_open_for_write(&e.exe, &[]) {
+                    Some(("dropped", format!("{why}; {} is read-only: entry dropped, no write", e.exe)))
+                } else if e.created == 0 {
+                    Some((UNRESTORABLE, format!("{why}; Paceline did not record when {} started, so it cannot be sure process {} is still the same app and leaves it alone; {}", e.exe, e.pid, manual_fix(&e))))
+                } else {
+                    None
+                };
+                if let Some((kind, r)) = early {
+                    out.push(self.j.entry(now, kind, &e.feature, e.pid, &e.exe, e.action.clone(), r, e.before.clone(), Some(e.id), e.created));
+                    continue;
+                }
+            }
+            // identity (pid + exe + creation time) is verified by the undo call itself, on the
+            // handle it writes through
+            let (kind, reason) = match self.act.undo(e.pid, Ident { exe: &e.exe, created: e.created }, &e.action, &e.before) {
+                Ok(()) => ("undo", why.to_string()),
+                Err(ActError::NotSame(x)) => ("dropped", format!("{why}; {x}: entry dropped, no write")),
+                // a refused or failed undo leaves the change applied; it is never
+                // closed as a plain `undo`, but listed as could-not-undo with the manual fix
+                Err(x) => (UNRESTORABLE, format!("{why}; undo failed: {x}; {}", manual_fix(&e))),
+            };
+            out.push(self.j.entry(now, kind, &e.feature, e.pid, &e.exe, e.action.clone(), reason, e.before.clone(), Some(e.id), e.created));
+        }
+        out
+    }
+    /// open rows of processes that exited (pid gone, or now another process: its
+    /// creation time differs) are closed as `dropped` with no write, so their journal files can
+    /// rotate instead of staying pinned for the engine's whole uptime. Rows waiting for the startup
+    /// replay are left to it. `created_now(pid)` = the creation time of the process with that pid
+    /// now, 0 when none.
+    /// `created_now(pid)`: Some(0) = the process is gone, Some(t) = running since t, None = unknown.
+    /// Only a confirmed exit or a different creation time (a reused pid) closes a row; unknown keeps it
+    /// open (a failed process query must never close a row whose change is still applied).
+    pub fn close_exited(&mut self, now: u64, created_now: impl Fn(u32) -> Option<u64>) -> Vec<Entry> {
+        let (gone, keep): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.open)
+            .into_iter()
+            .partition(|e| e.pid != 0 && !self.reopened.contains(&e.id) && e.created != 0 && created_now(e.pid).is_some_and(|c| c != e.created));
+        self.open = keep;
+        gone.into_iter()
+            .map(|e| self.j.entry(now, "dropped", &e.feature, e.pid, &e.exe, e.action.clone(), format!("{} exited: nothing left to undo", e.exe), e.before.clone(), Some(e.id), e.created))
+            .collect()
+    }
+    /// "Felt worse": revert the last change on this pid.
+    pub fn undo_last_pid(&mut self, pid: u32, now: u64, why: &str) -> Option<Entry> {
+        let id = self.open.iter().rev().find(|e| e.pid == pid && !self.reopened.contains(&e.id))?.id;
+        self.undo_where(now, why, |e| e.id == id).pop()
+    }
+    /// Every open row, reopened ones included (stop, restart, replay).
+    pub fn undo_all(&mut self, now: u64, why: &str) -> Vec<Entry> {
+        self.undo_rows(now, why, |_| true)
+    }
+    /// Rows undone only because they sat on top of a row an undo was asked for (drained).
+    pub fn take_collateral(&mut self) -> Vec<Entry> {
+        std::mem::take(&mut self.collateral)
+    }
+    /// Ids of reopened rows not undone yet.
+    pub fn reopened(&self) -> &HashSet<u64> {
+        &self.reopened
+    }
+    /// Crash recovery: live entries in the journal with no undo entry are reverted now.
+    pub fn replay(&mut self, journal: &[Entry], now: u64) -> Vec<Entry> {
+        self.reopen(journal);
+        self.undo_all(now, REPLAY_WHY)
+    }
+    /// The open part of crash recovery: live entries in the journal with no undo entry become
+    /// open again (ids returned), to be undone by `undo_where` once the caller's guard is ready
+    /// (the engine defers it while a kernel anti-cheat runs, until game detection has samples).
+    pub fn reopen(&mut self, journal: &[Entry]) -> HashSet<u64> {
+        let undone: HashSet<u64> = journal.iter().filter_map(|e| e.undo_of).collect();
+        let mut ids = HashSet::new();
+        for e in journal.iter().filter(|e| e.kind == "live" && !undone.contains(&e.id)) {
+            ids.insert(e.id);
+            self.open.push(e.clone());
+        }
+        self.reopened.extend(ids.iter().copied());
+        ids
+    }
+    pub fn drain(&mut self) -> Vec<Entry> {
+        std::mem::take(&mut self.j.pending)
+    }
+}
+
+/// The settings an action writes and its undo restores.
+fn settings(a: &Action) -> &'static [&'static str] {
+    match a {
+        Action::Priority(_) => &["class"],
+        Action::IoPriority(_) => &["io"],
+        Action::Restrain(_) => &["class", "io"],
+        Action::CpuSets(_) => &["cpusets"],
+        Action::Suspend => &["suspend"],
+        Action::PowerPlan(_) => &["plan"],
+    }
+}
+
+/// `b`, newer than `a`, changed a setting `a` changed on the same thing: the same process
+/// (pid + creation time) or the power plan.
+pub fn stacks_on(a: &Entry, b: &Entry) -> bool {
+    let same = match (&a.action, &b.action) {
+        (Action::PowerPlan(_), Action::PowerPlan(_)) => true,
+        (Action::PowerPlan(_), _) | (_, Action::PowerPlan(_)) => false,
+        _ => a.pid == b.pid && a.pid != 0 && a.created == b.created,
+    };
+    same && settings(&a.action).iter().any(|s| settings(&b.action).contains(s))
+}
+
+/// What the owner can do by hand for a change Paceline could not undo.
+/// A journal `before` priority class (as GetPriorityClass returns it, "0x20"; a restraint's "0x20,2") in Task Manager's words.
+pub fn priority_words(before: &str) -> Option<&'static str> {
+    let v = u32::from_str_radix(before.split(',').next()?.trim().trim_start_matches("0x"), 16).ok()?;
+    Some(match v {
+        0x40 => "Low",
+        0x4000 => "Below normal",
+        0x20 => "Normal",
+        0x8000 => "Above normal",
+        0x80 => "High",
+        0x100 => "Realtime",
+        _ => return None,
+    })
+}
+
+pub fn manual_fix(e: &Entry) -> String {
+    match &e.action {
+        Action::Suspend => format!("resume {} by hand (Resource Monitor: right-click it, Resume process) or end it", e.exe),
+        Action::Priority(_) | Action::Restrain(_) => match priority_words(&e.before) {
+            Some(w) => format!("restart {} (its priority resets), or set it back to {w} in Task Manager", e.exe),
+            None => format!("restart {} (its priority resets), or set its priority back in Task Manager", e.exe),
+        },
+        Action::IoPriority(_) => format!("restart {} (its disk priority resets)", e.exe),
+        Action::CpuSets(_) => format!("restart {} (its core choice resets)", e.exe),
+        Action::PowerPlan(_) => "pick the power plan again in Windows Settings".into(),
+    }
+}
+
+/// Rows the view lists as "changes Paceline could not undo": every `unrestorable` row, and every
+/// Suspend left in place on a newly read-only name (stranded_suspends).
+pub fn could_not_undo(rows: &[Entry]) -> Vec<&Entry> {
+    rows.iter().filter(|e| e.kind == UNRESTORABLE || (e.kind == "dropped" && e.action == Action::Suspend && !safety::may_open_for_write(&e.exe, &[]))).collect()
+}
+/// Suspends left in place by an undo: `dropped` Suspend rows on a name of the built-in
+/// protected/anti-cheat list. Only a journal written by an older binary (whose list lacked that
+/// name) can hold one. Resuming needs a write-access open, which Paceline never asks for on such a name, so the
+/// process stays suspended: the engine reports each one as an event naming the manual fix.
+pub fn stranded_suspends(undo_out: &[Entry]) -> Vec<&Entry> {
+    undo_out.iter().filter(|e| e.kind == "dropped" && e.action == Action::Suspend && !safety::may_open_for_write(&e.exe, &[])).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feature {
+    Rules,
+    Restraint,
+    Power,
+    Hold,
+    Learner,
+}
+
+/// Data the promotion gate reads: the plan's per-machine Phase 0 "Done when".
+/// Built only by `engine::promotion_evidence` from what is ON DISK, for the engine and for
+/// `paceline status` alike.
+#[derive(Clone, Debug, Default)]
+pub struct Evidence {
+    /// Distinct days with stored samples.
+    pub baseline_days: f64,
+    /// Self-meter inside budget over the WHOLE window (the newest `baseline_days` sample days):
+    /// a stored meter sample on every window day and not one over budget.
+    pub within_budget: bool,
+    pub budget_detail: String,
+    /// Stored game sessions compared with governor2, and how many disagreed.
+    pub sessions: u32,
+    pub sessions_disagree: u32,
+    /// Stored PresentMon overhead measurements.
+    pub presentmon_rows: u32,
+    pub presentmon_detail: String,
+    pub rules_live_days: f64,
+    pub learning_off: bool,
+}
+
+/// One promotion condition, in owner terms, for `paceline status` and the view.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Condition {
+    pub key: &'static str,
+    pub met: bool,
+    pub label: String,
+    pub detail: String,
+}
+
+/// The plan's per-machine Phase 0 "Done when". ALL must hold
+/// for auto promotion. "PC and laptop" is program level: no machine waits for another.
+pub fn promotion_conditions(cfg: &Config, ev: &Evidence) -> Vec<Condition> {
+    let need = cfg.enforce.baseline_days;
+    vec![
+        Condition {
+            key: "days",
+            met: ev.baseline_days >= need as f64,
+            label: format!("{} of real data collected", crate::util::count(need as u64, "day")),
+            detail: format!("{} of {} stored", ev.baseline_days as u64, crate::util::count(need as u64, "day")),
+        },
+        Condition { key: "budget", met: ev.within_budget, label: "Paceline stayed inside its own CPU and memory budget the whole time".into(), detail: ev.budget_detail.clone() },
+        Condition {
+            key: "games",
+            met: ev.sessions >= 1 && ev.sessions_disagree == 0,
+            label: "Game detection agreed with governor2 in every game session".into(),
+            detail: if ev.sessions == 0 {
+                "no game session logged yet".into()
+            } else {
+                format!("{} of {} agreed", ev.sessions - ev.sessions_disagree, crate::util::count(ev.sessions as u64, "session"))
+            },
+        },
+        Condition { key: "presentmon", met: ev.presentmon_rows >= 1, label: "Cost of frame-time capture measured".into(), detail: ev.presentmon_detail.clone() },
+    ]
+}
+
+/// THE promotion predicate (engine and `paceline status`): every condition met.
+pub fn promotion_ready(cfg: &Config, ev: &Evidence) -> bool {
+    promotion_conditions(cfg, ev).iter().all(|c| c.met)
+}
+
+/// Day 1: every part acts from the first run. The rules,
+/// the power plan, the game hold (while `hold.enabled`, on by default) and background calming
+/// (restraint, while `restraint.enabled`; mild: level "light" by default, the LLM cannot raise it
+/// to "full", and every calming is undone when the load passes or the app comes to the front);
+/// the learner too (one setting at a time, undone when it makes frame times worse, mild arms
+/// only: learner::arms_for) unless learning is off. The four health checks
+/// (promotion_conditions, promotion_ready) are only a report the app and the view show: no
+/// part waits on them.
+pub fn mode_for(f: Feature, cfg: &Config, ev: &Evidence) -> Mode {
+    let live = match f {
+        Feature::Rules | Feature::Power => true,
+        Feature::Hold => cfg.hold.enabled,
+        Feature::Restraint => cfg.restraint.enabled,
+        Feature::Learner => cfg.learner.enabled && !ev.learning_off,
+    };
+    if live {
+        Mode::Live
+    } else {
+        Mode::Shadow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actuate::FakeActuator;
+    use crate::safety::{Priority, Restraint};
+
+    fn t(pid: u32) -> Target {
+        Target { pid, exe: "app.exe".into(), same_user: true, writable: true, created: 1000 + pid as u64, ..Default::default() }
+    }
+
+    /// restraint restrains a process, then a rule changes its priority
+    /// (the rule's `before` is the restrained class). Undoing the restraint alone would write
+    /// the old class now and the rule's undo at stop would put the restrained class back. The
+    /// undo takes the rule's row with it, newest first, and reports it for applying again; a
+    /// CPU set change on the same process (another setting) stays.
+    /// switching background calming off undoes every open calming (and only
+    /// those); a second call finds nothing to do.
+    #[test]
+    fn switching_calming_off_undoes_every_open_calming() {
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        let a = e.act(Mode::Live, "restraint", &t(100), Action::Restrain(Restraint::Light), "busy", &[], 5);
+        let b = e.act(Mode::Live, "restraint", &t(101), Action::Restrain(Restraint::Light), "busy", &[], 5);
+        let p = e.act(Mode::Live, "power", &t(0), Action::PowerPlan("high_performance".into()), "load", &[], 5);
+        let out = e.calming_switched_off(9);
+        let mut ids: Vec<_> = out.iter().filter_map(|x| x.undo_of).collect();
+        ids.sort();
+        assert_eq!(ids, vec![a.id, b.id]);
+        assert!(out.iter().all(|x| x.reason.contains("background calming switched off")));
+        assert_eq!(e.open().iter().map(|x| x.id).collect::<Vec<_>>(), vec![p.id], "other parts stay");
+        assert!(e.calming_switched_off(10).is_empty());
+        // the siblings: the hold and learning (trial and kept arms) switched off
+        let h = e.act(Mode::Live, "hold", &Target { own_job: true, ..t(102) }, Action::Suspend, "game running (g.exe)", &[], 11);
+        let l = e.act(Mode::Live, "learner", &t(103), Action::CpuSets(vec![1]), "trial", &[], 11);
+        let k = e.act(Mode::Live, "learner-kept", &t(104), Action::CpuSets(vec![2]), "kept", &[], 11);
+        let out = e.part_switched_off(12, &["hold"], "game hold switched off: jobs released");
+        assert_eq!(out.iter().filter_map(|x| x.undo_of).collect::<Vec<_>>(), vec![h.id]);
+        let mut out: Vec<_> = e.part_switched_off(13, &["learner", "learner-kept"], "learning off: learned settings undone").iter().filter_map(|x| x.undo_of).collect();
+        out.sort();
+        assert_eq!(out, vec![l.id, k.id]);
+        assert_eq!(e.open().iter().map(|x| x.id).collect::<Vec<_>>(), vec![p.id], "only the power plan is still open");
+    }
+    #[test]
+    fn an_undo_from_under_a_newer_change_on_the_same_setting_takes_it_along() {
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        let r = e.act(Mode::Live, "restraint", &t(100), Action::Restrain(Restraint::Light), "busy", &[], 5);
+        let h = e.act(Mode::Live, "rules", &t(100), Action::Priority(Priority::Idle), "rule", &[], 5);
+        let s = e.act(Mode::Live, "learner", &t(100), Action::CpuSets(vec![1]), "trial", &[], 6);
+        let other = e.act(Mode::Live, "rules", &t(101), Action::Priority(Priority::Idle), "rule", &[], 6);
+        let out = e.undo_where(7, "restraint condition passed", |x| x.feature == "restraint");
+        assert_eq!(out.iter().map(|x| x.undo_of).collect::<Vec<_>>(), vec![Some(h.id), Some(r.id)]);
+        assert_eq!(e.act.undone.last().map(|u| u.2.clone()), Some(r.before.clone()), "the restraint's before is written last");
+        assert_eq!(e.open().iter().map(|x| x.id).collect::<Vec<_>>(), vec![s.id, other.id]);
+        assert_eq!(e.take_collateral().iter().map(|x| x.id).collect::<Vec<_>>(), vec![h.id]);
+        assert!(e.take_collateral().is_empty());
+    }
+
+    #[test]
+    fn shadow_logs_and_changes_nothing() {
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        let x = e.act(Mode::Shadow, "rules", &t(100), Action::Priority(Priority::High), "rule app.exe", &[], 5);
+        assert_eq!(x.kind, "shadow");
+        assert!(x.reason.starts_with("would do"));
+        assert!(e.act.applied.is_empty());
+        assert!(e.open().is_empty());
+        let d = e.act(Mode::Shadow, "hold", &t(100), Action::Suspend, "game running", &[], 5);
+        assert_eq!(d.kind, "denied", "safety is checked in shadow mode too");
+        assert_eq!(e.drain().len(), 2);
+    }
+
+    /// rtgate-1 blocker 1: a name added to config `readonly` AFTER a live change applies to new
+    /// changes only; it never cancels the undo (hold release, stop, replay) of that change.
+    #[test]
+    fn readonly_added_later_never_strands_an_undo() {
+        let job = Target { pid: 500, exe: "node.exe".into(), same_user: true, own_job: true, writable: true, created: 5, ..Default::default() };
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        let x = e.act(Mode::Live, "hold", &job, Action::Suspend, "game running", &[], 1);
+        assert_eq!(x.kind, "live");
+        // the owner or the LLM now marks node.exe read-only: a NEW change is denied...
+        let ro = vec!["node.exe".to_string()];
+        assert_eq!(e.act(Mode::Live, "hold", &job, Action::Suspend, "again", &ro, 2).kind, "denied");
+        // ...but the quiet-window release still resumes the job it suspended
+        let r = e.undo_where(3, "quiet window passed", |x| x.feature == "hold");
+        assert_eq!(r.iter().map(|x| x.kind.as_str()).collect::<Vec<_>>(), vec!["undo"]);
+        assert_eq!(e.act.undone, vec![(500, Action::Suspend, "before-1".to_string())]);
+        assert!(e.open().is_empty());
+        // crash before the release: replay resumes it too
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        e.act(Mode::Live, "hold", &job, Action::Suspend, "game running", &[], 1);
+        let journal = e.drain();
+        let mut e2 = Enforcer::new(FakeActuator::default(), 100);
+        let r = e2.replay(&journal, 9);
+        assert_eq!(r.iter().map(|x| x.kind.as_str()).collect::<Vec<_>>(), vec!["undo"]);
+        assert_eq!(e2.act.undone, vec![(500, Action::Suspend, "before-1".to_string())]);
+    }
+    /// PROBE rt-2/rt-3: journal rows an OLDER binary applied to an exe that this binary's built-in
+    /// anti-cheat list names. Real durable journal (append_durable / Store::read_all) and real
+    /// replay; FakeActuator as the OS. Decision 3: no write, so no restore. No data lost: both
+    /// applied rows and a `dropped` row naming why stay on disk. The Suspend is reported as
+    /// stranded (the process stays suspended). Control: an unlisted exe is restored.
+    /// Run: cargo test --lib probe_replay_newly_listed -- --nocapture
+    #[test]
+    fn probe_replay_newly_listed() {
+        use crate::storage::{append_durable, Store};
+        use std::collections::HashMap;
+        let run = |label: &str, exe: &str| {
+            let dir = crate::util::test_dir(&format!("probe-newly-listed-{label}"));
+            let row = |id: u64, pid: u32, action: Action, created: u64| Entry {
+                id, ts: 1_797_700_000, kind: "live".into(), feature: "hold".into(), pid, exe: exe.into(), action,
+                reason: "applied by the older binary".into(), before: "0x20".into(), undo_of: None, created,
+            };
+            for r in [row(1, 700, Action::Priority(crate::safety::Priority::BelowNormal), 111), row(2, 701, Action::Suspend, 222)] {
+                append_durable(&dir, "journal", r.ts, &r).unwrap();
+            }
+            let journal: Vec<Entry> = Store::new(&dir, 30, u64::MAX).read_all("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            let procs: HashMap<u32, (String, u64)> = [(700, (exe.to_string(), 111)), (701, (exe.to_string(), 222))].into_iter().collect();
+            let mut enf = Enforcer::new(FakeActuator { procs: Some(procs), ..Default::default() }, 3);
+            let d2 = dir.clone();
+            enf.j.sink = Some(Box::new(move |e: &Entry| append_durable(&d2, "journal", e.ts, e).map_err(|x| x.to_string())));
+            let out = enf.replay(&journal, 1_797_700_100);
+            let disk: Vec<Entry> = Store::new(&dir, 30, u64::MAX).read_all("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            for e in &disk {
+                println!("{label}: disk id={} kind={} exe={} action={:?} undo_of={:?} reason={}", e.id, e.kind, e.exe, e.action, e.undo_of, e.reason);
+            }
+            let stranded: Vec<u32> = stranded_suspends(&out).iter().map(|e| e.pid).collect();
+            println!("{label}: replay kinds={:?} restores_written={} stranded_suspends={stranded:?}", out.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), enf.act.undone.len());
+            (out.iter().map(|e| e.kind.clone()).collect::<Vec<_>>(), enf.act.undone.len(), disk, stranded)
+        };
+        let listed = "vgc.exe";
+        assert!(crate::safety::ANTI_CHEAT.contains(&listed));
+        let (kinds, writes, disk, stranded) = run("listed", listed);
+        assert_eq!(writes, 0, "decision 3: no write-access open on an anti-cheat-listed process");
+        assert_eq!(kinds, vec!["dropped", "dropped"]);
+        for id in [1u64, 2] {
+            assert!(disk.iter().any(|e| e.id == id && e.kind == "live"), "applied row {id} lost");
+            let d = disk.iter().find(|e| e.undo_of == Some(id)).unwrap_or_else(|| panic!("no record of why row {id} was not undone"));
+            assert!(d.kind == "dropped" && d.reason.contains("read-only") && d.reason.contains(listed), "{}", d.reason);
+        }
+        assert_eq!(stranded, vec![701], "the Suspend left in place is reported (the priority row is not a freeze)");
+        let (kinds, writes, _, stranded) = run("control", "game.exe");
+        assert_eq!((kinds, writes, stranded), (vec!["undo".to_string(), "undo".to_string()], 2, vec![]));
+    }
+    #[test]
+    fn live_applies_journals_and_undoes() {
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        e.act(Mode::Live, "rules", &t(100), Action::Priority(Priority::AboveNormal), "r", &[], 1);
+        e.act(Mode::Live, "restraint", &t(200), Action::Restrain(Restraint::Light), "busy", &[], 2);
+        assert_eq!(e.act.applied.len(), 2);
+        let u = e.undo_last_pid(200, 3, "felt worse").unwrap();
+        assert_eq!((u.kind.as_str(), u.undo_of), ("undo", Some(2)));
+        assert_eq!(e.open().len(), 1);
+        let journal = e.drain();
+        // engine crash: a new enforcer replays the journal and undoes what is still open
+        let mut e2 = Enforcer::new(FakeActuator::default(), 100);
+        let undone = e2.replay(&journal, 9);
+        assert_eq!(undone.len(), 1);
+        assert_eq!(e2.act.undone[0].0, 100);
+        let mut f = Enforcer::new(FakeActuator { fail: true, ..Default::default() }, 1);
+        assert_eq!(f.act(Mode::Live, "rules", &t(5), Action::Priority(Priority::High), "r", &[], 1).kind, "failed");
+    }
+
+    #[test]
+    fn live_change_is_journaled_durably_before_it_is_applied() {
+        use std::{cell::RefCell, rc::Rc};
+        // the journal write fails: nothing is applied, nothing stays open
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        e.j.sink = Some(Box::new(|_x: &Entry| Err("disk full".to_string())));
+        let x = e.act(Mode::Live, "rules", &t(100), Action::Priority(Priority::High), "r", &[], 1);
+        assert_eq!(x.kind, "failed");
+        assert!(e.act.applied.is_empty(), "no change without its journal row on disk");
+        assert!(e.open().is_empty());
+        // the journal write succeeds: the live row (with its before) reaches the sink, then the change
+        let log: Rc<RefCell<Vec<Entry>>> = Default::default();
+        let l2 = log.clone();
+        let mut ok = Enforcer::new(FakeActuator::default(), 1);
+        ok.j.sink = Some(Box::new(move |x: &Entry| {
+            l2.borrow_mut().push(x.clone());
+            Ok(())
+        }));
+        let x = ok.act(Mode::Live, "rules", &t(100), Action::Priority(Priority::High), "r", &[], 1);
+        assert_eq!(x.kind, "live");
+        assert_eq!(ok.act.applied.len(), 1);
+        let rows = log.borrow();
+        assert_eq!((rows[0].kind.as_str(), rows[0].before.as_str()), ("live", "before-1"));
+        // the undo row is journaled too, as it is made
+        drop(rows);
+        ok.undo_all(2, "stop");
+        assert_eq!(log.borrow().last().unwrap().kind, "undo");
+    }
+
+    #[test]
+    fn replay_and_undo_check_process_identity() {
+        use std::collections::HashMap;
+        let mut src = Enforcer::new(FakeActuator::default(), 1);
+        let mut tg = t(100);
+        tg.created = 555;
+        src.act(Mode::Live, "rules", &tg, Action::Priority(Priority::High), "r", &[], 1);
+        let journal = src.drain();
+        let with = |exe: &str, created: u64| FakeActuator { procs: Some(HashMap::from([(100u32, (exe.to_string(), created))])), ..Default::default() };
+        // pid 100 now belongs to another exe: no write
+        let mut e = Enforcer::new(with("oldgame.exe", 555), 100);
+        let out = e.replay(&journal, 9);
+        assert!(e.act.undone.is_empty());
+        assert_eq!(out[0].kind, "dropped");
+        assert_eq!(out[0].undo_of, Some(journal.iter().find(|x| x.kind == "live").unwrap().id));
+        // same exe, other creation time (pid reused by a new instance): no write
+        let mut e = Enforcer::new(with("app.exe", 999), 100);
+        e.replay(&journal, 9);
+        assert!(e.act.undone.is_empty());
+        // the process is gone: no write
+        let mut e = Enforcer::new(FakeActuator { procs: Some(HashMap::new()), ..Default::default() }, 100);
+        e.replay(&journal, 9);
+        assert!(e.act.undone.is_empty());
+        // same identity: undone
+        let mut e = Enforcer::new(with("APP.EXE", 555), 100);
+        assert_eq!(e.replay(&journal, 9)[0].kind, "undo");
+        assert_eq!(e.act.undone.len(), 1);
+        // undo_all (stop, update) checks it too
+        let mut live = Enforcer::new(with("app.exe", 555), 1);
+        assert_eq!(live.act(Mode::Live, "rules", &tg, Action::Priority(Priority::High), "r", &[], 1).kind, "live");
+        live.act.procs = Some(HashMap::from([(100u32, ("other.exe".to_string(), 555u64))]));
+        assert_eq!(live.undo_all(2, "engine stopped")[0].kind, "dropped");
+        assert!(live.act.undone.is_empty());
+        // an anti-cheat entry in a journal is never opened for write
+        let mut ac = Entry { exe: "EasyAntiCheat.exe".into(), ..journal.iter().find(|x| x.kind == "live").unwrap().clone() };
+        ac.id = 4242;
+        let mut e = Enforcer::new(FakeActuator::default(), 5000);
+        assert_eq!(e.replay(&[ac], 9)[0].kind, "dropped");
+        assert!(e.act.undone.is_empty());
+    }
+
+    /// a journal row WITHOUT `created` (the shape the round-1 binary wrote) cannot
+    /// be verified: replay drops it as `unrestorable` with the manual fix, never opens or writes,
+    /// and the view's "could not undo" list names it. A row with `created` is still undone.
+    #[test]
+    fn refused_undo_is_listed_never_closed_silently() {
+        // the undo of a live change is refused (the anti-cheat guard saw the process
+        // become a game): the change stays applied, so the row is `unrestorable` with the manual
+        // fix and listed, never a plain `undo`
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        e.act(Mode::Live, "rules", &t(300), Action::Priority(Priority::BelowNormal), "rule", &[], 1);
+        e.act.fail_undo = true;
+        let out = e.undo_all(2, "engine stopped");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, UNRESTORABLE, "{:?}", out[0]);
+        assert_eq!(out[0].undo_of, Some(1));
+        assert!(out[0].reason.contains("undo failed") && out[0].reason.contains("Task Manager"), "{}", out[0].reason);
+        assert_eq!(could_not_undo(&out).len(), 1, "listed in the view and status");
+    }
+
+    #[test]
+    fn row_without_created_is_unrestorable_never_written() {
+        let old = r#"{"id":7,"ts":1797700000,"kind":"live","feature":"rules","pid":4321,"exe":"game.exe","action":{"priority":"high"},"reason":"rule game.exe","before":"0x20"}"#;
+        let row: Entry = serde_json::from_str(old).unwrap();
+        assert_eq!(row.created, 0, "fixture is the round-1 shape: no created field");
+        let mut ok = row.clone();
+        ok.id = 8;
+        ok.pid = 4322;
+        ok.created = 99;
+        let mut e = Enforcer::new(FakeActuator::default(), 100);
+        let out = e.replay(&[row, ok], 9);
+        let kinds: Vec<(u64, &str)> = out.iter().map(|x| (x.undo_of.unwrap(), x.kind.as_str())).collect();
+        assert!(kinds.contains(&(7, UNRESTORABLE)) && kinds.contains(&(8, "undo")), "{kinds:?}");
+        assert_eq!(e.act.undone.iter().map(|u| u.0).collect::<Vec<_>>(), vec![4322], "no write for the unverifiable row");
+        assert!(!e.act.verified.iter().any(|v| v.0 == 4321), "the unverifiable row is never even opened");
+        let listed = could_not_undo(&out);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].reason.contains("cannot be sure") && listed[0].reason.contains("restart") && !listed[0].reason.contains("0x"), "{}", listed[0].reason);
+        // a closed row is never replayed again
+        let mut journal: Vec<Entry> = vec![serde_json::from_str(old).unwrap()];
+        journal.extend(out);
+        let mut e2 = Enforcer::new(FakeActuator::default(), 200);
+        assert!(e2.replay(&journal, 10).is_empty());
+    }
+
+    /// the identity an undo or change is meant for travels INTO the actuator call
+    /// that writes (verified there, on its handle); a mismatch found there drops the row.
+    #[test]
+    fn identity_travels_into_the_writing_call() {
+        use std::collections::HashMap;
+        let mut tg = t(100);
+        tg.created = 555;
+        let procs = HashMap::from([(100u32, ("app.exe".to_string(), 555u64))]);
+        let mut e = Enforcer::new(FakeActuator { procs: Some(procs.clone()), ..Default::default() }, 1);
+        assert_eq!(e.act(Mode::Live, "rules", &tg, Action::Priority(Priority::High), "r", &[], 1).kind, "live");
+        // the pid is reused between the change and its undo: the undo call itself refuses
+        e.act.procs = Some(HashMap::from([(100u32, ("app.exe".to_string(), 777u64))]));
+        let out = e.undo_all(2, "stop");
+        assert_eq!(out[0].kind, "dropped");
+        assert!(e.act.undone.is_empty());
+        assert_eq!(e.act.verified, vec![(100, "app.exe".to_string(), 555), (100, "app.exe".to_string(), 555)]);
+        // a change on a pid that is no longer the target: no journal row, nothing applied
+        let mut e = Enforcer::new(FakeActuator { procs: Some(HashMap::from([(100u32, ("other.exe".to_string(), 555u64))])), ..Default::default() }, 1);
+        let x = e.act(Mode::Live, "rules", &tg, Action::Priority(Priority::High), "r", &[], 1);
+        assert_eq!((x.kind.as_str(), x.undo_of), ("failed", None));
+        assert!(e.act.applied.is_empty() && e.open().is_empty());
+        assert!(!e.drain().iter().any(|r| r.kind == "live"));
+    }
+
+    #[test]
+    fn rows_of_exited_processes_close_without_a_write() {
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        let a = e.act(Mode::Live, "rules", &t(100), Action::Priority(crate::safety::Priority::Idle), "rule", &[], 5);
+        let b = e.act(Mode::Live, "rules", &t(101), Action::Priority(crate::safety::Priority::Idle), "rule", &[], 5);
+        let c = e.act(Mode::Live, "rules", &t(102), Action::Priority(crate::safety::Priority::Idle), "rule", &[], 5);
+        // 100 runs on (same creation time), 101 exited, 102 is now another process (pid reused)
+        // a failed or empty process query (unknown for every pid) closes nothing
+        assert!(e.close_exited(8, |_| None).is_empty());
+        assert_eq!(e.open().len(), 3, "unknown never counts as gone");
+        let out = e.close_exited(9, |pid| match pid { 100 => Some(1100), 102 => Some(7), _ => Some(0) });
+        assert_eq!(out.iter().map(|x| (x.kind.as_str(), x.undo_of)).collect::<Vec<_>>(), vec![("dropped", Some(b.id)), ("dropped", Some(c.id))]);
+        assert_eq!(e.open().iter().map(|x| x.id).collect::<Vec<_>>(), vec![a.id]);
+        assert!(e.act.undone.is_empty(), "no write for a process that is gone");
+    }
+
+    #[test]
+    fn manual_fix_speaks_task_manager_words_not_hex() {
+        let e = Entry { id: 1, ts: 0, kind: "live".into(), feature: "rules".into(), pid: 9, exe: "ping.exe".into(), action: Action::Priority(crate::safety::Priority::Idle), reason: String::new(), before: "0x20".into(), undo_of: None, created: 1 };
+        assert_eq!(manual_fix(&e), "restart ping.exe (its priority resets), or set it back to Normal in Task Manager");
+        let r = Entry { action: Action::Restrain(Restraint::Light), before: "0x4000,2".into(), ..e.clone() };
+        assert!(manual_fix(&r).contains("back to Below normal"), "{}", manual_fix(&r));
+        let u = Entry { before: String::new(), ..e };
+        assert!(!manual_fix(&u).contains("0x") && !manual_fix(&u).contains("unknown"));
+    }
+
+    #[test]
+    fn day_one_modes_and_the_health_report() {
+        let mut c = Config::default();
+        // first run: no stored day, nothing measured
+        let mut ev = Evidence::default();
+        assert_eq!(mode_for(Feature::Rules, &c, &ev), Mode::Live, "rules act from the first run");
+        assert_eq!(mode_for(Feature::Power, &c, &ev), Mode::Live, "the power plan acts from the first run");
+        assert_eq!(mode_for(Feature::Hold, &c, &ev), Mode::Live, "the game hold acts from the first run (on by default)");
+        assert_eq!(mode_for(Feature::Learner, &c, &ev), Mode::Live, "the learner acts from the first run");
+        assert_eq!(mode_for(Feature::Restraint, &c, &ev), Mode::Live, "background calming acts from the first run");
+        assert_eq!(promotion_conditions(&c, &ev).iter().filter(|x| x.met).count(), 0, "the report lists all four unmet");
+        ev.learning_off = true;
+        assert_eq!(mode_for(Feature::Learner, &c, &ev), Mode::Shadow, "learning off stops it");
+        c.learner.enabled = false;
+        ev.learning_off = false;
+        assert_eq!(mode_for(Feature::Learner, &c, &ev), Mode::Shadow);
+        c.hold.enabled = false;
+        assert_eq!(mode_for(Feature::Hold, &c, &ev), Mode::Shadow);
+        // no part waits on the health report: each unmet check alone, and all of them met
+        let ev = Evidence { baseline_days: 7.5, within_budget: true, sessions: 1, presentmon_rows: 1, ..Default::default() };
+        let c = Config::default();
+        for (k, mut e) in [("all met", ev.clone()), ("days", ev.clone()), ("budget", ev.clone()), ("games none", ev.clone()), ("games disagree", ev.clone()), ("presentmon", ev.clone())] {
+            match k {
+                "days" => e.baseline_days = 0.0,
+                "budget" => e.within_budget = false,
+                "games none" => e.sessions = 0,
+                "games disagree" => e.sessions_disagree = 1,
+                "presentmon" => e.presentmon_rows = 0,
+                _ => {}
+            }
+            assert_eq!(promotion_ready(&c, &e), k == "all met", "{k}: the report itself still tells met from unmet");
+            for f in [Feature::Rules, Feature::Restraint, Feature::Power, Feature::Hold, Feature::Learner] {
+                assert_eq!(mode_for(f, &c, &e), Mode::Live, "{k}: {f:?} acts whatever the report says");
+            }
+        }
+        // background calming stops only by its own switch
+        let mut c = Config::default();
+        c.restraint.enabled = false;
+        assert_eq!(mode_for(Feature::Restraint, &c, &ev), Mode::Shadow);
+    }
+}

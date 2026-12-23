@@ -1,0 +1,13 @@
+{
+  "name": "recbox",
+  "title": "RecBox",
+  "description": "Sees when RecBox records (the installed RecBox app writing audio to disk), so Paceline gives it room.",
+  "kind": "adapter",
+  "exe": "paceline-recbox.exe",
+  "args": [],
+  "version": "0.1.0",
+  "publishes": ["recording.active", "recording.pid", "recording.write_kbps", "recbox.running"],
+  "reads": [],
+  "changes": "nothing: it only reads RecBox's process list entry and its disk write count",
+  "undo": "nothing to undo"
+}

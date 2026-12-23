@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Paceline</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%3E%3Crect%20x='0.5'%20y='0.5'%20width='15'%20height='15'%20rx='3.5'%20fill='%230a6f6a'/%3E%3Cpath%20d='M2.6%2010.2L5.6%2010.2L8%203.6L10.4%2010.2L13.4%2010.2'%20stroke='%23ffffff'%20stroke-width='2.4'%20stroke-linecap='round'%20stroke-linejoin='round'%20fill='none'/%3E%3C/svg%3E">
+<style>
+/* Tokens: DESIGN.md (every value below comes from its Tokens table) */
+:root{
+  --bg:#f4f6f7;--s1:#ffffff;--s2:#eef1f3;--s3:#e3e8eb;--line:#d6dce0;--ctrl:#8a959e;
+  --t1:#13181c;--t2:#4a5560;--t3:#5f6a74;
+  --acc:#0a6f6a;--on-acc:#ffffff;--watch:#2f3a46;--warn:#7a5200;--bad:#c2185b;--pc:#6b7883;
+  --focus:#0a6f6a;--shadow:0 4px 12px rgba(19,24,28,.10),0 1px 3px rgba(19,24,28,.08);
+  --font:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+  --fs-xs:12px;--fs-sm:13px;--fs-md:14px;--fs-body:16px;--fs-lg:20px;--fs-xl:28px;
+  --w-reg:400;--w-strong:600;--lh-h1:1.2;--lh-lead:1.25;--lh-h2:1.3;--ls-head:-.01em;
+  --sp-1:4px;--sp-2:8px;--sp-3:12px;--sp-4:16px;--sp-5:24px;--sp-6:32px;--sp-7:48px;
+  --r-sm:4px;--r-md:8px;--r-pill:999px;
+  --row:40px;
+  --hair:1px;--touch:44px;--ctl:36px;--ctl-sm:32px;--dot:8px;--stroke:2px;
+  --icon-sm:16px;--icon-md:20px;--icon-lg:24px;
+  --icon-sm-top:max(0px,calc((1lh - var(--icon-sm)) / 2));--icon-md-top:max(0px,calc((1lh - var(--icon-md)) / 2));
+  --ring:132px;--ring-sm:104px;--ring-stroke:10;--icon-stroke:1.5;--stroke-mid:1.5px;--dash:4 3;
+  --measure:62ch;--measure-act:72ch;--measure-head:40ch;--col-name:22ch;--col-why:28ch;--chart-pad-l:34px;--chart-pad-r:64px;--chart-pad-t:8px;--chart-pad-b:20px;--chart-pad-b-sm:6px;--chart-label-gap:6px;--chart-label-dy:4px;
+  --chart-h:180px;--chart-h-sm:72px;--chart-h-empty:120px;--chart-min-w:200px;--page-max:1200px;
+  --sk-short:40%;--sk-mid:60%;--sk-long:80%;
+  --d-feedback:120ms;--d-state:200ms;--d-enter:300ms;--d-exit:150ms;--d-exit-sm:80ms;
+  --e-base:cubic-bezier(.2,0,0,1);--e-enter:cubic-bezier(.05,.7,.1,1);--e-exit:cubic-bezier(.3,0,.8,.15);
+  --stagger:50ms;--travel:8px;--d-sk-wait:300ms;--d-none:0ms;--d-off:1ms;--d-say:30ms;--d-busy:400ms;--d-refresh:2000ms;--d-age:1000ms;--d-lost:6000ms;
+  color-scheme:light;
+}
+:root[data-theme="dark"]{
+  --bg:#0f1214;--s1:#161a1e;--s2:#1d2226;--s3:#252b30;--line:#2c3339;--ctrl:#5f6b75;
+  --t1:#e8ebee;--t2:#a7b0b9;--t3:#8a949e;
+  --acc:#3fb8c8;--on-acc:#062a30;--watch:#d0d8e8;--warn:#f0b84a;--bad:#f56b6b;--pc:#8f9daa;
+  --focus:#3fb8c8;--shadow:0 6px 16px rgba(0,0,0,.45),0 1px 3px rgba(0,0,0,.35);
+  color-scheme:dark;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme]){
+    --bg:#0f1214;--s1:#161a1e;--s2:#1d2226;--s3:#252b30;--line:#2c3339;--ctrl:#5f6b75;
+    --t1:#e8ebee;--t2:#a7b0b9;--t3:#8a949e;
+    --acc:#3fb8c8;--on-acc:#062a30;--watch:#d0d8e8;--warn:#f0b84a;--bad:#f56b6b;--pc:#8f9daa;
+    --focus:#3fb8c8;--shadow:0 6px 16px rgba(0,0,0,.45),0 1px 3px rgba(0,0,0,.35);
+    color-scheme:dark;
+  }
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;font:var(--w-reg) var(--fs-md)/1.5 var(--font);background:var(--bg);color:var(--t1);transition:background-color var(--d-state) var(--e-base),color var(--d-state) var(--e-base)}
+h1,h2,h3,p{margin:0}
+h1{font-size:var(--fs-lg);font-weight:var(--w-strong);line-height:var(--lh-h1);letter-spacing:var(--ls-head)}
+h2{font-size:var(--fs-md);font-weight:var(--w-strong);line-height:var(--lh-h2)}
+.num{font-variant-numeric:tabular-nums}
+.skip{position:absolute;left:var(--sp-3);top:var(--sp-2);z-index:5;display:inline-flex;align-items:center;min-height:var(--touch);padding:0 var(--sp-3);background:var(--s1);color:var(--t1);border-radius:var(--r-sm);box-shadow:var(--shadow);transform:translateY(-200%)}
+.skip:focus{transform:none}
+main:focus{outline:none}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+:focus-visible{outline:var(--stroke) solid var(--focus);outline-offset:var(--stroke)}
+.top{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap;max-width:var(--page-max);margin:0 auto;padding:var(--sp-4) var(--sp-4) var(--sp-3)}
+.mark{width:var(--icon-lg);height:var(--icon-lg);flex:none}
+.conn{display:inline-flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-sm);color:var(--t2)}
+.dot{width:var(--dot);height:var(--dot);border-radius:var(--r-pill);background:var(--ctrl);flex:none;transition:background-color var(--d-state) var(--e-base)}
+.conn[data-s="ok"] .dot{background:var(--acc)}
+.conn[data-s="off"] .dot{background:var(--bad)}
+.conn[data-s="wait"] .dot{background:var(--warn)}
+.spacer{flex:1}
+.seg{display:inline-flex;background:var(--s2);border-radius:var(--r-md);padding:var(--sp-1);gap:var(--sp-1)}
+.seg button{min-height:var(--ctl-sm);min-width:var(--touch);padding:var(--sp-1) var(--sp-3);border:0;border-radius:var(--r-sm);background:transparent;color:var(--t2);font:inherit;font-size:var(--fs-sm);cursor:pointer;transition:background-color var(--d-feedback) var(--e-base),color var(--d-feedback) var(--e-base),transform var(--d-feedback) var(--e-base)}
+.seg button:hover{background:var(--s3);color:var(--t1)}
+.seg button[aria-pressed="true"]{background:var(--s1);color:var(--t1);font-weight:var(--w-strong);box-shadow:0 0 0 var(--hair) var(--line)}
+.seg button:active{transform:scale(.98)}
+.seg button:disabled{cursor:not-allowed;color:var(--t3);background:transparent}
+main{max-width:var(--page-max);margin:0 auto;padding:0 var(--sp-4) var(--sp-7);display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:var(--sp-4)}
+.panel{grid-column:span 12;background:var(--s1);border-radius:var(--r-md);padding:var(--sp-4) var(--sp-5) var(--sp-5);min-width:0;container-type:inline-size;animation:enter var(--d-enter) var(--e-enter) both;animation-delay:calc(var(--i,0) * var(--stagger))}
+.panel>h2{margin-bottom:var(--sp-3)}
+.span-8{grid-column:span 8}.span-4{grid-column:span 4}.span-6{grid-column:span 6}
+@keyframes enter{from{opacity:0;transform:translateY(var(--travel))}to{opacity:1;transform:none}}
+.act{margin-top:var(--sp-3);font-size:var(--fs-sm);color:var(--t2);max-width:var(--measure-act)}
+.act b{color:var(--t1);font-weight:var(--w-strong)}
+.hint{font-size:var(--fs-sm);color:var(--t3)}
+.banner{grid-column:span 12;display:flex;gap:var(--sp-3);align-items:flex-start;background:var(--s1);border-radius:var(--r-md);padding:var(--sp-3) var(--sp-4);box-shadow:inset 0 0 0 var(--hair) var(--line);animation:drop var(--d-enter) var(--e-enter) both}
+.banner[hidden]{display:none}
+.banner svg{flex:none;margin-top:var(--icon-sm-top)}
+.banner.bad svg{color:var(--bad)}.banner.warn svg{color:var(--warn)}
+@keyframes drop{from{opacity:0;transform:translateY(calc(var(--travel) * -1))}to{opacity:1;transform:none}}
+.lead{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--sp-5);align-items:start}
+.lead h2{font-size:var(--fs-lg);line-height:var(--lh-lead);letter-spacing:var(--ls-head);margin-bottom:var(--sp-2);max-width:var(--measure-head);text-wrap:balance}
+.lead .sub{color:var(--t2);max-width:var(--measure);font-size:var(--fs-body);text-wrap:pretty}
+.ring{width:var(--ring);height:var(--ring);flex:none;margin:0}
+.ring text{fill:var(--t1);font:var(--w-strong) var(--fs-xl) var(--font);font-variant-numeric:tabular-nums}
+.ring .of{fill:var(--t2);font:var(--w-reg) var(--fs-xs) var(--font)}
+.seg-arc{fill:none;stroke-width:var(--ring-stroke);stroke-linecap:butt}
+.seg-arc.track{stroke:var(--s3)}
+.seg-arc.met{stroke:var(--acc);transition:opacity var(--d-state) var(--e-base)}
+.conds{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2) var(--sp-5);grid-column:1 / -1}
+.cond{display:grid;grid-template-columns:var(--icon-md) minmax(0,1fr);gap:var(--sp-2);align-items:start;padding:var(--sp-2) 0}
+.cond svg{margin-top:var(--icon-sm-top)}
+.cond .l{font-weight:var(--w-strong)}
+.cond .d{color:var(--t2);font-size:var(--fs-sm)}
+.cond[data-met="true"] svg{color:var(--acc)}
+.cond[data-met="false"] svg{color:var(--t3)}
+.feats{list-style:none;margin:0;padding:0}
+.feats li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--sp-3);align-items:center;min-height:var(--row);padding:var(--sp-2) 0;box-shadow:0 var(--hair) 0 var(--s3)}
+.feats li:last-child{box-shadow:none}
+.feats .n{font-weight:var(--w-strong)}
+.feats .d{display:block;color:var(--t2);font-size:var(--fs-sm)}
+.state{display:inline-flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-sm);font-weight:var(--w-strong);white-space:nowrap;color:var(--t1)}
+.state i{width:var(--dot);height:var(--dot);border-radius:var(--r-pill);background:var(--ctrl);transition:background-color var(--d-state) var(--e-base)}
+.state[data-k="live"] i,.state[data-k="changed"] i,.state[data-k="undone"] i{background:var(--acc)}
+.state[data-k="watch"] i,.state[data-k="would"] i{background:var(--watch)}
+.state[data-k="blocked"] i,.state[data-k="skipped"] i{background:var(--warn)}
+.state[data-k="failed"] i,.state[data-k="stuck"] i{background:var(--bad)}
+.state[data-k="paused"] i{background:transparent;box-shadow:inset 0 0 0 var(--stroke) var(--t3)}
+.facts{margin:0}
+.facts div{display:flex;flex-direction:column;justify-content:center;min-width:0;min-height:var(--row);padding:var(--sp-2) 0;box-shadow:0 var(--hair) 0 var(--s3)}
+.facts div:last-child{box-shadow:none}
+.facts dt{font-size:var(--fs-sm);color:var(--t2)}
+.facts dd{margin:0;font-weight:var(--w-strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chart{position:relative}
+.chart svg{display:block;width:100%;height:var(--chart-h);overflow:visible}
+.chart.small svg{height:var(--chart-h-sm)}
+.grid-l{stroke:var(--s3);stroke-width:var(--hair)}
+.axis-t{fill:var(--t3);font-size:var(--fs-xs);font-variant-numeric:tabular-nums}
+.ln{fill:none;stroke-width:var(--stroke);stroke-linejoin:round;stroke-linecap:round}
+.ln.pc{stroke:var(--pc)}.ln.me{stroke:var(--pc)}
+.budget-l{stroke:var(--warn);stroke-width:var(--stroke-mid);stroke-dasharray:var(--dash)}
+.lbl{font-size:var(--fs-xs);font-weight:var(--w-strong);font-variant-numeric:tabular-nums}
+.lbl.pc{fill:var(--t2)}.lbl.me{fill:var(--t2)}.lbl.bud{fill:var(--warn)}
+.cross{stroke:var(--ctrl);stroke-width:var(--hair)}
+.ico{width:var(--icon-sm);height:var(--icon-sm);flex:none}.ico.md{width:var(--icon-md);height:var(--icon-md)}
+.ico path,.ico circle,.mark path{stroke-width:var(--icon-stroke)}
+.tip{position:absolute;left:0;top:0;pointer-events:none;background:var(--s1);color:var(--t1);border-radius:var(--r-sm);box-shadow:var(--shadow);padding:var(--sp-1) var(--sp-2);font-size:var(--fs-sm);white-space:nowrap;opacity:0;transform:scale(.96);transform-origin:bottom center;transition:opacity var(--d-exit-sm) var(--e-exit),transform var(--d-exit-sm) var(--e-exit)}
+.tip.on{opacity:1;transform:none;transition:opacity var(--d-feedback) var(--e-enter),transform var(--d-feedback) var(--e-enter)}
+.chart-empty{display:flex;align-items:center;min-height:var(--chart-h-empty);color:var(--t2)}
+.meters{display:grid;gap:var(--sp-4)}
+.meter .top-row{display:flex;justify-content:space-between;gap:var(--sp-2);font-size:var(--fs-sm)}
+.meter .top-row span:first-child{color:var(--t2)}
+.bar{position:relative;height:var(--dot);border-radius:var(--r-pill);background:var(--s3);margin-top:var(--sp-2);overflow:hidden}
+.bar b{position:absolute;inset:0 auto 0 0;width:100%;border-radius:var(--r-pill);background:var(--pc);transform-origin:left center;transform:scaleX(0);transition:transform var(--d-state) var(--e-base)}
+.bar[data-over="true"] b{background:var(--bad)}
+.bar u{position:absolute;top:calc(var(--stroke) * -1);bottom:calc(var(--stroke) * -1);width:var(--stroke);background:var(--warn);text-decoration:none}
+.tbl-wrap{overflow-x:auto;margin:0 calc(var(--sp-5) * -1);padding:0 var(--sp-5)}
+table{width:100%;border-collapse:collapse;font-size:var(--fs-sm)}
+th{text-align:left;font-weight:var(--w-strong);color:var(--t2);padding:var(--sp-2) var(--sp-3) var(--sp-2) 0;box-shadow:0 var(--hair) 0 var(--line);position:sticky;top:0;background:var(--s1);white-space:nowrap}
+td{padding:var(--sp-2) var(--sp-3) var(--sp-2) 0;vertical-align:top;box-shadow:0 var(--hair) 0 var(--s3);height:var(--row)}
+tbody tr{transition:background-color var(--d-feedback) var(--e-base)}
+tbody tr:hover{background:var(--s2)}
+td.when{white-space:nowrap;color:var(--t2)}
+td.proc{font-weight:var(--w-strong);max-width:var(--col-name);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+td.why{color:var(--t2);min-width:var(--col-why)}
+.empty-state{display:grid;grid-template-columns:var(--icon-lg) minmax(0,1fr);gap:var(--sp-3);padding:var(--sp-3) 0;color:var(--t2)}
+.empty-state b{display:block;color:var(--t1);font-weight:var(--w-strong)}
+.empty-state svg{color:var(--t3);margin-top:var(--icon-md-top)}
+.toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3) var(--sp-4);margin-bottom:var(--sp-4)}
+.toolbar .lab{font-size:var(--fs-sm);color:var(--t2)}
+.ctl{display:inline-flex;align-items:center;gap:var(--sp-2);white-space:nowrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:var(--sp-2);min-height:var(--ctl);padding:0 var(--sp-4);border-radius:var(--r-sm);border:0;font:inherit;font-weight:var(--w-strong);cursor:pointer;transition:background-color var(--d-feedback) var(--e-base),transform var(--d-feedback) var(--e-base)}
+.btn.primary{background:var(--acc);color:var(--on-acc)}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn:active{transform:scale(.98)}
+.btn[aria-busy="true"]{cursor:progress}
+.btn:disabled{background:var(--s3);color:var(--t2);cursor:not-allowed}
+.why-off{font-size:var(--fs-sm);color:var(--t3)}
+.sk{display:block;height:var(--sp-3);border-radius:var(--r-sm);background:var(--s3);margin:var(--sp-2) 0;opacity:0;animation:sk-in var(--d-state) var(--e-base) var(--d-sk-wait) forwards}
+.sk.w60{width:var(--sk-mid)}.sk.w40{width:var(--sk-short)}.sk.w80{width:var(--sk-long)}.sk.tall{height:var(--chart-h-empty)}
+@keyframes sk-in{to{opacity:1}}
+@container (max-width:560px){
+  .conds{grid-template-columns:minmax(0,1fr)}
+
+  td.feat,th.feat{display:none}
+}
+@media (max-width:900px){.span-8,.span-4,.span-6{grid-column:span 12}}
+@media (max-width:560px){
+  .top{padding:var(--sp-3) var(--sp-3) var(--sp-2)}
+  main{padding:0 var(--sp-3) var(--sp-6);gap:var(--sp-3)}
+  .panel{padding:var(--sp-3) var(--sp-4) var(--sp-4)}
+  .tbl-wrap{margin:0 calc(var(--sp-4) * -1);padding:0 var(--sp-4)}
+  .lead{grid-template-columns:minmax(0,1fr)}
+  .ring{order:-1;width:var(--ring-sm);height:var(--ring-sm)}
+  .btn,.seg button{min-height:var(--touch)}
+  td.when,th.when{position:sticky;left:0;background:var(--s1)}
+  table.stack thead{display:none}
+  table.stack tr{display:block;padding:var(--sp-2) 0;box-shadow:0 var(--hair) 0 var(--s3)}
+  table.stack td{display:block;height:auto;box-shadow:none;padding:var(--sp-1) 0;max-width:none;min-width:0;white-space:normal;position:static}
+  table.stack td[data-l]::before{content:attr(data-l);display:block;font-size:var(--fs-xs);font-weight:var(--w-reg);color:var(--t3)}
+}
+@media (prefers-reduced-motion:reduce){
+  .panel,.banner{animation:enter-fade var(--d-state) linear both;animation-delay:var(--d-none)}
+  @keyframes enter-fade{from{opacity:0}to{opacity:1}}
+  .btn:active,.seg button:active{transform:none}
+  .tip,.tip.on{transform:none}
+  .bar b{transition:none}
+  .sk{animation-delay:var(--d-sk-wait);animation-duration:var(--d-off)}
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <svg class="mark" viewBox="0 0 16 16" aria-hidden="true"><rect x="0.5" y="0.5" width="15" height="15" rx="3.5" fill="#0a6f6a"/><path d="M2.6 10.2L5.6 10.2L8 3.6L10.4 10.2L13.4 10.2" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+  <h1>Paceline</h1>
+  <span class="conn" id="conn" data-s="wait"><i class="dot" aria-hidden="true"></i><span id="connText">Connecting</span></span>
+  <span class="hint num" id="age"></span>
+  <span class="spacer"></span>
+  <div class="seg" role="group" aria-label="Colour theme">
+    <button type="button" data-theme-set="auto" aria-pressed="true">Auto</button>
+    <button type="button" data-theme-set="light" aria-pressed="false">Light</button>
+    <button type="button" data-theme-set="dark" aria-pressed="false">Dark</button>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+  <div class="banner bad" id="lost" role="status" hidden>
+    <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="none" stroke="currentColor"/><path d="M8 4.5v4.5M8 11v.5" stroke="currentColor" stroke-linecap="round"/></svg>
+    <p id="lostText"></p>
+  </div>
+  <div class="banner warn" id="stuckBanner" role="status" hidden>
+    <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 15 14H1z" fill="none" stroke="currentColor" stroke-linejoin="round"/><path d="M8 6v4M8 12v.5" stroke="currentColor" stroke-linecap="round"/></svg>
+    <p id="stuckText"></p>
+  </div>
+  <section class="panel lead" style="--i:0" aria-labelledby="leadTitle">
+    <div>
+      <h2 id="leadTitle">Waiting for Paceline</h2>
+      <p class="sub" id="leadSub"><span class="sk w80"></span><span class="sk w60"></span></p>
+    </div>
+    <svg class="ring" id="ring" viewBox="0 0 132 132" role="img" aria-label="Health checks met"></svg>
+    <ol class="conds" id="conds"></ol>
+    <p class="act" id="leadAct" style="grid-column:1 / -1"></p>
+  </section>
+  <section class="panel span-8 chart" style="--i:1" aria-labelledby="cpuTitle">
+    <h2 id="cpuTitle">How busy your PC is</h2>
+    <div id="cpuBox"><span class="sk tall"></span></div>
+    <div class="tip" id="cpuTip" aria-hidden="true"></div>
+    <p class="act" id="cpuAct"></p>
+  </section>
+  <section class="panel span-4" style="--i:2" aria-labelledby="costTitle">
+    <h2 id="costTitle">What Paceline itself costs</h2>
+    <div class="meters" id="meters"><span class="sk w80"></span><span class="sk w60"></span></div>
+    <div class="chart small" id="selfBox"></div>
+    <p class="act" id="costAct"></p>
+  </section>
+  <section class="panel span-6" style="--i:3" aria-labelledby="featTitle">
+    <h2 id="featTitle">What each part is doing</h2>
+    <ul class="feats" id="cards"><li><span class="sk w60"></span></li><li><span class="sk w40"></span></li></ul>
+  </section>
+  <section class="panel span-6" style="--i:4" aria-labelledby="nowTitle">
+    <h2 id="nowTitle">Right now</h2>
+    <dl class="facts" id="facts"><div><span class="sk w60"></span></div></dl>
+  </section>
+  <section class="panel" style="--i:5" aria-labelledby="stuckTitle">
+    <h2 id="stuckTitle">Changes Paceline could not undo</h2>
+    <div id="stuck"><span class="sk w60"></span></div>
+  </section>
+  <section class="panel" style="--i:6" aria-labelledby="logTitle">
+    <h2 id="logTitle">Recent decisions</h2>
+    <div class="toolbar">
+      <button type="button" class="btn primary" id="felt">Felt worse: undo the last change</button>
+      <span class="ctl"><span class="lab" id="learnLab">Learning</span>
+      <span class="seg" role="group" aria-labelledby="learnLab">
+        <button type="button" id="learnOn" aria-pressed="false">On</button>
+        <button type="button" id="learnOff" aria-pressed="false">Off</button>
+      </span></span>
+      <span class="ctl"><span class="lab" id="bootLab">Start with Windows</span>
+      <span class="seg" role="group" aria-labelledby="bootLab">
+        <button type="button" id="bootOn" aria-pressed="false">On</button>
+        <button type="button" id="bootOff" aria-pressed="false">Off</button>
+      </span></span>
+      <span class="why-off" id="ctlWhy"></span>
+    </div>
+    <div class="tbl-wrap" role="region" aria-labelledby="logTitle" tabindex="0">
+      <table class="stack">
+        <thead><tr><th class="when">When</th><th>Outcome</th><th class="feat">Part</th><th>App</th><th>What</th><th>Why</th></tr></thead>
+        <tbody id="log"><tr><td colspan="6"><span class="sk w60"></span></td></tr></tbody>
+      </table>
+    </div>
+    <p class="act" id="logAct">Felt a game or app get worse? Press <b>Felt worse</b>: Paceline undoes its last change on the app in front and avoids that setting from then on.</p>
+  </section>
+  <p class="sr" id="say" role="status" aria-live="polite"></p>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const count=(n,w)=>`${n} ${w}${n===1?"":"s"}`;
+const served=location.protocol==="http:"||location.protocol==="https:";
+const ICON={
+  met:'<svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7" fill="currentColor" opacity=".16"/><path d="m4.8 8.2 2.2 2.2 4.2-4.6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  unmet:'<svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-dasharray="2.4 2.2"/></svg>',
+  ok:'<svg class="ico md" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor"/><path d="m5.2 8.2 1.9 1.9 3.7-4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  wait:'<svg class="ico md" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor"/><path d="M8 4.6V8l2.2 1.4" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>'
+};
+const PART={rules:["Your app rules","Priority and cores you set per app"],restraint:["Background calming","Slows busy background apps while you work"],power:["Power plan","High performance only when it pays off"],hold:["Game hold","Pauses our own jobs while you play"],learner:["Learning","Tries one setting at a time per game, keeps what wins"]};
+const OUT={shadow:["would","Only logged"],live:["changed","Done"],denied:["blocked","Blocked"],failed:["failed","Failed"],undo:["undone","Undone"],dropped:["skipped","Skipped"],unrestorable:["stuck","Could not undo"]};
+const PRIO={idle:"lowest",below_normal:"below normal",normal:"normal",above_normal:"above normal",high:"high"};
+function what(a){
+  if(a==null)return "-";
+  if(typeof a==="string")return a==="suspend"?"Pause":a;
+  const k=Object.keys(a)[0],v=a[k];
+  switch(k){
+    case "priority":return "Priority: "+(PRIO[v]||v);
+    case "io_priority":return "Disk priority: "+String(v).replace("_"," ");
+    case "cpu_sets":return Array.isArray(v)&&v.length?"Run on "+v.length+" chosen cores":"Run on all cores";
+    case "restrain":return v==="full"?"Calm down: strong":"Calm down: light";
+    case "power_plan":return "Power plan: "+String(v).replace("_"," ");
+    default:return k;
+  }
+}
+function dur(s){s=Math.max(0,Math.round(s));const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60),x=s%60;
+  if(d)return d+"d"+String(h).padStart(2,"0")+"h";if(h)return h+"h"+String(m).padStart(2,"0")+"m";if(m)return m+"m"+String(x).padStart(2,"0")+"s";return x+"s"}
+function ago(ts){const s=Date.now()/1000-ts;if(s<45)return "just now";if(s<3600)return dur(s)+" ago";return new Date(ts*1000).toLocaleString([],{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"})}
+function abs(ts){return new Date(ts*1000).toLocaleString()}
+function say(t){$("say").textContent="";setTimeout(()=>{$("say").textContent=t},T("--d-say"))}
+function stateTag(k,label){return `<span class="state" data-k="${k}"><i aria-hidden="true"></i>${esc(label)}</span>`}
+function setTheme(t){
+  if(t==="auto")document.documentElement.removeAttribute("data-theme");else document.documentElement.setAttribute("data-theme",t);
+  for(const b of document.querySelectorAll("[data-theme-set]"))b.setAttribute("aria-pressed",String(b.dataset.themeSet===t));
+  try{localStorage.setItem("paceline-theme",t)}catch(e){}
+}
+for(const b of document.querySelectorAll("[data-theme-set]"))b.addEventListener("click",()=>setTheme(b.dataset.themeSet));
+try{setTheme(localStorage.getItem("paceline-theme")||"auto")}catch(e){setTheme("auto")}
+function ring(conds){
+  const svg=$("ring"),n=Math.max(conds.length,1),r=52,c=66,gap=6;
+  const met=conds.filter(x=>x.met).length;
+  const arc=i=>{const a0=(i/n)*2*Math.PI-Math.PI/2+gap/2/r,a1=((i+1)/n)*2*Math.PI-Math.PI/2-gap/2/r;
+    return `M${(c+r*Math.cos(a0)).toFixed(2)} ${(c+r*Math.sin(a0)).toFixed(2)} A${r} ${r} 0 0 1 ${(c+r*Math.cos(a1)).toFixed(2)} ${(c+r*Math.sin(a1)).toFixed(2)}`};
+  let h="";
+  for(let i=0;i<n;i++)h+=`<path class="seg-arc track" d="${arc(i)}"/>`;
+  conds.forEach((x,i)=>{h+=`<path class="seg-arc met" d="${arc(i)}" style="opacity:${x.met?1:0}"/>`});
+  h+=conds.length?`<text x="66" y="70" text-anchor="middle">${met}</text><text class="of" x="66" y="90" text-anchor="middle">of ${conds.length} met</text>`:"";
+  svg.innerHTML=h;svg.setAttribute("aria-label",conds.length?`${met} of ${conds.length} checks met`:"No checks yet");
+  // no conditions (no data): no ring at all, never a bare track fragment
+  svg.style.display=conds.length?"":"none";
+}
+const NEXT={days:"Leave Paceline running: this check needs more days of real data.",budget:"Nothing to do: the budget check passes once 7 clean days are on record.",games:"Play a game with Paceline running, so it can check that it spots games correctly.",presentmon:"Put PresentMon in Paceline's tools folder and play once, so the cost of frame-time capture gets measured."};
+function lead(s){
+  const p=s.promotion||{},conds=p.conditions||[],m=s.modes||{};
+  const anyLive=Object.values(m).some(v=>v==="live");
+  const met=conds.filter(x=>x.met).length;
+  $("leadTitle").textContent=anyLive?"Acting: Paceline is changing how apps run":"Watching only: nothing on your PC is changed yet";
+  $("leadSub").textContent=anyLive?`Rules, the power plan, the game hold and background calming act from the first run. Learning tries one mild change at a time and undoes it when games run worse. The ${conds.length} health checks below are a report on this PC's data: nothing waits on them.`
+    :"Every part is switched off in the settings file, so nothing is changed. The health checks below still show how the data looks.";
+  ring(conds);
+  $("conds").innerHTML=conds.map(x=>`<li class="cond" data-met="${!!x.met}">${x.met?ICON.met:ICON.unmet}<div><span class="sr">${x.met?"Met":"Not met"}: </span><span class="l">${esc(x.label)}</span><div class="d">${esc(x.detail)}</div></div></li>`).join("");
+  const first=conds.find(x=>!x.met);
+  $("leadAct").innerHTML=first?`<b>Next:</b> ${esc(NEXT[first.key]||first.label)}`:(conds.length?"<b>Nothing to do:</b> every check is met.":"");
+}
+// chart geometry comes from the CSS tokens (DESIGN.md chart.*), never from numbers in the script
+const T=n=>parseFloat(getComputedStyle(document.documentElement).getPropertyValue(n))||0;
+function lineChart(box,pts,opt){
+  const G=T("--chart-label-gap"),D=T("--chart-label-dy");
+  const W=Math.max(box.clientWidth,T("--chart-min-w")),H=opt.h,padL=opt.padL??T("--chart-pad-l"),padR=opt.padR??T("--chart-pad-r"),padT=T("--chart-pad-t"),padB=opt.axis?T("--chart-pad-b"):T("--chart-pad-b-sm");
+  const t0=pts[0].t,t1=pts[pts.length-1].t,span=Math.max(t1-t0,1),max=opt.max;
+  const X=t=>padL+(t-t0)/span*(W-padL-padR),Y=v=>padT+(1-Math.min(v,max)/max)*(H-padT-padB);
+  let h=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(opt.aria)}">`;
+  for(const g of opt.grid||[])h+=`<line class="grid-l" x1="${padL}" x2="${W-padR}" y1="${Y(g).toFixed(1)}" y2="${Y(g).toFixed(1)}"/><text class="axis-t" x="${padL-G}" y="${(Y(g)+D).toFixed(1)}" text-anchor="end">${g}${opt.unit}</text>`;
+  if(opt.budget!=null)h+=`<line class="budget-l" x1="${padL}" x2="${W-padR}" y1="${Y(opt.budget).toFixed(1)}" y2="${Y(opt.budget).toFixed(1)}"/><text class="lbl bud" x="${W-padR+G}" y="${(Y(opt.budget)+D).toFixed(1)}">budget</text>`;
+  h+=`<path class="ln ${opt.cls}" d="${pts.map((p,i)=>(i?"L":"M")+X(p.t).toFixed(1)+" "+Y(p.v).toFixed(1)).join(" ")}"/>`;
+  const last=pts[pts.length-1];
+  if(opt.label){const ly=opt.budget!=null&&Math.abs(Y(last.v)-Y(opt.budget))<3.5*D?Y(last.v)+4*D:Y(last.v)+D;h+=`<text class="lbl ${opt.cls}" x="${(X(last.t)+G).toFixed(1)}" y="${ly.toFixed(1)}">${esc(opt.label(last.v))}</text>`}
+  if(opt.axis)h+=`<text class="axis-t" x="${padL}" y="${H-D}">${esc(dur(span))} ago</text><text class="axis-t" x="${W-padR}" y="${H-D}" text-anchor="end">now</text>`;
+  if(opt.cross)h+=`<line class="cross" id="${opt.cross}" x1="0" x2="0" y1="${padT}" y2="${H-padB}" visibility="hidden"/>`;
+  box.innerHTML=h+"</svg>";
+  return {X,Y};
+}
+let cpuPts=[],cpuIdx=-1,cpuGeom=null,selfPts=[];
+function drawCpu(){
+  const box=$("cpuBox");
+  if(cpuPts.length<2){box.innerHTML=`<div class="chart-empty">${served&&everOk?"Collecting: the chart fills in as Paceline takes samples, one every 1 to 2 seconds.":"No data while Paceline is not running."}</div>`;return}
+  const now=cpuPts[cpuPts.length-1];
+  cpuGeom=lineChart(box,cpuPts,{h:T("--chart-h"),max:100,grid:[0,50,100],unit:"%",cls:"pc",axis:true,cross:"cpuCross",aria:`Whole PC CPU load over the last ${dur(now.t-cpuPts[0].t)}, now ${Math.round(now.v)} percent. Focus and use the arrow keys to read each sample.`,label:v=>Math.round(v)+"% now"});
+  const svg=box.querySelector("svg");svg.setAttribute("tabindex","0");
+  svg.addEventListener("pointermove",e=>{const r=svg.getBoundingClientRect(),x=(e.clientX-r.left)*(svg.viewBox.baseVal.width/r.width);let bi=0,bd=1e9;cpuPts.forEach((p,i)=>{const dd=Math.abs(cpuGeom.X(p.t)-x);if(dd<bd){bd=dd;bi=i}});showTip(bi,false)});
+  svg.addEventListener("pointerleave",hideTip);svg.addEventListener("blur",hideTip);
+  svg.addEventListener("keydown",e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();cpuIdx=cpuIdx<0?cpuPts.length-1:Math.max(0,Math.min(cpuPts.length-1,cpuIdx+(e.key==="ArrowLeft"?-1:1)));showTip(cpuIdx,true)}else if(e.key==="Escape")hideTip()});
+}
+function showTip(i,announce){
+  const p=cpuPts[i],box=$("cpuBox"),svg=box.querySelector("svg");if(!p||!svg)return;cpuIdx=i;
+  const k=svg.getBoundingClientRect().width/svg.viewBox.baseVal.width,x=cpuGeom.X(p.t),y=cpuGeom.Y(p.v);
+  const cr=$("cpuCross");if(cr){cr.setAttribute("x1",x);cr.setAttribute("x2",x);cr.setAttribute("visibility","visible")}
+  const tip=$("cpuTip");tip.textContent=`${Math.round(p.v)}% at ${new Date(p.t*1000).toLocaleTimeString()}`;
+  tip.style.left=Math.max(box.offsetLeft,Math.min(box.offsetLeft+box.clientWidth-tip.offsetWidth,box.offsetLeft+x*k-tip.offsetWidth/2))+"px";tip.style.top=(box.offsetTop+y*k-tip.offsetHeight-T("--sp-2"))+"px";tip.classList.add("on");
+  if(announce)say(tip.textContent);
+}
+function hideTip(){$("cpuTip").classList.remove("on");const cr=$("cpuCross");if(cr)cr.setAttribute("visibility","hidden");cpuIdx=-1}
+function drawSelf(){
+  const box=$("selfBox");
+  if(selfPts.length<2){box.innerHTML="";return}
+  lineChart(box,selfPts,{h:T("--chart-h-sm"),max:1,grid:[],unit:"%",cls:"me",budget:.5,padL:T("--sp-1"),padR:T("--chart-pad-r"),aria:"Paceline's own CPU, 1-minute average, against its 0.5 percent budget",label:v=>v.toFixed(2)+"%"});
+}
+new ResizeObserver(()=>{if(cpuIdx<0)drawCpu();drawSelf()}).observe($("cpuBox"));
+function meter(label,val,max,budget,unit,digits){
+  const over=val>budget,pct=Math.min(val/max,1);
+  return `<div class="meter"><div class="top-row"><span>${esc(label)}</span><span class="num"><b>${val.toFixed(digits)}${unit}</b> of ${budget}${unit} budget</span></div><div class="bar" data-over="${over}" role="img" aria-label="${esc(label)} ${val.toFixed(digits)}${unit}, budget ${budget}${unit}${over?", over budget":""}"><b style="transform:scaleX(${pct.toFixed(3)})"></b><u style="left:${(budget/max*100).toFixed(1)}%"></u></div></div>`;
+}
+function features(m,off){
+  $("cards").innerHTML=["rules","restraint","power","hold","learner"].map(k=>{const live=m[k]==="live",paused=k==="learner"&&off;return `<li class="card"><div><span class="n">${esc(PART[k][0])}</span><span class="d">${esc(PART[k][1])}</span></div>${paused?stateTag("paused","Paused"):stateTag(live?"live":"watch",live?"Acting":"Watching")}</li>`}).join("");
+}
+function facts(s){
+  const rows=[["Game in front",s.game||"None"],["App in front",s.foreground||"-"],["Power",s.on_ac===false?"Battery":"Plugged in"],["Data collected",count(Math.floor(s.baseline_days||0),"day")],["Paceline version",s.version||"-"]];
+  if((s.kernel_anti_cheat||[]).length)rows.push(["Anti-cheat running",`${s.kernel_anti_cheat.join(", ")}: games are left untouched`]);
+  $("facts").innerHTML=rows.map(r=>`<div><dt>${esc(r[0])}</dt><dd title="${esc(r[1])}">${esc(r[1])}</dd></div>`).join("");
+}
+function stuck(list){
+  if(!list.length){
+    $("stuck").innerHTML=`<div class="empty-state">${ICON.ok}<div><b>None</b>Every change Paceline made was undone or is still tracked, so it can be undone.</div></div>`;
+    $("stuckBanner").hidden=true;return;
+  }
+  $("stuckBanner").hidden=false;
+  $("stuckText").textContent=`${list.length} change${list.length>1?"s":""} could not be undone by Paceline. Each one below says how to fix it by hand.`;
+  $("stuck").innerHTML=`<div class="tbl-wrap" role="region" aria-label="Changes Paceline could not undo" tabindex="0"><table class="stack"><thead><tr><th class="when">When</th><th>App</th><th>What changed</th><th>How to fix it</th></tr></thead><tbody>${
+    list.slice().reverse().map(e=>`<tr><td class="when num" title="${esc(abs(e.ts))}">${esc(ago(e.ts))}</td><td class="proc" data-l="App" title="${esc(e.exe)}">${esc(e.exe)}</td><td data-l="What changed">${esc(what(e.action))}</td><td class="why" data-l="How to fix it">${esc(e.fix)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+function decisions(rec){
+  if(!rec.length){$("log").innerHTML=`<tr><td colspan="6"><div class="empty-state">${ICON.wait}<div><b>No decisions yet</b>Each time Paceline would change an app, or does, it shows here with the reason. Open a game or a busy app to see the first ones.</div></div></td></tr>`;return}
+  $("log").innerHTML=rec.slice().reverse().map(e=>{const o=OUT[e.kind]||["skipped",e.kind];const part=PART[e.feature]?PART[e.feature][0]:(e.feature==="learner-kept"?"Learning":e.feature);
+    return `<tr><td class="when num" title="${esc(abs(e.ts))}">${esc(ago(e.ts))}</td><td>${stateTag(o[0],o[1])}</td><td class="feat">${esc(part)}</td><td class="proc" data-l="App" title="${esc(e.exe)} (pid ${esc(e.pid)})">${esc(e.exe||"-")}</td><td data-l="What">${esc(what(e.action))}</td><td class="why" data-l="Why">${esc(String(e.reason||"-").replace(/^would do: /,""))}</td></tr>`}).join("");
+}
+function learnState(off){$("learnOn").setAttribute("aria-pressed",String(!off));$("learnOff").setAttribute("aria-pressed",String(!!off))}
+let lastOk=0,everOk=false;
+function conn(s,t){$("conn").dataset.s=s;$("connText").textContent=t}
+function ageText(){
+  if(!served||!lastOk){$("age").textContent="";return}
+  $("age").textContent="updated "+dur((Date.now()-lastOk)/1000)+" ago";
+  if(everOk&&Date.now()-lastOk>T("--d-lost")){$("lost").hidden=false;$("lostText").textContent=`Lost contact with Paceline ${dur((Date.now()-lastOk)/1000)} ago. Showing the last data it sent. If it does not come back, start Paceline again from the Start menu.`;conn("off","Not reachable")}
+}
+async function post(p,btn,done){
+  if(!served)return;
+  if(btn)btn.setAttribute("aria-busy","true");
+  try{const r=await fetch(p,{method:"POST",headers:{"X-Paceline":"1"}});if(!r.ok)throw new Error(String(r.status));if(done)say(done)}
+  catch(e){say("Paceline did not take that request. Check that it is running, then try again.")}
+  finally{if(btn)setTimeout(()=>btn.removeAttribute("aria-busy"),T("--d-busy"));tick()}
+}
+$("felt").onclick=()=>post("/api/felt-worse",$("felt"),"Asked Paceline to undo its last change on the app in front.");
+$("learnOn").onclick=()=>post("/api/learning/on",null,"Learning turned on.");
+$("learnOff").onclick=()=>post("/api/learning/off",null,"Learning turned off: running trials stop and are undone.");
+// Start with Windows: read once at load and after each change (each read runs reg.exe, so not every tick)
+function bootState(on){$("bootOn").setAttribute("aria-pressed",String(on===true));$("bootOff").setAttribute("aria-pressed",String(on===false))}
+async function bootRead(){try{const r=await fetch("/api/startup",{cache:"no-store"});if(!r.ok)throw 0;bootState((await r.json()).on)}catch(e){bootState(null)}}
+async function bootSet(on){
+  if(!served)return;
+  try{const r=await fetch("/api/startup/"+(on?"on":"off"),{method:"POST",headers:{"X-Paceline":"1"}});if(!r.ok)throw 0;const d=await r.json();bootState(d.on);
+    say(d.on?"Paceline now starts when you sign in to Windows.":"Paceline no longer starts with Windows.")}
+  catch(e){say("Could not change Start with Windows. Check that Paceline is running, then try again.");bootRead()}
+}
+$("bootOn").onclick=()=>bootSet(true);$("bootOff").onclick=()=>bootSet(false);
+// every panel says one thing while there is no sample: not running, or started and waiting
+function fill(msg,status,logHead,logText){
+  $("leadAct").textContent="";$("conds").innerHTML="";ring([]);drawCpu();
+  $("meters").innerHTML=`<p class="hint">${esc(msg)}</p>`;$("costAct").textContent="";$("cpuAct").textContent="";
+  $("cards").innerHTML=`<li><span class="d">${esc(msg)}</span></li>`;
+  $("facts").innerHTML=`<div><dt>Status</dt><dd title="${esc(status)}">${esc(status)}</dd></div>`;$("stuck").innerHTML=`<p class="hint">${esc(msg)}</p>`;
+  $("log").innerHTML=`<tr><td colspan="6"><div class="empty-state">${ICON.wait}<div><b>${esc(logHead)}</b>${esc(logText)}</div></div></td></tr>`;
+}
+function offline(){
+  fill("No data while Paceline is not running.","No data while Paceline is not running.","No data","Start Paceline, then its decisions show here as they happen.");
+  for(const id of ["felt","learnOn","learnOff","bootOn","bootOff"])$(id).disabled=true;
+  $("ctlWhy").textContent="These buttons work while Paceline runs.";
+}
+function starting(){
+  fill("Waiting for the first sample.","Started, waiting for the first sample","No decisions yet","Decisions show here as they happen.");
+}
+async function tick(){
+  try{
+    const r=await fetch("/api/status",{cache:"no-store"});if(!r.ok)throw new Error(String(r.status));
+    const d=await r.json(),s=d.status||{};
+    lastOk=Date.now();everOk=true;$("lost").hidden=true;
+    for(const id of ["felt","learnOn","learnOff","bootOn","bootOff"])$(id).disabled=false;$("ctlWhy").textContent="";
+    if(!s.modes){conn("wait","Starting");$("leadTitle").textContent="Paceline is starting";$("leadSub").textContent="The first sample arrives within a few seconds.";starting();return}
+    conn("ok","Running");
+    lead(s);features(s.modes,!!s.learning_off);facts(s);stuck(s.could_not_undo||[]);
+    const h=d.history||[];
+    cpuPts=h.filter(x=>typeof x.cpu==="number").map(x=>({t:x.ts,v:x.cpu}));
+    selfPts=h.filter(x=>typeof x.self==="number").map(x=>({t:x.ts,v:x.self}));
+    if(cpuIdx<0)drawCpu();drawSelf();
+    const cpuNow=cpuPts.length?cpuPts[cpuPts.length-1].v:null;
+    $("cpuAct").innerHTML=cpuNow==null?"":cpuNow>=85?`<b>Busy:</b> Background calming ${s.modes.restraint==="live"?"is slowing":"would slow"} the busiest background apps so the app in front stays smooth.`:"<b>Nothing to do:</b> the load is normal.";
+    const cpu1=Number(s.cpu_pct_1m),ram=Number(s.ram_mb);
+    if(s.cpu_pct_1m!=null&&Number.isFinite(cpu1)&&Number.isFinite(ram)){
+      $("meters").innerHTML=meter("CPU, 1-minute average",cpu1,1,.5,"%",2)+meter("Memory",ram,120,80," MB",0);
+      $("costAct").innerHTML=s.over_budget?"<b>Over budget:</b> Paceline already samples less often to get back under. If this stays for hours, report it.":"<b>Nothing to do:</b> Paceline stays inside its budget.";
+    }else{$("meters").innerHTML=`<p class="hint">Measuring: the first reading of Paceline's own cost takes a few seconds.</p>`;$("costAct").textContent=""}
+    learnState(!!s.learning_off);
+    decisions(d.recent||[]);
+  }catch(e){
+    if(!everOk){conn("off","Not reachable");$("leadTitle").textContent="Paceline is not reachable";$("leadSub").textContent="This page shows live data only while Paceline runs. Start Paceline from the Start menu, then this page fills in by itself.";offline()}
+  }
+  ageText();
+}
+if(served){tick();bootRead();setInterval(tick,T("--d-refresh"));setInterval(ageText,T("--d-age"))}
+else{conn("off","Not served");$("leadTitle").textContent="Open this page from Paceline";$("leadSub").textContent="This file shows live data only when Paceline serves it: open the Paceline app from its tray icon, or open http://127.0.0.1:47610/ while it runs.";offline()}
+</script>
+</body>
+</html>

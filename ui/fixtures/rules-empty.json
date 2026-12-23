@@ -1,0 +1,57 @@
+{
+    "best_cores":  "all cores",
+    "best_cpu_set":  "ALL",
+    "goals":  [
+                  {
+                      "did":  "Nothing needed calming in the last hour.",
+                      "key":  "smooth",
+                      "name":  "Keep the app in front smooth",
+                      "on":  true
+                  },
+                  {
+                      "did":  "This CPU has one kind of core: your prioritized apps get the cores their rule names.",
+                      "key":  "cores",
+                      "name":  "Use cores efficiently",
+                      "on":  true
+                  },
+                  {
+                      "did":  "No rules yet. Add an app below or use Always prioritize on a process.",
+                      "key":  "prioritize",
+                      "name":  "Prioritize my games and listed apps",
+                      "on":  true
+                  }
+              ],
+    "hybrid":  false,
+    "protected":  [
+                      "audiodg.exe",
+                      "csrss.exe",
+                      "dwm.exe",
+                      "fontdrvhost.exe",
+                      "LsaIso.exe",
+                      "lsass.exe",
+                      "MsMpEng.exe",
+                      "paceline.exe",
+                      "paceline-engine.exe",
+                      "services.exe",
+                      "smss.exe",
+                      "svchost.exe",
+                      "wininit.exe",
+                      "winlogon.exe"
+                  ],
+    "rules":  [
+
+              ],
+    "running":  [
+                    "Discord.exe",
+                    "EpicGamesLauncher.exe",
+                    "EpicWebHelper.exe",
+                    "RiotClientServices.exe",
+                    "brave.exe",
+                    "explorer.exe",
+                    "obs64.exe",
+                    "steam.exe",
+                    "steamservice.exe",
+                    "valorant.exe"
+                ],
+    "ts":  1797763671
+}

@@ -1,0 +1,14 @@
+{
+    "state":  {
+                  "current":  "0.2.0",
+                  "last_check":  1797763651,
+                  "previous":  "0.1.0"
+              },
+    "status":  {
+                   "notes":  "Faster start after sign-in\n- The CPU list fits twice as many programs\n- Fix: the tray dot stayed after an update",
+                   "progress":  42,
+                   "ts":  1797763670,
+                   "version":  "0.3.0",
+                   "state":  "downloading"
+               }
+}

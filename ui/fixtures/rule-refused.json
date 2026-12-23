@@ -1,0 +1,5 @@
+{
+    "verb":  "always",
+    "exe":  "lsass.exe",
+    "message":  "rules[0] \u0027lsass.exe\u0027: lsass.exe is a protected system process (read-only); rules cannot target it"
+}

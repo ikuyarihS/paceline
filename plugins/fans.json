@@ -1,0 +1,13 @@
+{
+  "name": "fans",
+  "title": "Fans",
+  "description": "Reads the fan app (auto-fan-curve): temperatures, fan speeds, its profile, its health warnings and who sets the fan speed (the fan app or the firmware).",
+  "kind": "adapter",
+  "exe": "paceline-fans.exe",
+  "args": [],
+  "version": "0.1.0",
+  "publishes": ["temps.cpu", "temps.gpu", "fans.speeds", "fans.profile", "fans.warnings", "fans.app_running", "fans.control"],
+  "reads": [],
+  "changes": "nothing: it only reads fan-status.json, fan-auto.json, fan-live.json, fan-control.json, fan-curve.log and thermal-log.csv",
+  "undo": "nothing to undo"
+}

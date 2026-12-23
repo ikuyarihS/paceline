@@ -34,7 +34,13 @@ impl std::fmt::Display for ActError {
 pub trait Actuator {
     fn change(&mut self, pid: u32, who: Ident, a: &Action, journal: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<String, ActError>;
     fn undo(&mut self, pid: u32, who: Ident, a: &Action, before: &str) -> Result<(), ActError>;
+    /// Ends the process (Action::End); `journal` is written first, as for a change.
+    fn end(&mut self, pid: u32, who: Ident, journal: &mut dyn FnMut() -> Result<(), String>) -> Result<(), ActError>;
 }
+
+/// The journal's "before" of a pause made by handle: Windows itself lets the process run again the moment
+/// Paceline's process ends, however it ends, so nothing stays paused and a later engine has nothing to resume.
+pub const PAUSED_BY_HANDLE: &str = "handle";
 
 /// Records calls; used by tests and by `paceline` dry tooling.
 #[derive(Default, Debug)]
@@ -44,6 +50,9 @@ pub struct FakeActuator {
     pub applied: Vec<(u32, Action)>,
     pub undone: Vec<(u32, Action, String)>,
     pub fail: bool,
+    /// What `change` reads as the value before (None: "before-N").
+    pub before: Option<String>,
+    pub ended: Vec<u32>,
     /// Every undo is refused (as the anti-cheat guard refuses one).
     pub fail_undo: bool,
     /// Identities checked, in order, by the same call that wrote (tests assert no separate check).
@@ -72,7 +81,7 @@ impl Actuator for FakeActuator {
         if let Action::Priority(p) = a {
             guard_class(p.class()).map_err(ActError::Os)?;
         }
-        let before = format!("before-{}", self.applied.len() + 1);
+        let before = self.before.clone().unwrap_or_else(|| format!("before-{}", self.applied.len() + 1));
         journal(&before).map_err(ActError::Journal)?;
         self.applied.push((pid, a.clone()));
         Ok(before)
@@ -85,6 +94,15 @@ impl Actuator for FakeActuator {
             return Err(ActError::Os("refused: never opened for write".into()));
         }
         self.undone.push((pid, a.clone(), before.to_string()));
+        Ok(())
+    }
+    fn end(&mut self, pid: u32, who: Ident, journal: &mut dyn FnMut() -> Result<(), String>) -> Result<(), ActError> {
+        self.verify(pid, who)?;
+        if self.fail {
+            return Err(ActError::Os("access denied".into()));
+        }
+        journal().map_err(ActError::Journal)?;
+        self.ended.push(pid);
         Ok(())
     }
 }
@@ -114,18 +132,23 @@ pub fn parse_active_scheme(out: &str) -> Option<String> {
     out[i + 5..].split_whitespace().next().map(|s| s.to_ascii_lowercase())
 }
 
-/// Encoded "before" of a restraint: priority class and io priority.
+/// Encoded "before" of a restraint: priority class and io priority, then the memory priority when the program had set
+/// its own (`restraint_memory`).
 pub fn encode_restraint_before(class: u32, io: u32) -> String {
     format!("{class:#x},{io}")
 }
 
 pub fn decode_restraint_before(s: &str) -> Option<(u32, u32)> {
-    let (a, b) = s.split_once(',')?;
-    Some((u32::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, b.parse().ok()?))
+    let mut v = s.split(',');
+    Some((u32::from_str_radix(v.next()?.trim_start_matches("0x"), 16).ok()?, v.next()?.parse().ok()?))
+}
+/// The memory priority an undone restraint leaves: the program's own from before, else 5 (normal).
+pub fn restraint_memory(before: &str) -> u32 {
+    before.split(',').nth(2).and_then(|m| m.parse().ok()).unwrap_or(5)
 }
 
 #[cfg(windows)]
-pub use win::WinActuator;
+pub use win::{not_lowered, WinActuator};
 
 #[cfg(windows)]
 mod win {
@@ -134,8 +157,8 @@ mod win {
     use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, HANDLE};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetPriorityClass, OpenProcess, SetPriorityClass, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-        PROCESS_SUSPEND_RESUME,
+        GetCurrentProcess, GetPriorityClass, OpenProcess, SetPriorityClass, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+        PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
     };
 
     thread_local! {
@@ -176,9 +199,11 @@ mod win {
         /// The kernel anti-cheat guard: what it refuses is never
         /// opened for write, for a change or its undo. The engine refreshes it every loop.
         pub ac: crate::safety::AcGuard,
+        /// The pauses this engine holds by handle (pid, creation time). Dropping one lets its process run.
+        pub(crate) paused: std::collections::HashMap<(u32, u64), H>,
     }
 
-    struct H(HANDLE);
+    pub(crate) struct H(HANDLE);
     impl Drop for H {
         fn drop(&mut self) {
             unsafe {
@@ -240,6 +265,31 @@ mod win {
             Some((p, c)) if c == created && p.eq_ignore_ascii_case(&path) => Ok(w),
             _ => Err(ActError::NotSame(format!("pid {pid}: the write handle is not {} (closed unused)", who.exe))),
         }
+    }
+
+    /// A process state change object (Windows 11): a pause made through it lasts as long as the object, so
+    /// Windows ends it when this process is gone, killed ones included. It counts like any other suspend, so
+    /// another program's own suspend of the same process stays its own. None: an older Windows, where
+    /// NtSuspendProcess is used and the next engine start undoes what a crash left (engine::startup_replay).
+    fn state_change(h: &H) -> Option<H> {
+        type Create = unsafe extern "system" fn(*mut HANDLE, u32, *const c_void, *mut c_void, u64) -> i32;
+        const ALL_ACCESS: u32 = 0x001F_0001;
+        unsafe {
+            let f: Create = std::mem::transmute(sym("ntdll.dll", b"NtCreateProcessStateChange\0").ok()?);
+            let mut s: HANDLE = std::ptr::null_mut();
+            (f(&mut s, ALL_ACCESS, std::ptr::null(), h.p(), 0) >= 0).then_some(H(s))
+        }
+    }
+    fn pause_through(state: &H, h: &H) -> Result<(), String> {
+        type Change = unsafe extern "system" fn(*mut c_void, *mut c_void, i32, *const c_void, usize, u64) -> i32;
+        unsafe {
+            let f: Change = std::mem::transmute(sym("ntdll.dll", b"NtChangeProcessState\0")?);
+            let s = f(state.p(), h.p(), 0, std::ptr::null(), 0, 0);
+            if s < 0 {
+                return Err(format!("NtChangeProcessState failed {s:#x}"));
+            }
+        }
+        Ok(())
     }
 
     fn set_class(h: &H, c: u32) -> Result<(), String> {
@@ -341,10 +391,18 @@ mod win {
             Action::Priority(_) => format!("{:#x}", get_class(h)),
             Action::IoPriority(_) => get_io(h)?.to_string(),
             Action::CpuSets(_) => encode_cpusets(&get_cpusets(h)?),
-            Action::Restrain(_) => encode_restraint_before(get_class(h), get_io(h).unwrap_or(2)),
-            // resume needs no value
-            Action::Suspend => String::new(),
+            Action::Restrain(_) => {
+                let b = encode_restraint_before(get_class(h), get_io(h).unwrap_or(2));
+                // 5 is normal; LOW_MEMORY came from us (jobs::LOW_MEMORY)
+                match crate::collectors::live::memory_priority(h.0) {
+                    5 | crate::jobs::LOW_MEMORY => b,
+                    m => format!("{b},{m}"),
+                }
+            }
+            // how it is paused (PAUSED_BY_HANDLE), "" = the older way; resume needs no value
+            Action::Suspend => state_change(h).map(|_| PAUSED_BY_HANDLE).unwrap_or_default().into(),
             Action::PowerPlan(_) => return Err("power plan has no process handle".into()),
+            Action::End | Action::Report => return Err("not a change".into()),
         })
     }
 
@@ -369,6 +427,35 @@ mod win {
         Ok(())
     }
 
+    /// Paceline's own process at normal CPU, disk and memory priority again when something lowered it: a job that
+    /// started it, or governor2. Every journal row is synced before its change, and at very low disk priority one such
+    /// write can take seconds beside a build, so a pause or a put-back came that late. True: it was low.
+    pub fn not_lowered(own_pid: u32) -> bool {
+        let Some((class, io, _)) = crate::collectors::live::priorities(own_pid) else { return false };
+        if class != 0x40 && class != 0x4000 && io >= 2 {
+            return false;
+        }
+        let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, own_pid) };
+        if h as isize == 0 {
+            return false;
+        }
+        let h = H(h);
+        if class == 0x40 || class == 0x4000 {
+            let _ = set_class(&h, 0x20);
+        }
+        let _ = set_io(&h, 2);
+        let _ = set_info(&h, PROCESS_MEMORY_PRIORITY, &[5]);
+        true
+    }
+    /// Test only: a program that sets its own memory priority.
+    #[cfg(test)]
+    pub(crate) fn raw_memory_priority(pid: u32, v: u32) -> Result<(), String> {
+        let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+        if h as isize == 0 {
+            return Err("open failed".into());
+        }
+        set_info(&H(h), PROCESS_MEMORY_PRIORITY, &[v])
+    }
     /// Test only: suspend/resume a pid with no name check, as an OLDER binary (whose built-in
     /// list lacked the name) would have done. Production writes always go through `open`.
     #[cfg(test)]
@@ -414,7 +501,7 @@ mod win {
                         Restraint::Full => {
                             set_class(h, 0x40)?;
                             let _ = set_io(h, 0);
-                            let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[2]);
+                            let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[crate::jobs::LOW_MEMORY]);
                             if self.hybrid {
                                 let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 1, 1]);
                             }
@@ -424,7 +511,12 @@ mod win {
                 }
                 Action::Suspend => nt_one(h, b"NtSuspendProcess\0"),
                 Action::PowerPlan(_) => Err("power plan has no process handle".into()),
+                Action::End | Action::Report => Err("not a change".into()),
             }
+        }
+        /// Forgets the pauses of processes that have exited.
+        pub fn forget_exited(&mut self) {
+            self.paused.retain(|(pid, created), _| crate::collectors::live::liveness(*pid).is_none_or(|c| c == *created));
         }
 
         fn undo_on(&self, h: &H, a: &Action, before: &str) -> Result<(), String> {
@@ -438,7 +530,7 @@ mod win {
                     set_class(h, c)?;
                     let _ = set_io(h, io);
                     if *level == Restraint::Full {
-                        let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[5]);
+                        let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[restraint_memory(before)]);
                         if self.hybrid {
                             let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 0, 0]);
                         }
@@ -446,7 +538,7 @@ mod win {
                     Ok(())
                 }
                 Action::Suspend => nt_one(h, b"NtResumeProcess\0"),
-                Action::PowerPlan(_) => Ok(()),
+                Action::PowerPlan(_) | Action::End | Action::Report => Ok(()),
             }
         }
 
@@ -470,6 +562,12 @@ mod win {
             }
             // one handle: identity verified on it, the before read on it, the change written through it
             let h = open_verified(pid, who, &self.ac)?;
+            if let Some(state) = matches!(a, Action::Suspend).then(|| state_change(&h)).flatten() {
+                journal(PAUSED_BY_HANDLE).map_err(ActError::Journal)?;
+                pause_through(&state, &h).map_err(ActError::Os)?;
+                self.paused.insert((pid, who.created), state);
+                return Ok(PAUSED_BY_HANDLE.into());
+            }
             let before = read_before(&h, a).map_err(ActError::Os)?;
             journal(&before).map_err(ActError::Journal)?;
             self.apply_on(&h, a).map_err(ActError::Os)?;
@@ -481,8 +579,30 @@ mod win {
                 powercfg(&["/setactive", before]).map_err(ActError::Os)?;
                 return Ok(());
             }
+            if matches!(a, Action::Suspend) && before == PAUSED_BY_HANDLE {
+                // ours: closing the object lets it run; a former engine's: Windows did that when that engine ended
+                drop(self.paused.remove(&(pid, who.created)));
+                return match crate::collectors::live::identity(pid) {
+                    Some((exe, c)) if c == who.created && exe.eq_ignore_ascii_case(who.exe) => Ok(()),
+                    _ => Err(ActError::NotSame(format!("pid {pid} is gone"))),
+                };
+            }
             let h = open_verified(pid, who, &self.ac)?;
             self.undo_on(&h, a, before).map_err(ActError::Os)
+        }
+
+        fn end(&mut self, pid: u32, who: Ident, journal: &mut dyn FnMut() -> Result<(), String>) -> Result<(), ActError> {
+            // the verified handle pins the process, so the pid opened again below is the same one
+            let pin = open_verified(pid, who, &self.ac)?;
+            let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            if h as isize == 0 {
+                return Err(ActError::Os(format!("cannot open pid {pid} to end it")));
+            }
+            let h = H(h);
+            journal().map_err(ActError::Journal)?;
+            let ok = unsafe { TerminateProcess(h.0, 1) } != 0;
+            drop(pin);
+            if ok { Ok(()) } else { Err(ActError::Os("TerminateProcess failed".into())) }
         }
     }
 }
@@ -572,11 +692,77 @@ mod tests {
             }
             assert!(last.is_empty(), "before, apply and undo disagree: {last}");
         }
+        // the memory priority a program set itself comes back after a full restraint, else normal
+        let mem = || crate::collectors::live::priorities(pid).unwrap().2;
+        let full = Action::Restrain(Restraint::Full);
+        for own in [3, 5] {
+            let ok = (0..5).any(|_| {
+                win::raw_memory_priority(pid, own).unwrap();
+                let b = w.change(pid, who, &full, &mut |_| Ok(())).unwrap();
+                let low = mem();
+                w.undo(pid, who, &full, &b).unwrap();
+                (low, mem(), restraint_memory(&b)) == (crate::jobs::LOW_MEMORY, own, own) && decode_restraint_before(&b).is_some()
+            });
+            assert!(ok, "memory priority {own} is not restored");
+        }
+        // the engine's own way back to normal; a higher class stays (here on the test's child, as if it were the engine)
+        for (class, want) in [(Priority::Idle, 0x20), (Priority::BelowNormal, 0x20), (Priority::AboveNormal, 0x8000)] {
+            let ok = (0..5).any(|_| {
+                w.change(pid, who, &Action::Restrain(Restraint::Full), &mut |_| Ok(())).unwrap();
+                w.change(pid, who, &Action::Priority(class), &mut |_| Ok(())).unwrap();
+                not_lowered(pid) && crate::collectors::live::priorities(pid) == Some((want, 2, 5)) && !not_lowered(pid)
+            });
+            assert!(ok, "{class:?} is not put right");
+        }
         // a journal write that fails writes nothing
         let before = w.state(pid, &Action::Priority(Priority::High)).unwrap();
         let r = w.change(pid, who, &Action::Priority(Priority::High), &mut |_| Err("disk full".into()));
         assert_eq!(r, Err(ActError::Journal("disk full".into())));
         assert_eq!(w.state(pid, &Action::Priority(Priority::High)).unwrap(), before);
+    }
+
+    /// A pause made by handle holds, stays apart from another program's suspend, ends when the engine's side of
+    /// it is gone (here: the actuator dropped, as Windows does for a killed process), and a later engine's undo
+    /// of its row writes nothing. Then: a shell is ended through a verified handle, its row first.
+    #[cfg(windows)]
+    #[test]
+    fn a_pause_ends_with_the_engine_that_made_it() {
+        use crate::collectors::live::{identity, usage};
+        let mut child = crate::util::hidden("cmd.exe").args(["/d", "/c", "for /L %i in (1,1,2000000000) do @rem"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("spawn");
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (exe, created) = identity(pid).unwrap();
+        let who = Ident { exe: &exe, created };
+        let runs = || {
+            let a = usage(pid).unwrap().cpu_100ns;
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            usage(pid).unwrap().cpu_100ns > a
+        };
+        let mut said = vec![runs()];
+        let mut w = WinActuator::default();
+        let before = w.change(pid, who, &Action::Suspend, &mut |_| Ok(())).unwrap();
+        said.push(runs());
+        w.undo(pid, who, &Action::Suspend, &before).unwrap();
+        said.push(runs());
+        w.change(pid, who, &Action::Suspend, &mut |_| Ok(())).unwrap();
+        win::raw_suspend_resume(pid, true).unwrap(); // governor2 pauses it too
+        drop(w); // the engine is gone
+        said.push(runs());
+        let mut next = WinActuator::default();
+        let late = next.undo(pid, who, &Action::Suspend, &before); // the next engine closes the row
+        said.push(runs());
+        win::raw_suspend_resume(pid, false).unwrap(); // governor2 lets go
+        said.push(runs());
+        let mut rows = 0;
+        let ended = next.end(pid, Ident { exe: &exe, created: created + 1 }, &mut || { rows += 1; Ok(()) });
+        let alive = child.try_wait().unwrap().is_none();
+        let done = next.end(pid, who, &mut || { rows += 1; Ok(()) });
+        let _ = child.wait();
+        assert_eq!(before, PAUSED_BY_HANDLE, "this Windows has process state change objects");
+        assert_eq!(said, vec![true, false, true, false, false, true]);
+        assert!(late.is_ok(), "{late:?}");
+        assert!(matches!(ended, Err(ActError::NotSame(_))) && alive, "another process of that pid is never ended");
+        assert_eq!((done, rows), (Ok(()), 1));
     }
 
     /// identity is verified on the handle the write goes through. A caller that

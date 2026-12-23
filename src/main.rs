@@ -46,8 +46,18 @@ fn main() {
             // text for every stop: the app compares it with the text it found at its start (ui/Engine.cs Ensure)
             let d = root.join("state");
             let _ = std::fs::create_dir_all(&d);
-            let _ = std::fs::write(d.join("stop-asked"), format!("{} {}", paceline::util::now_ms(), std::process::id()));
-            std::fs::write(d.join("stop"), "stop").map_err(|e| e.to_string())
+            let asked = || std::fs::write(d.join("stop-asked"), format!("{} {}", paceline::util::now_ms(), std::process::id())).is_ok();
+            let said = asked();
+            let r = std::fs::write(d.join("stop"), "stop").map_err(|e| e.to_string());
+            // another program holds stop-asked just now: tried on for up to 3 s, so the app hears of this stop too
+            let t = std::time::Instant::now();
+            while !said && t.elapsed().as_secs() < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if asked() {
+                    break;
+                }
+            }
+            r
         }
         Some("status") => status(&root),
         Some("mcp") => keep_job_roots(&root).and_then(|_| paceline::mcp::serve_stdio(&mut ConfigStore::new(&data_dir(&root))).map_err(|e| e.to_string())),
@@ -289,6 +299,27 @@ fn status(root: &Path) -> Result<(), String> {
     for (n, f) in [("rules", Feature::Rules), ("restraint", Feature::Restraint), ("power", Feature::Power), ("hold", Feature::Hold), ("learner", Feature::Learner)] {
         println!("{n}: {:?}", mode_for(f, &cfg, &ev));
     }
+    // your background jobs: what is set up, and what is paused now (the journal's open rows)
+    let h = &cfg.hold;
+    let on = |b: bool| if b && h.enabled && !h.roots().is_empty() { "on" } else { "off" };
+    let file = if h.pause_file.is_empty() { "none" } else if paceline::engine::pause_file_name(&h.pause_file).is_some() { "there: jobs are held" } else { "not there" };
+    println!("your jobs: {} job patterns, busy-disk hold {}, memory rule {}, low priority {}, jobs under claude.exe {}, pause file {file}", h.roots().len(), on(h.disk), on(h.memory), on(h.low_priority), if h.claude_jobs { "held too" } else { "left out" });
+    let journal: Vec<paceline::shadow::Entry> = store.read_stored("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let closed: std::collections::HashSet<u64> = journal.iter().filter_map(|e| e.undo_of).collect();
+    let open: Vec<_> = journal
+        .iter()
+        .filter(|e| e.kind == "live" && !closed.contains(&e.id))
+        // a pause made by handle ends with its engine, whatever the journal still says
+        .filter(|e| e.before != paceline::actuate::PAUSED_BY_HANDLE || paceline::util::mutex_exists(paceline::util::ENGINE_MUTEX))
+        .cloned()
+        .collect();
+    let paused = paceline::jobs::paused(&open);
+    for g in paused.as_array().into_iter().flatten() {
+        println!("paused now: {} processes for {} s ({}): {}", g["count"], paceline::util::now_secs().saturating_sub(g["since"].as_u64().unwrap_or(0)), g["part"].as_str().unwrap_or(""), g["why"].as_str().unwrap_or(""));
+    }
+    if paused.as_array().is_none_or(|a| a.is_empty()) {
+        println!("paused now: nothing");
+    }
     let conds = promotion_conditions(&cfg, &ev);
     let met = conds.iter().filter(|c| c.met).count();
     println!("health checks: {met} of {} met (a report only: every part acts from day 1, none waits on these)", conds.len());
@@ -300,7 +331,6 @@ fn status(root: &Path) -> Result<(), String> {
         None => println!("last self-meter: none yet (budget unproven)"),
     }
     // changes Paceline could not undo, with the manual fix
-    let journal: Vec<paceline::shadow::Entry> = store.read_stored("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let stuck = paceline::shadow::could_not_undo(&journal);
     println!("changes Paceline could not undo: {}", stuck.len());
     for e in stuck {

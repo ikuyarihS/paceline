@@ -121,6 +121,8 @@ namespace PacelineApp
             heroSub.Margin = new Thickness(0, 0, 0, Tokens.Sp2); ovSay.Margin = new Thickness(0, 0, 0, Tokens.Sp2); ovSay.Visibility = Visibility.Collapsed;
             kpis.Margin = new Thickness(0, Tokens.Sp3, 0, 0);
             page.Children.Add(Gap(Card(null, head, heroSub, ovSay, kpis)));
+            pausedCard = Gap(Card("Paused right now", pausedList)); pausedCard.Visibility = Visibility.Collapsed;
+            page.Children.Add(pausedCard);
 
             var row1 = new TwoCol { Ratio = 0.5, Margin = new Thickness(0, 0, 0, Tokens.Sp4) };
             row1.Children.Add(Card("Needs your action", actList));
@@ -154,6 +156,35 @@ namespace PacelineApp
             return page;
         }
         static Border Gap(Border b) { b.Margin = new Thickness(0, 0, 0, Tokens.Sp4); return b; }
+
+        // your background jobs that are paused now: what, why, since when, and when they run again (the engine's
+        // hold_state.paused, src/jobs.rs). No card while nothing is paused, so a PC without job patterns never sees it
+        readonly StackPanel pausedList = new(); Border pausedCard; string pausedKey = "";
+        static string PausedApps(JsonObject g) => string.Join(", ", (g["apps"] as JsonObject ?? new JsonObject()).Select(kv => (N: Num(kv.Value) ?? 1, kv.Key)).OrderByDescending(x => x.N).ThenBy(x => x.Key, StringComparer.Ordinal).Select(x => x.N > 1 ? $"{x.Key} ({x.N})" : x.Key));
+        static string PausedWhy(JsonObject g) { var w = (Str(g["why"]) ?? "").StartsWith("quiet window", StringComparison.Ordinal) ? "what it waited for has ended, and a quiet minute comes first" : Format.PlainWhy(Str(g["part"]), Str(g["why"])).Replace("a game was running", "a game is running").Replace("a recording was on", "a recording is on"); return char.ToUpperInvariant(w[0]) + w[1..] + "."; }
+        static List<JsonObject> PausedGroups(JsonObject status) => (status?["hold_state"]?["paused"] as JsonArray ?? new JsonArray()).OfType<JsonObject>().ToList();
+        void DrawPaused(JsonObject status, double now)
+        {
+            var groups = PausedGroups(status);
+            pausedCard.Visibility = groups.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            string key = string.Join("|", groups.Select(g => g.ToJsonString())) + Math.Floor(now / 5);
+            if (key == pausedKey) return;
+            pausedKey = key;
+            pausedList.Children.Clear();
+            foreach (var g in groups)
+            {
+                string part = Str(g["part"]) ?? "hold", when = Since(Num(g["since"]) ?? now, now);
+                string again = part == "hold-disk" ? "They run again after 30 seconds at the latest, sooner when the disk has caught up."
+                    : part == "hold-memory" ? "They run again one by one once 3 GB of RAM is free."
+                    : (Str(g["why"]) ?? "").Contains("pause file", StringComparison.Ordinal) ? "They run again a minute or more after that file is gone, a few at a time." : "They run again a minute or more after the game or recording ends, a few at a time.";
+                var sp = new StackPanel { Margin = new Thickness(0, 0, 0, g == groups[^1] ? 0 : Tokens.Sp4) };
+                sp.Children.Add(Txt($"{Format.Count((long)(Num(g["count"]) ?? 0), "job")} paused {when}", Tokens.FsMd, "t1", true));
+                sp.Children.Add(Txt(PausedWhy(g), Tokens.FsSm, "t1"));
+                sp.Children.Add(Txt(PausedApps(g), Tokens.FsSm, "t2"));
+                sp.Children.Add(Txt(again, Tokens.FsSm, "t2"));
+                pausedList.Children.Add(sp);
+            }
+        }
 
         // ---------- each tick ----------
         internal async Task OverviewTick()
@@ -192,6 +223,8 @@ namespace PacelineApp
         {
             var d = ovData ?? new OverviewData();
             double now = Now;
+            // with no engine a pause made by handle is over, though its row is closed only at the next start
+            if (!up) d.Open = d.Open.Where(r => !r.ByHandle).ToList();
             var s = up ? ovStatus?["status"] as JsonObject : null;
             var modes = s?["modes"] as JsonObject;
             var snap = headless ? renderBus : Bus.Instance.Snapshot();
@@ -199,11 +232,13 @@ namespace PacelineApp
             var hour = d.Rows.Where(r => r.Ts > now - 3600).ToList();
             var day = d.Rows.Where(r => r.Ts > now - 86400 && DayKinds.Contains(r.Kind)).ToList();
             var acts = new List<OvItem>(); var notes = new List<OvItem>();
+            DrawPaused(s, now);
             var adapters = Plugins.All.Where(p => p.Kind != "engine").ToList();
             bool PlugLive(PluginInfo p) => plugs?[p.Name] is JsonObject me && (Num(me["age_s"]) ?? double.MaxValue) < 15;
 
             // needs your action: only the owner can do these
             if (!on) acts.Add(new OvItem { Title = "Paceline is off", Detail = "Nothing on your PC is watched or changed until you turn it on.", Button = "Turn Paceline on", Do = () => SetPaceline(true), Primary = true });
+            else if (!up && otherFolder != null) acts.Add(new OvItem { Title = "Another Paceline runs on this PC", Detail = "This one shares its port with " + Engine.OtherWords(otherFolder) + ", so it shows no data. Turn that one off, then start this one.", Button = "Start Paceline", Do = () => SetPaceline(true), Primary = true });
             else if (!up) acts.Add(new OvItem { Title = "Paceline is on, but its engine is not running", Detail = "Nothing is watched or changed until it starts.", Button = "Start Paceline", Do = () => SetPaceline(true), Primary = true });
             var stuckRows = s != null
                 ? (s["could_not_undo"] as JsonArray ?? new JsonArray()).OfType<JsonObject>().Select(o => (Exe: Str(o["exe"]) ?? "-", Fix: Str(o["fix"]) ?? "")).ToList()
@@ -260,6 +295,12 @@ namespace PacelineApp
             }
             if (!up && on && d.Open.Count > 0)
                 notes.Add(new OvItem { Key = "open-from-last-run", Title = $"{Format.Count(d.Open.Count, "change")} from the last run still in place", Detail = "Paceline's engine stopped before it undid them. It undoes them as soon as it runs.", Button = "Start Paceline", Do = () => SetPaceline(true) });
+            // the memory rule: a job shell that keeps growing, one that was ended, RAM low with nothing to pause (the newest per program)
+            foreach (var g in d.Rows.Where(r => r.Feature == "hold-memory" && r.Ts >= now - 86400 && r.Kind is "reported" or "ended").GroupBy(r => r.Pid == 0 ? "" : r.Exe))
+            {
+                var r = g.Last();
+                notes.Add(new OvItem { Key = $"memory:{r.Kind}:{r.Exe}:{r.Id}", Title = r.Kind == "ended" ? $"Paceline ended {r.Exe}" : r.Pid == 0 ? "RAM is running out" : $"{r.Exe} keeps growing", Detail = $"{Format.Local(r.Ts).ToString("MMM d, HH:mm", CultureInfo.CurrentCulture)}: {Format.PlainWhy(r.Feature, r.Reason)}.", Button = "See the Decisions log", Do = () => { ShowPage(PageOf("Decisions log")); return Task.CompletedTask; } });
+            }
             if (sigs?["fans.warnings"]?["value"] is JsonArray fw)
                 foreach (var w in fw.OfType<JsonObject>().Select(x => Str(x["message"])).Where(x => x != null))
                     notes.Add(new OvItem { Key = "fans:" + w, Title = "Fans", Detail = w, Button = "Open Plugins", Do = () => { ShowPage(PageOf("Plugins")); return Task.CompletedTask; } });
@@ -279,9 +320,10 @@ namespace PacelineApp
                 : anyLive ? "Paceline is on and acting" : "Paceline is on, watching only: nothing is changed";
             if (on && up && modes != null)
             {
-                int acting = Format.PartOrder.Count(k => Str(modes[k]) == "live" && !(k == "learner" && Bool(s["learning_off"])));
+                var partsNow = Format.PartsNow(modes);
+                int acting = partsNow.Count(k => Str(modes[k]) == "live" && !(k == "learner" && Bool(s["learning_off"])));
                 var acs = (s["kernel_anti_cheat"] as JsonArray ?? new JsonArray()).Select(Str).Where(x => x != null).ToList();
-                heroSub.Text = (acting == Format.PartOrder.Length ? $"All {acting} parts acting." : acting == 0 ? "Every part is watching only." : $"{acting} of {Format.PartOrder.Length} parts acting, the rest watching only.") + $" Game in front: {Str(s["game"]) ?? "none"}. App in front: {Str(s["foreground"]) ?? "-"}." + (acs.Count > 0 ? $" Anti-cheat running ({string.Join(", ", acs)}): games are left untouched." : "");
+                heroSub.Text = (acting == partsNow.Length ? $"All {acting} parts acting." : acting == 0 ? "Every part is watching only." : $"{acting} of {partsNow.Length} parts acting, the rest watching only.") + $" Game in front: {Str(s["game"]) ?? "none"}. App in front: {Str(s["foreground"]) ?? "-"}." + (acs.Count > 0 ? $" Anti-cheat running ({string.Join(", ", acs)}): games are left untouched." : "");
                 if (FanControl(sigs?["fans.control"]?["value"]) is string fan) heroSub.Text += " Fan speed set by " + char.ToLowerInvariant(fan[0]) + fan[1..];
             }
             else heroSub.Text = !on ? "Every change Paceline made is undone when it turns off. It stays in the tray and keeps this page up to date."
@@ -301,7 +343,7 @@ namespace PacelineApp
             if (nk != ovAttKey) { ovAttKey = nk; Items(attList, notes, "pc", "Nothing needs your attention."); }
             // what it's doing now: a tile per part and plugin
             featTiles.Children.Clear();
-            foreach (var k in Format.PartOrder)
+            foreach (var k in Format.PartsNow(modes))
             {
                 var rows = hour.Where(r => r.Feature == k || (k == "learner" && r.Feature == "learner-kept")).ToList();
                 int live = rows.Count(r => r.Kind == "live"), would = rows.Count(r => r.Kind == "shadow");

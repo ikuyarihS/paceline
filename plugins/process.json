@@ -8,6 +8,6 @@
   "version": "0.1.0",
   "publishes": ["game.active", "load"],
   "reads": ["temps.cpu", "recording.active", "recording.pid"],
-  "changes": "process priority, CPU sets, power plan, suspends its own background jobs while a game runs or RecBox records",
-  "undo": "every change is journaled before it is made and undone when the engine stops (paceline.exe stop), or at its next start after a crash"
+  "changes": "process priority, CPU sets, power plan, suspends the background jobs you name while a game runs or RecBox records, and when you switch that on while the disk is slow or RAM runs out; keeps them at low priority when you switch that on",
+  "undo": "every change is journaled before it is made and undone when the engine stops (paceline.exe stop), or at its next start after a crash; a pause ends by itself when the engine is gone"
 }

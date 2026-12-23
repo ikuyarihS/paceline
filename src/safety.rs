@@ -102,7 +102,8 @@ pub enum Restraint {
     Full,
 }
 
-/// Every change the engine can make. Terminate is deliberately absent: the engine never kills.
+/// Every change the engine can make. No rule and no hold ends a process; `End` is the memory rule's one case
+/// (`hold.memory`): a runaway shell of our own jobs (`check`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -112,6 +113,10 @@ pub enum Action {
     Restrain(Restraint),
     Suspend,
     PowerPlan(String),
+    /// End a job shell (jobs::MemHold). It has no undo: it is never an open change.
+    End,
+    /// Nothing done, only told: a journal row for the app.
+    Report,
 }
 
 /// What the engine knows about a process when it decides.
@@ -283,6 +288,12 @@ pub fn readonly_reason(exe: &str, extra: &[String]) -> Option<String> {
     }
 }
 
+/// The shells a job runs in: the only programs the memory rule may end.
+pub const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh"];
+pub fn is_shell(exe: &str) -> bool {
+    SHELLS.iter().any(|s| crate::collectors::same_exe(s, exe))
+}
+
 /// The one gate every action passes, in shadow and live mode alike.
 pub fn check(a: &Action, t: &Target, extra_readonly: &[String]) -> Result<(), String> {
     if let Action::PowerPlan(p) = a {
@@ -290,6 +301,9 @@ pub fn check(a: &Action, t: &Target, extra_readonly: &[String]) -> Result<(), St
             "balanced" | "high_performance" => Ok(()),
             _ => Err(format!("power plan '{p}' is not allowed (balanced, high_performance)")),
         };
+    }
+    if *a == Action::Report {
+        return Ok(());
     }
     if t.pid <= 4 {
         return Err("system process (pid 0-4) is read-only".into());
@@ -312,6 +326,11 @@ pub fn check(a: &Action, t: &Target, extra_readonly: &[String]) -> Result<(), St
             }
             if !t.own_job || !t.same_user {
                 return Err("never suspend a process we did not start or another user's process".into());
+            }
+        }
+        Action::End => {
+            if crate::engine::is_claude(&t.exe) || !is_shell(&t.exe) || !t.own_job || !t.same_user {
+                return Err("only a shell of our own jobs is ever ended".into());
             }
         }
         Action::Restrain(_) => {
@@ -418,6 +437,15 @@ mod tests {
         c.own_job = true;
         c.same_user = true;
         assert!(check(&Action::Suspend, &c, &[]).unwrap_err().contains("claude.exe"), "claude.exe is never suspended");
+    }
+    #[test]
+    fn only_a_shell_of_our_own_jobs_is_ever_ended() {
+        let own = |exe: &str| Target { own_job: true, ..t(exe) };
+        assert!(check(&Action::End, &own("bash.exe"), &[]).is_ok());
+        for x in [t("bash.exe"), own("node.exe"), own("claude.exe"), Target { same_user: false, ..own("bash.exe") }, Target { pid: 4, ..own("bash.exe") }] {
+            assert!(check(&Action::End, &x, &[]).is_err(), "{x:?}");
+        }
+        assert!(check(&Action::End, &own("bash.exe"), &["bash.exe".into()]).is_err(), "read-only by config");
     }
     #[test]
     fn protected_anticheat_foreground_and_readonly_config() {

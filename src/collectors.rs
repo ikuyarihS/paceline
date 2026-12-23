@@ -476,6 +476,42 @@ pub fn governor2_line_kind(line: &str) -> Gov2Line {
     }
 }
 
+/// governor2 beside Paceline's busy-disk hold and memory rule, which pause single jobs. While governor2 runs, the
+/// disk is its own job (`running`: Paceline's disk hold stands down, or both would pick the same process at the
+/// same moment), and the memory rule leaves alone what its light disk hold may still pause (`light`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gov2Light {
+    pub running: bool,
+    pub light: HashSet<u32>,
+    /// Its game hold ended and it lets the jobs go batch by batch: from `RELEASE start` to `GAME over` it still holds
+    /// some of them, and its log does not say which.
+    pub releasing: bool,
+}
+impl Gov2Light {
+    /// governor2 may still pause this job, so Paceline does not pause it too.
+    pub fn may_hold(&self, pid: u32) -> bool {
+        self.releasing || self.light.contains(&pid)
+    }
+    pub fn read(log_tail: Option<&str>, alive: impl FnOnce() -> bool) -> Self {
+        let Some(text) = log_tail else { return Self::default() };
+        let mut g = Self::default();
+        for l in text.lines() {
+            let Some(rest) = l.split_once(' ').filter(|x| x.0.len() == 8 && x.0.as_bytes()[2] == b':').map(|x| x.1.trim_end()) else { continue };
+            g.running = rest != "governor stop";
+            if governor2_line_kind(l) != Gov2Line::Other {
+                // a game hold lets the light ones go first, a stop or a start holds nothing
+                g.light.clear();
+                g.releasing = rest.starts_with("RELEASE start");
+            } else if let Some(list) = rest.strip_prefix("SUSPEND disk0 ").and_then(|r| r.split_once(": ")) {
+                g.light.extend(list.1.split(", ").filter_map(|x| x.split(' ').next()?.parse::<u32>().ok()));
+            } else if rest.starts_with("RESUME ") && rest.ends_with(" 0 still held)") {
+                g.light.clear();
+            }
+        }
+        if g.running && alive() { g } else { Self::default() }
+    }
+}
+
 /// Hand-over with governor2 (docs/DEVELOPMENT.md "governor2 hand-over"): true while governor2
 /// holds the job tree for a game (or its pause flag): its newest game line is a
 /// `SUSPEND N procs GAME ...` (first hold or "again during staged release") that no `GAME over`,
@@ -530,10 +566,18 @@ impl Gov2Seen {
 /// The newest 64 KB of governor2's log (gov2_log_path) when it was written in
 /// the last 24 hours; None when there is no such log (governor2 not used on this PC).
 pub fn governor2_log_tail() -> Option<String> {
+    governor2_log_text(Some(86_400))
+}
+/// The same, however old it is, for Gov2Light: a governor2 that had nothing to hold for a day writes nothing, and it
+/// still runs (its process is asked too).
+pub fn governor2_log_any_age() -> Option<String> {
+    governor2_log_text(None)
+}
+fn governor2_log_text(max_age_secs: Option<u64>) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(gov2_log_path()?).ok()?;
     let m = f.metadata().ok()?;
-    if m.modified().ok()?.elapsed().map(|e| e.as_secs() > 86_400).unwrap_or(false) {
+    if m.modified().ok()?.elapsed().is_ok_and(|e| max_age_secs.is_some_and(|max| e.as_secs() > max)) {
         return None;
     }
     let from = m.len().saturating_sub(65_536);
@@ -852,6 +896,13 @@ pub fn descendants(procs: &[(u32, u32)], roots: &HashSet<u32>) -> HashSet<u32> {
             return set;
         }
     }
+}
+
+/// `pairs` (pid, parent pid) with every parent that is not the real one taken out (0): Windows reuses process ids, so
+/// a dead parent's id can belong to a younger process (governor2 v2.5: without this the owner's own programs counted as
+/// our jobs). An unknown start time is no real parent.
+pub fn real_children(pairs: &[(u32, u32)], born: &dyn Fn(u32) -> Option<u64>) -> Vec<(u32, u32)> {
+    pairs.iter().map(|(p, pp)| (*p, if matches!((born(*pp), born(*p)), (Some(a), Some(b)) if a != 0 && b >= a) { *pp } else { 0 })).collect()
 }
 
 #[cfg(windows)]
@@ -1189,6 +1240,40 @@ mod tests {
         assert_eq!(at_start(false, true).0, 3, "the old 5 s read: both held at t=2, 3, 4");
         // governor2 not running: Paceline holds from the first game sample, read once more per hold
         assert_eq!(at_start(true, false), (0, 1));
+    }
+    /// governor2 runs: the disk is its job, and what its light hold may still pause is known by pid; stopped, dead or
+    /// not there: Paceline's own holds act.
+    #[test]
+    fn governor2_beside_the_disk_and_memory_holds() {
+        let read = |t: &str, alive: bool| Gov2Light::read(Some(t), || alive);
+        let l1 = "08:42:10 SUSPEND disk0 idle 0%: 41648 node#61 <=30s, 38940 node#56 <=30s\n";
+        let g = read(l1, true);
+        assert!(g.running && g.light == [41648, 38940].into_iter().collect(), "{g:?}");
+        let part = read(&format!("{l1}08:42:40 RESUME 1 procs (disk0 idle 4%, held 30s, 1 still held)\n"), true);
+        assert_eq!(part.light.len(), 2, "one is still held and the line does not say which");
+        assert!(read(&format!("{l1}08:42:46 RESUME 2 procs (disk0 idle 92%, held 36s, 0 still held)\r\n"), true).light.is_empty());
+        assert!(read(&format!("{l1}08:43:00 SUSPEND 9 procs GAME (flag=True game= gpu3d=0%) quiet=60s\n"), true).light.is_empty());
+        assert_eq!(read(&format!("{l1}08:43:00 governor stop\n"), true), Gov2Light::default());
+        assert!(read("08:43:00 governor stop\n08:44:00 governor v2.6 start pid=9\n", true).running);
+        assert_eq!(read(l1, false), Gov2Light::default(), "its process is gone");
+        assert_eq!(Gov2Light::read(None, || true), Gov2Light::default());
+        assert!(!read("", true).running);
+        // its staged release: any job may still be paused by it until the last batch went
+        let rel = "08:43:00 SUSPEND 9 procs GAME (flag=True game= gpu3d=0%) quiet=60s\n08:50:00 RELEASE start 9 procs staged, 0 disk tools last (disk0 idle 60%, held 420s)\n";
+        assert!(read(rel, true).may_hold(7) && !read(rel, false).may_hold(7));
+        assert!(!read(&rel[..rel.find("08:50").unwrap()], true).releasing, "its hold itself is Gov2Seen's");
+        for end in ["08:50:20 RESUME 9 procs GAME over, staged 20s (disk0 idle 60%, held 420s)", "08:50:05 SUSPEND 9 procs GAME again during staged release (flag=True)", "08:50:05 governor v2.6 start pid=9", "08:50:05 governor stop"] {
+            assert!(!read(&format!("{rel}{end}\n"), true).may_hold(7), "{end}");
+        }
+        assert!(read(l1, true).may_hold(41648) && !read(l1, true).may_hold(7));
+    }
+    /// A parent id Windows gave to a younger process is no parent; an unknown start is none either.
+    #[test]
+    fn a_reused_parent_id_makes_no_job() {
+        let born = |p: u32| [(10, 500u64), (11, 600), (12, 400), (13, 700)].iter().find(|x| x.0 == p).map(|x| x.1);
+        let pairs = real_children(&[(10, 1), (11, 10), (12, 10), (13, 14), (15, 10)], &born);
+        assert_eq!(pairs, vec![(10, 0), (11, 10), (12, 0), (13, 0), (15, 0)]);
+        assert_eq!(descendants(&pairs, &[10].into_iter().collect()), [10, 11].into_iter().collect());
     }
     #[test]
     fn session_secs_reads_float_seconds() {

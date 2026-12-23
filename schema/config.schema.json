@@ -75,7 +75,14 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "gpu_3d_pct": { "type": "number", "minimum": 0.5, "maximum": 50 },
-        "job_roots": { "type": "array", "description": "your background jobs, held while a game runs: command-line regexes with a path (default: none, so nothing is held); no * and no bare exe names; same user SID only", "items": { "type": "string" } }
+        "job_roots": { "type": "array", "description": "your background jobs, held while a game runs: command-line regexes with a path (default: none, so nothing is held); no * and no bare exe names; same user SID only", "items": { "type": "string" } },
+        "skip": { "type": "array", "description": "command-line regexes: a process that matches one is no job root", "items": { "type": "string", "minLength": 1 } },
+        "exempt": { "type": "array", "description": "never paused by disk and memory below, with everything they start: exe names (* and ? allowed) or command-line regexes with a path in them; the game hold still covers them", "items": { "type": "string", "minLength": 1 } },
+        "pause_file": { "type": "string", "description": "full path: while this file exists your jobs are held as if a game ran (empty = none)" },
+        "claude_jobs": { "type": "boolean", "description": "also hold jobs that a claude.exe started, never claude.exe itself (default false)" },
+        "disk": { "type": "boolean", "description": "pause disk-heavy jobs while the disk is slow: over 5 ms per transfer or 8 transfers waiting (default false)" },
+        "memory": { "type": "boolean", "description": "under 2 GB of free RAM: new job starts wait and the largest job still growing is paused; a job shell over 4 GB that keeps growing is ended (default false)" },
+        "low_priority": { "type": "boolean", "description": "your jobs always run at the lowest CPU and disk priority, claude.exe at normal (default false)" }
       }
     },
     "games": {

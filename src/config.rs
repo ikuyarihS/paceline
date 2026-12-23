@@ -307,6 +307,29 @@ pub struct HoldCfg {
     /// "none wanted" ([]) are not the same to an older install (engine::keep_job_roots).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_roots: Option<Vec<String>>,
+    // the keys below are written only when set, so the previous version still reads this file
+    /// Command-line regexes: a process that matches one is no job root (it can still be a child of one).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skip: Vec<String>,
+    /// Never paused by the busy-disk hold and the memory rule, with everything they start: exe names, or
+    /// command-line regexes with a path in them. The game hold still covers them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exempt: Vec<String>,
+    /// While this file exists your jobs are held as if a game ran. Full path; empty = none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pause_file: String,
+    /// Also hold jobs that a claude.exe started (claude.exe itself never). Off: a whole Claude session is left out.
+    #[serde(skip_serializing_if = "is_false")]
+    pub claude_jobs: bool,
+    /// Pause disk-heavy jobs while the disk is slow (jobs::DiskHold).
+    #[serde(skip_serializing_if = "is_false")]
+    pub disk: bool,
+    /// The memory rule for your jobs (jobs::MemHold).
+    #[serde(skip_serializing_if = "is_false")]
+    pub memory: bool,
+    /// Lowest CPU and disk priority for whole job trees, all the time (jobs::Low).
+    #[serde(skip_serializing_if = "is_false")]
+    pub low_priority: bool,
 }
 impl HoldCfg {
     pub fn roots(&self) -> &[String] {
@@ -315,7 +338,7 @@ impl HoldCfg {
 }
 impl Default for HoldCfg {
     fn default() -> Self {
-        HoldCfg { enabled: true, gpu_3d_pct: 3.0, job_roots: None }
+        HoldCfg { enabled: true, gpu_3d_pct: 3.0, job_roots: None, skip: vec![], exempt: vec![], pause_file: String::new(), claude_jobs: false, disk: false, memory: false, low_priority: false }
     }
 }
 
@@ -623,6 +646,20 @@ pub fn validate(c: &Config) -> Vec<String> {
             e.push(format!("hold.job_roots[{i}] '{r}': {why}"));
         }
     }
+    for (key, list, any_regex) in [("skip", &c.hold.skip, true), ("exempt", &c.hold.exempt, false)] {
+        for (i, x) in list.iter().enumerate() {
+            let regex = any_regex || x.contains(['/', '\\']);
+            if x.trim().is_empty() {
+                e.push(format!("hold.{key}[{i}] is empty"));
+            } else if let Some(why) = regex.then(|| regex::Regex::new(x).err()).flatten() {
+                e.push(format!("hold.{key}[{i}] '{x}': not a valid regex: {why}"));
+            }
+        }
+    }
+    let file = &c.hold.pause_file;
+    if !file.is_empty() && !Path::new(file).is_absolute() {
+        e.push(format!("hold.pause_file '{file}' must be a full path"));
+    }
     range(&mut e, "enforce.baseline_days", c.enforce.baseline_days as f64, 1.0, 90.0);
     if c.update.channel != "stable" && c.update.channel != "beta" {
         e.push(format!("update.channel '{}' (allowed: stable, beta)", c.update.channel));
@@ -703,6 +740,27 @@ mod round1_tests {
         assert!(c.hold.roots().is_empty(), "{:?}", c.hold.job_roots);
         assert!(c.hold.enabled, "on by default: the game hold acts from day 1");
         assert!(validate(&c).is_empty(), "{:?}", validate(&c));
+    }
+
+    /// The new keys are off or empty by default and then not written (the previous version refuses an unknown key);
+    /// set, they are read back, checked, and locked for the LLM with the rest of the section.
+    #[test]
+    fn the_job_holds_are_off_by_default_and_checked() {
+        let d = Config::default();
+        let t = serde_json::to_value(&d).unwrap()["hold"].clone();
+        assert_eq!(t, serde_json::json!({"enabled": true, "gpu_3d_pct": 3.0}));
+        let text = r#"{"hold":{"skip":["watch\\.sh"],"exempt":["mongod.exe","bench[\\\\/]run-"],"pause_file":"C:\\Apps\\PAUSE","claude_jobs":true,"disk":true,"memory":true,"low_priority":true}}"#;
+        let c = parse(text).unwrap();
+        assert!(c.hold.disk && c.hold.memory && c.hold.low_priority && c.hold.claude_jobs && c.hold.exempt.len() == 2);
+        assert_eq!(parse(&serde_json::to_string(&c).unwrap()).unwrap(), c);
+        assert!(validate_edit(&d, &c, Source::Llm).iter().any(|x| x.contains("cannot edit 'hold'")));
+        for bad in [r#"{"skip":["("]}"#, r#"{"skip":[""]}"#, r#"{"exempt":["a/("]}"#, r#"{"exempt":[" "]}"#, r#"{"pause_file":"PAUSE"}"#] {
+            assert!(parse(&format!("{{\"hold\":{bad}}}")).is_err(), "{bad}");
+        }
+        let schema: Value = serde_json::from_str(SCHEMA_TEXT).unwrap();
+        for k in serde_json::to_value(&c).unwrap()["hold"].as_object().unwrap().keys() {
+            assert!(schema["properties"]["hold"]["properties"].get(k).is_some(), "schema lacks hold.{k}");
+        }
     }
 
     #[test]

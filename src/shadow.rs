@@ -90,6 +90,12 @@ impl<A: Actuator> Enforcer<A> {
     /// that is no longer the target process is not touched.
     #[allow(clippy::too_many_arguments)]
     pub fn act(&mut self, mode: Mode, feature: &str, t: &Target, action: Action, reason: &str, readonly: &[String], now: u64) -> Entry {
+        self.act_as(mode, feature, t, action, reason, readonly, now, None)
+    }
+    /// `act`, with the undo value given: a job process started by one we lowered runs low from its first
+    /// moment, so the value read on it is ours, not its own (jobs::Low).
+    #[allow(clippy::too_many_arguments)]
+    pub fn act_as(&mut self, mode: Mode, feature: &str, t: &Target, action: Action, reason: &str, readonly: &[String], now: u64, undo_to: Option<&str>) -> Entry {
         if let Err(e) = safety::check(&action, t, readonly) {
             return self.j.entry(now, "denied", feature, t.pid, &t.exe, action, format!("{reason}; denied: {e}"), String::new(), None, t.created);
         }
@@ -108,7 +114,7 @@ impl<A: Actuator> Enforcer<A> {
                 let who = Ident { exe: &t.exe, created: t.created };
                 let r = self.act.change(t.pid, who, &action, &mut |before: &str| {
                     j.sink_err = None;
-                    let e = j.entry(now, "live", feature, t.pid, &t.exe, action.clone(), reason.to_string(), before.to_string(), None, t.created);
+                    let e = j.entry(now, "live", feature, t.pid, &t.exe, action.clone(), reason.to_string(), undo_to.unwrap_or(before).to_string(), None, t.created);
                     let err = j.sink_err.take();
                     row = Some(e);
                     match err {
@@ -131,6 +137,31 @@ impl<A: Actuator> Enforcer<A> {
                 }
             }
         }
+    }
+    /// Ends a job shell (the memory rule): checked, then journaled as `ended`, then done. Never an open row: there
+    /// is nothing to undo.
+    pub fn end(&mut self, feature: &str, t: &Target, reason: &str, readonly: &[String], now: u64) -> Entry {
+        if let Err(e) = safety::check(&Action::End, t, readonly) {
+            return self.j.entry(now, "denied", feature, t.pid, &t.exe, Action::End, format!("{reason}; denied: {e}"), String::new(), None, t.created);
+        }
+        let j = &mut self.j;
+        let mut row: Option<Entry> = None;
+        let r = self.act.end(t.pid, Ident { exe: &t.exe, created: t.created }, &mut || {
+            j.sink_err = None;
+            row = Some(j.entry(now, "ended", feature, t.pid, &t.exe, Action::End, reason.to_string(), String::new(), None, t.created));
+            j.sink_err.take().map_or(Ok(()), Err)
+        });
+        match (r, row) {
+            (Ok(()), Some(e)) => e,
+            (r, e) => {
+                let x = r.err().map(|x| x.to_string()).unwrap_or_default();
+                self.j.entry(now, "failed", feature, t.pid, &t.exe, Action::End, format!("{reason}; {x}: not ended"), String::new(), e.map(|e| e.id), t.created)
+            }
+        }
+    }
+    /// Something the owner should know, with nothing changed: a `reported` row.
+    pub fn report(&mut self, feature: &str, t: &Target, what: &str, now: u64) -> Entry {
+        self.j.entry(now, "reported", feature, t.pid, &t.exe, Action::Report, what.to_string(), String::new(), None, t.created)
     }
     /// A reopened row (undo still deferred) changes the same target as `action` on `t`.
     fn waits_for_replay(&self, t: &Target, action: &Action) -> bool {
@@ -314,6 +345,7 @@ fn settings(a: &Action) -> &'static [&'static str] {
         Action::CpuSets(_) => &["cpusets"],
         Action::Suspend => &["suspend"],
         Action::PowerPlan(_) => &["plan"],
+        Action::End | Action::Report => &[],
     }
 }
 
@@ -353,6 +385,7 @@ pub fn manual_fix(e: &Entry) -> String {
         Action::IoPriority(_) => format!("restart {} (its disk priority resets)", e.exe),
         Action::CpuSets(_) => format!("restart {} (its core choice resets)", e.exe),
         Action::PowerPlan(_) => "pick the power plan again in Windows Settings".into(),
+        Action::End | Action::Report => "nothing to put back".into(),
     }
 }
 
@@ -530,6 +563,23 @@ mod tests {
         assert_eq!(e.drain().len(), 2);
     }
 
+    #[test]
+    fn ending_and_reporting_are_journaled_and_never_open() {
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        let sh = Target { exe: "bash.exe".into(), own_job: true, ..t(7) };
+        let x = e.end("hold-memory", &sh, "4.5 GB and growing", &[], 5);
+        assert_eq!((x.kind.as_str(), e.act.ended.clone()), ("ended", vec![7]));
+        assert_eq!(e.end("hold-memory", &t(8), "x", &[], 5).kind, "denied", "not one of our jobs");
+        assert_eq!(e.report("hold-memory", &sh, "2.1 GB", 6).kind, "reported");
+        e.act.fail = true;
+        assert_eq!(e.end("hold-memory", &sh, "x", &[], 7).kind, "failed");
+        assert!(e.open().is_empty() && e.act.ended == vec![7] && e.undo_all(8, "stop").is_empty());
+        // a failed journal write ends nothing
+        let mut e = Enforcer::new(FakeActuator::default(), 1);
+        e.set_sink(Box::new(|_| Err("disk full".into())));
+        assert_eq!(e.end("hold-memory", &sh, "x", &[], 7).kind, "failed");
+        assert!(e.act.ended.is_empty());
+    }
     /// rtgate-1 blocker 1: a name added to config `readonly` AFTER a live change applies to new
     /// changes only; it never cancels the undo (hold release, stop, replay) of that change.
     #[test]

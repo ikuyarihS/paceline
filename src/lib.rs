@@ -8,6 +8,7 @@ pub mod engine;
 pub mod governor;
 pub mod helper_install;
 pub mod import;
+pub mod jobs;
 pub mod learner;
 pub mod mcp;
 pub mod memory;

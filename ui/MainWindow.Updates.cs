@@ -1,7 +1,7 @@
 // Settings > Updates, the tray's update state and the taskbar progress.
 // One card: the state line (checking, up to date, downloading n%, ready,
 // waiting until your game closes, restarting, could not reach the update server; a test build without a release key says
-// so and offers no check) with its progress bar, What's new,
+// so and offers no check) with its progress bar, What's new (its first lines, Show all for the rest),
 // Restart to update and Check now with the last check time, then the version, the switch "Check for updates when
 // Paceline starts", the channel and Go back to the previous version. When an update is ready: a dot on the tray icon,
 // "Update ready: restart" in the tray menu and one quiet balloon per version; never a modal. Data: Updates.cs.
@@ -47,7 +47,9 @@ namespace PacelineApp
             AutomationProperties.SetName(upBar, "Download progress");
             upNotesBox = new StackPanel { Margin = new Thickness(Tokens.Sp4, Tokens.Sp3, 0, 0) };
             upNotes.Margin = new Thickness(0, Tokens.Sp1, 0, 0); upNotes.LineHeight = 20;
-            upNotesBox.Children.Add(upNotesHead); upNotesBox.Children.Add(upNotes);
+            upNotesMore.Margin = new Thickness(0, Tokens.Sp2, 0, 0);
+            upNotesMore.Click += (s, e) => { upNotesAll = !upNotesAll; DrawNotes(upNow?.Notes ?? ""); };
+            upNotesBox.Children.Add(upNotesHead); upNotesBox.Children.Add(upNotes); upNotesBox.Children.Add(upNotesMore);
 
             upRestart = PrimaryButton("Restart to update");
             upRestart.Click += async (s, e) => await AskUpdate("apply");
@@ -55,7 +57,7 @@ namespace PacelineApp
             upCheck.Click += async (s, e) => await AskUpdate("check");
             var btns = new WrapPanel { Margin = new Thickness(Tokens.Sp4, Tokens.Sp4, 0, 0) };
             upRestart.Margin = new Thickness(0, 0, Tokens.Sp2, Tokens.Sp2); upCheck.Margin = new Thickness(0, 0, Tokens.Sp3, Tokens.Sp2);
-            upChecked.VerticalAlignment = VerticalAlignment.Center; upChecked.Margin = new Thickness(0, 0, 0, Tokens.Sp2); upChecked.TextWrapping = TextWrapping.NoWrap;
+            upChecked.VerticalAlignment = VerticalAlignment.Center; upChecked.Margin = new Thickness(0, 0, 0, Tokens.Sp2);
             btns.Children.Add(upRestart); btns.Children.Add(upCheck); btns.Children.Add(upChecked);
             upBtns = btns;
 
@@ -96,6 +98,27 @@ namespace PacelineApp
             return card;
         }
 
+        // What's new: the whole text the updater kept (src/updater.rs plain_notes), or its first lines while it is longer.
+        // Nothing is dropped without the button that shows it
+        readonly Button upNotesMore = SecondaryButton("Show all"); bool upNotesAll; string upNotesFor = "";
+        const int NotesLines = 6, NotesChars = 500;
+        static string FirstLines(string notes)
+        {
+            var l = notes.Split('\n'); int n = 0, len = 0;
+            while (n < l.Length && n < NotesLines && (n == 0 || len + l[n].Length <= NotesChars)) len += l[n++].Length;
+            while (n > 1 && l[n - 1].Trim().Length == 0) n--;
+            // two lines more are shown at once: no button for that
+            return l.Length - n <= 2 && l.Skip(n).Sum(x => x.Length) <= NotesChars / 2 ? notes : string.Join("\n", l.Take(n));
+        }
+        void DrawNotes(string notes)
+        {
+            string first = FirstLines(notes);
+            upNotes.Text = upNotesAll ? notes : first;
+            upNotesMore.Visibility = first.Length < notes.Length ? Visibility.Visible : Visibility.Collapsed;
+            upNotesMore.Content = upNotesAll ? "Show less" : "Show all";
+            AutomationProperties.SetName(upNotesMore, (upNotesAll ? "Show less" : "Show all") + " of what's new");
+        }
+
         static string Pct(double p) => Math.Floor(Math.Clamp(p, 0, 100)).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%";
 
         void DrawUpdates(UpdateInfo u)
@@ -127,7 +150,8 @@ namespace PacelineApp
             string notesFor = u.State == "up_to_date" ? cur : v;
             upNotesBox.Visibility = u.Notes.Length > 0 && notesFor.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
             upNotesHead.Text = $"What's new in version {notesFor}";
-            upNotes.Text = u.Notes;
+            if (upNotesFor != notesFor) { upNotesFor = notesFor; upNotesAll = false; }
+            DrawNotes(u.Notes);
             upRestart.Visibility = u.IsReady || u.State == "applying" ? Visibility.Visible : Visibility.Collapsed;
             upRestart.IsEnabled = u.State == "ready" && !upAsking;
             upRestart.Content = u.State == "waiting_game" ? "Waiting until your game closes" : u.State == "applying" ? "Restarting" : "Restart to update";

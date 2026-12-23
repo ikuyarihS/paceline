@@ -130,7 +130,8 @@ namespace PacelineApp
         // check | apply | rollback: null when asked, else why not
         public static async Task<string> Ask(string what)
         {
-            if (await Engine.Answers()) return await Engine.Post("api/update/" + what) != null ? null : "Paceline did not take that request";
+            // (another folder's engine on our port is not asked: it would update that folder)
+            if (await Task.Run(() => Engine.Asked()) is (true, null)) return await Engine.Post("api/update/" + what) != null ? null : "Paceline did not take that request";
             return await Task.Run(() =>
             {
                 // the engine is not running: the CLI does the same, and the next engine start runs the new version

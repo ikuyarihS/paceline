@@ -374,6 +374,15 @@ pub fn hold_targets(jobs: &std::collections::HashSet<u32>, pairs: &[(u32, u32)],
     jobs.iter().copied().filter(|p| !tree.contains(p) && !exe_of.get(p).is_some_and(|e| is_claude(e))).collect()
 }
 
+/// The jobs a hold may suspend with `hold.claude_jobs` on: what a claude.exe started too, as governor2 does; never
+/// claude.exe itself (safety::check refuses it as well).
+pub fn hold_targets_with(claude_jobs: bool, jobs: &std::collections::HashSet<u32>, pairs: &[(u32, u32)], exe_of: &std::collections::HashMap<u32, String>) -> std::collections::HashSet<u32> {
+    if !claude_jobs {
+        return hold_targets(jobs, pairs, exe_of);
+    }
+    jobs.iter().copied().filter(|p| !exe_of.get(p).is_some_and(|e| is_claude(e))).collect()
+}
+
 /// The journal reason of a hold suspend: it always names what holds.
 /// `now_games` = game exes detected this sample; `recording` = the RecBox exe recording now;
 /// `kept` = game exes of this hold still running (under 3% 3D); `cause` = what started or last
@@ -392,7 +401,7 @@ pub fn hold_reason(now_games: &[String], recording: Option<&str>, kept: &[String
 
 pub fn build_guard(installed: &[String], running: &[String], known: &std::collections::BTreeSet<String>, game_tree: std::collections::HashSet<u32>, own_jobs: &std::collections::HashSet<u32>, open: &[crate::shadow::Entry]) -> crate::safety::AcGuard {
     let mut own = own_jobs.clone();
-    own.extend(open.iter().filter(|e| e.feature == "hold").map(|e| e.pid));
+    own.extend(open.iter().filter(|e| ["hold", crate::jobs::DISK, crate::jobs::MEMORY, crate::jobs::LOW].contains(&e.feature.as_str())).map(|e| e.pid));
     crate::safety::AcGuard {
         installed: installed.to_vec(),
         running: running.to_vec(),
@@ -442,6 +451,11 @@ pub fn startup_replay<A: crate::actuate::Actuator>(
     set_guard: impl FnOnce(&mut A, crate::safety::AcGuard),
 ) -> (Vec<crate::shadow::Entry>, PendingReplay, Vec<(u32, String)>) {
     let mut ids = enf.reopen(journal);
+    // pauses made by handle ended with the engine that made them: Windows let those processes run at that moment. Their
+    // rows are closed now (nothing is written), so a game that is still on holds them again at once
+    let gone: std::collections::HashSet<u64> = enf.open().iter().filter(|e| ids.contains(&e.id) && matches!(e.action, crate::safety::Action::Suspend) && e.before == crate::actuate::PAUSED_BY_HANDLE).map(|e| e.id).collect();
+    ids.retain(|id| !gone.contains(id));
+    let mut let_go = enf.undo_reopened(now, "Paceline ended without its stop: Windows let this process run again at that moment", &gone);
     // held jobs leaving their hold all in one tick: the
     // game hold's suspends left by a crash are not undone here at once (277 at once was
     // governor2's 12-05 freeze); they go to the hold's staged release, pid and exe returned
@@ -463,8 +477,26 @@ pub fn startup_replay<A: crate::actuate::Actuator>(
     }
     set_guard(&mut enf.act, g);
     let now_ids: std::collections::HashSet<u64> = ids.difference(&later).copied().collect();
-    let out = enf.undo_reopened(now, crate::shadow::REPLAY_WHY, &now_ids);
-    (out, if later.is_empty() { None } else { Some((due, later)) }, held)
+    let_go.extend(enf.undo_reopened(now, crate::shadow::REPLAY_WHY, &now_ids));
+    (let_go, if later.is_empty() { None } else { Some((due, later)) }, held)
+}
+
+/// `hold.pause_file` is there: the owner asks for a hold by hand.
+pub fn pause_file_name(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    (!path.is_empty() && p.exists()).then(|| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+/// What the busy-disk hold and the memory rule read, from <root>/state/probe-readings.json instead of the PC
+/// (cargo feature `probe-faults`, never in a shipped build): {"disk_ms": 9, "queue": 0, "free_mb": 1500}.
+#[cfg(feature = "probe-faults")]
+fn probe_readings(root: &Path) -> Option<(crate::jobs::DiskReading, f64)> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("state").join("probe-readings.json")).ok()?).ok()?;
+    Some((crate::jobs::DiskReading { ms: v["disk_ms"].as_f64()?, queue: v["queue"].as_f64()? }, v["free_mb"].as_f64()?))
+}
+#[cfg(not(feature = "probe-faults"))]
+fn probe_readings(_root: &Path) -> Option<(crate::jobs::DiskReading, f64)> {
+    None
 }
 
 /// A game hold's suspend (the rows the staged release lets go).
@@ -555,6 +587,7 @@ mod win {
     use crate::collectors::{self, live, FrameParser, Topology};
     use crate::config::{name_matches, ConfigStore};
     use crate::governor::{self, Hold, PowerSwitch, Restrainer};
+    use crate::jobs::{self, JobProc, MemStep};
     use crate::learner::{self, arms_for, judge, Learner, Session, Step, Trial, Verdict};
     use crate::pack::{self, Pack, StatsRecord};
     use crate::safety::{Action, Priority, Restraint, Target};
@@ -643,6 +676,84 @@ mod win {
         t: Trial,
     }
 
+    /// The hold's name lists, compiled once per config.
+    struct JobNames {
+        roots: Vec<regex::Regex>,
+        skip: Vec<regex::Regex>,
+        exempt: governor::Named,
+    }
+    impl JobNames {
+        fn new(h: &crate::config::HoldCfg) -> JobNames {
+            let skip = h.skip.iter().filter_map(|r| regex::RegexBuilder::new(r).case_insensitive(true).build().ok()).collect();
+            JobNames { roots: governor::compile_roots(h.roots()), skip, exempt: governor::Named::new(&h.exempt) }
+        }
+    }
+    /// What the low priority step looks at, parents first: the jobs, and what else of yours runs low by us (a program a
+    /// job left behind that no job pattern names).
+    fn low_tree<'a>(procs: &'a [live::Proc], born: &HashMap<u32, u64>, jobs: &HashSet<u32>, low: &jobs::Low) -> Vec<(&'a live::Proc, u64)> {
+        let mut v: Vec<(&live::Proc, u64)> = procs.iter().filter(|p| p.pid != std::process::id()).filter_map(|p| Some((p, *born.get(&p.pid)?))).collect();
+        v.sort_by_key(|x| x.1);
+        let me = live::user_sid(std::process::id());
+        let mut left: HashMap<u32, u64> = HashMap::new();
+        v.retain(|(p, c)| {
+            let behind = !jobs.contains(&p.pid) && (low.reached(p.pid, p.ppid, *c) || left.get(&p.ppid).is_some_and(|b| b <= c)) && me.is_some() && live::user_sid(p.pid) == me;
+            if behind {
+                left.insert(p.pid, *c);
+            }
+            behind || jobs.contains(&p.pid)
+        });
+        v
+    }
+    /// One process as jobs::Low wants it (query rights only); None when it is gone.
+    fn low_proc(p: &live::Proc, born: &HashMap<u32, u64>, now_ms: u64, readonly: &[String]) -> Option<jobs::LowProc> {
+        let (created, (class, io, mem)) = (*born.get(&p.pid)?, live::priorities(p.pid)?);
+        let writable = crate::safety::may_open_for_write(&p.exe, readonly) && live::query_check(p.pid).is_ok();
+        let t = Target { pid: p.pid, exe: p.exe.clone(), same_user: true, own_job: true, writable, created, ..Default::default() };
+        Some(jobs::LowProc { t, parent: p.ppid, class, io, mem, age_secs: age_secs(created, now_ms), job: false, keeps: false })
+    }
+    fn age_secs(created: u64, now_ms: u64) -> f64 {
+        now_ms as f64 / 1000.0 - (created as f64 / 1e7 - 11_644_473_600.0)
+    }
+    /// Before the low priority is undone: whatever inherited it and has no journal row yet (younger than
+    /// jobs::INHERIT_SECS, or started since the last sample) gets its row now and is put back with the rest.
+    /// How many rows that made; None: nothing of ours runs low.
+    fn take_young(enf: &mut Enforcer<WinActuator>, low: &mut jobs::Low, names: &JobNames, readonly: &[String], now: u64) -> Option<usize> {
+        let rows: HashSet<u32> = enf.open().iter().filter(|e| e.feature == jobs::LOW).map(|e| e.pid).collect();
+        if rows.is_empty() && low.is_empty() {
+            return None;
+        }
+        let (procs, wall) = (live::processes(), now_ms());
+        let born: HashMap<u32, u64> = procs.iter().filter_map(|p| live::usage(p.pid).map(|u| (p.pid, u.created))).collect();
+        let pairs = collectors::real_children(&procs.iter().map(|p| (p.pid, p.ppid)).collect::<Vec<_>>(), &|p| born.get(&p).copied());
+        let me = live::user_sid(std::process::id());
+        let tree = governor::job_tree(&pairs, &names.roots, &|p| live::command_line(p).filter(|c| !names.skip.iter().any(|r| r.is_match(c))), &|p| me.is_some() && live::user_sid(p) == me, &[]);
+        let v: Vec<jobs::LowProc> = low_tree(&procs, &born, &tree, low).into_iter().filter(|(p, _)| !rows.contains(&p.pid)).filter_map(|(p, _)| low_proc(p, &born, wall, readonly)).collect();
+        enf.act.ac.own.extend(v.iter().map(|p| p.t.pid));
+        low.lower(enf, &v, 0.0, readonly, now);
+        Some(enf.open().iter().filter(|e| e.feature == jobs::LOW && !rows.contains(&e.pid)).count())
+    }
+    /// After the low priority was undone: hundreds of synced rows take seconds, and a job not yet put back hands its low
+    /// priority to whatever it starts meanwhile. Looks again until two looks in a row find none (a program being
+    /// started is listed a moment after it took its parent's priority).
+    fn put_back_late(enf: &mut Enforcer<WinActuator>, low: &mut jobs::Low, names: &JobNames, readonly: &[String], now: u64, why: &str) -> Vec<Entry> {
+        let (mut out, mut clean) = (Vec::new(), 0);
+        for _ in 0..20 {
+            match take_young(enf, low, names, readonly, now) {
+                None => break,
+                Some(0) => clean += 1,
+                Some(_) => {
+                    clean = 0;
+                    out.extend(enf.undo_where(now, why, |e| e.feature == jobs::LOW));
+                }
+            }
+            if clean == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        out
+    }
+
     fn mtime(p: &Path) -> Option<std::time::SystemTime> {
         std::fs::metadata(p).and_then(|m| m.modified()).ok()
     }
@@ -704,6 +815,8 @@ mod win {
         // gate note "journal kept fully in memory": the startup read is only for replay and the
         // could-not-undo list; the loop never holds the whole journal
         let journal_window = store.window_secs("journal");
+        let mut low = jobs::Low::default();
+        low.seed(&journal);
         drop(journal);
         // replayed entries come back through drain() below; listed once there
         let mut learner = Learner::new(cfg.learner.clone(), models, now0 ^ 0x5eed_5eed);
@@ -751,6 +864,10 @@ mod win {
         // governor2 runs as a PowerShell script: alive when a PowerShell command line names it
         let gov2_running = |procs: &[live::Proc]| procs.iter().filter(|p| p.exe.eq_ignore_ascii_case("powershell.exe") || p.exe.eq_ignore_ascii_case("pwsh.exe")).any(|p| live::command_line(p.pid).is_some_and(|c| c.to_ascii_lowercase().contains("governor2")));
         let mut exited_at = 0u64;
+        // the jobs' own parts besides the game hold (src/jobs.rs), and governor2 beside them
+        let (mut names, mut disk_hold, mut mem_hold, mut gauge) = (JobNames::new(&cfg.hold), jobs::DiskHold::default(), jobs::MemHold::default(), None::<live::DiskGauge>);
+        let (mut g2, mut low_at, mut denied) = (collectors::Gov2Light::default(), 0u64, HashSet::<jobs::Key>::new());
+        let mut born = HashMap::<u32, u64>::new();
 
         let my_sid = live::user_sid(std::process::id());
         let (mut cmd_cache, mut sid_cache) = (HashMap::<u32, Option<String>>::new(), HashMap::<u32, Option<Vec<u8>>>::new());
@@ -827,7 +944,9 @@ mod win {
                 let now = crate::engine::wait_until_undo_ready(enf.open(), &enf.act.ac, now);
                 #[cfg(feature = "probe-faults")]
                 crate::engine::probe_fault(root, "mid-undo");
-                let out = enf.undo_all(now, "engine stopped");
+                take_young(&mut enf, &mut low, &names, &cfg.readonly, now);
+                let mut out = enf.undo_all(now, "engine stopped");
+                out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "engine stopped"));
                 crate::engine::report_stranded(&mut store, &out, now);
                 close_frames(&mut frames, &mut store, ncpu);
                 if let Some(row) = cmp.finish(now) {
@@ -851,6 +970,8 @@ mod win {
                     Ok(c) => {
                         cfg = c;
                         reloaded = true;
+                        names = JobNames::new(&cfg.hold);
+                        denied.clear();
                         learner.cfg = cfg.learner.clone();
                         let applied_change = crate::engine::new_apply_since(&cfgs, prev);
                         if applied_change {
@@ -884,9 +1005,26 @@ mod win {
                     store.push("events", &json!({"ts": now, "event": "goals reloaded", "goals": goals}));
                 }
             }
+            // whoever keeps jobs low or pauses them must not run low itself (a job started Paceline, or governor2 lowered it)
+            if cfg.hold.enabled && !names.roots.is_empty() {
+                crate::actuate::not_lowered(std::process::id());
+            }
             let procs = live::processes();
             let exe_of: HashMap<u32, String> = procs.iter().map(|p| (p.pid, p.exe.clone())).collect();
             let pairs: Vec<(u32, u32)> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+            let wall = now_ms();
+            let use_of: HashMap<u32, live::Usage> = procs.iter().filter(|p| p.pid > 4).filter_map(|p| live::usage(p.pid).map(|u| (p.pid, u))).collect();
+            // a pid Windows gave to another process since the last sample: what was known of the old one is not true of it
+            for (p, u) in &use_of {
+                if born.insert(*p, u.created).is_some_and(|c| c != u.created) {
+                    cmd_cache.remove(p);
+                    sid_cache.remove(p);
+                    applied.retain(|k| k.0 != *p);
+                }
+            }
+            born.retain(|p, _| exe_of.contains_key(p));
+            // a job's children are real ones only (governor2 v2.5)
+            let job_pairs = collectors::real_children(&pairs, &|p| use_of.get(&p).map(|u| u.created));
             let fg = live::foreground_pid();
             let fg_tree = collectors::descendants(&pairs, &[fg].into_iter().collect());
             // governor2 job tree ($t): roots by a regex over the command line (minus $skip), same
@@ -900,8 +1038,7 @@ mod win {
                 for p in &procs {
                     cmd_cache.entry(p.pid).or_insert_with(|| live::command_line(p.pid));
                 }
-                let roots = governor::compile_roots(cfg.hold.roots());
-                let mut tree = governor::job_tree(&pairs, &roots, &|p| cmd_cache.get(&p).cloned().flatten(), &|_| true, &[]);
+                let mut tree = governor::job_tree(&job_pairs, &names.roots, &|p| cmd_cache.get(&p).cloned().flatten().filter(|c| !names.skip.iter().any(|r| r.is_match(c))), &|_| true, &[]);
                 for p in &tree {
                     sid_cache.entry(*p).or_insert_with(|| live::user_sid(*p));
                 }
@@ -949,6 +1086,16 @@ mod win {
                 let tail = collectors::governor2_log_tail();
                 gov2_log = tail.as_ref().and_then(|t| collectors::governor2_log_state(t));
                 gov2 = collectors::Gov2Seen::read(now, tail.as_deref(), || gov2_running(&procs));
+            }
+            // the disk and memory holds pause single jobs, so governor2 is asked at every sample while one may act
+            // (on = a job pattern is set, also while no job runs: what a rule knows from then decides on the first job)
+            let part_on = |on: bool| on && cfg.hold.enabled && !names.roots.is_empty();
+            let (disk_on, mem_on, low_on) = (part_on(cfg.hold.disk), part_on(cfg.hold.memory), part_on(cfg.hold.low_priority));
+            if disk_on || mem_on {
+                let (tail, mut alive) = (collectors::governor2_log_tail(), None);
+                let mut runs = || *alive.get_or_insert_with(|| gov2_running(&procs));
+                gov2 = collectors::Gov2Seen::read(now, tail.as_deref(), &mut runs);
+                g2 = collectors::Gov2Light::read(tail.or_else(collectors::governor2_log_any_age).as_deref(), &mut runs);
             }
             let ours: Vec<String> = games.iter().filter_map(|g| exe_of.get(g).cloned()).collect();
             // a session shorter than collectors::MIN_GAME_SESSION_SECS is never stored
@@ -1017,7 +1164,6 @@ mod win {
             };
             prev_sys = sys;
             last_total = total;
-            let wall = now_ms();
             let dwall = wall.saturating_sub(prev_wall).max(1) * 10_000;
             prev_wall = wall;
             let mut per = Vec::new();
@@ -1026,7 +1172,7 @@ mod win {
                 if p.pid <= 4 {
                     continue;
                 }
-                if let Some(u) = live::usage(p.pid) {
+                if let Some(u) = use_of.get(&p.pid) {
                     if let Some(prev) = prev_cpu.get(&p.pid) {
                         per.push((p.pid, collectors::cpu_percent(u.cpu_100ns.saturating_sub(*prev), dwall, ncpu)));
                     }
@@ -1060,7 +1206,7 @@ mod win {
                 "ram": ram_pct, "ram_mb": ram_now.filter(|m| m.total_mb > 0.0).map(|m| m.used_mb.round()),
                 "top": top.iter().map(|(p, c)| json!([exe_of.get(p), c])).collect::<Vec<_>>()}));
             // never claude.exe or a Claude session tree (hold_targets)
-            let hold_jobs = crate::engine::hold_targets(&jobs, &pairs, &exe_of);
+            let hold_jobs = crate::engine::hold_targets_with(cfg.hold.claude_jobs, &jobs, &job_pairs, &exe_of);
             let own_jobs = &hold_jobs;
             let target = |pid: u32| -> Target {
                 if pid == 0 {
@@ -1107,6 +1253,42 @@ mod win {
                     enf.undo_where(now, "Use cores efficiently switched off", |e| e.feature == "restraint" && matches!(e.action, Action::CpuSets(_)));
                 }
             }
+            // our jobs always run at the lowest CPU and disk priority, claude.exe at normal (hold.low_priority). An app on
+            // the Never touch list, or with a priority in one of your rules, keeps its own, and so does RecBox while it
+            // records. Before every other part that sets a priority: those must find a process's own values, not ours
+            let records: HashSet<u32> = recording.into_iter().chain(enf.open().iter().filter(|e| e.feature == "recording").map(|e| e.pid)).collect();
+            let keeps = |pid: u32, e: &str| records.contains(&pid) || cfg.exclusions.iter().any(|x| name_matches(x, e)) || governor::acting_rule(&cfg, e).is_some_and(|r| r.priority.is_some() || r.io_priority.is_some());
+            if low_on {
+                enf.undo_where(now, "no longer one of your background jobs, or it keeps its own priority", |e| e.feature == jobs::LOW && (keeps(e.pid, &e.exe) || reloaded && !jobs.contains(&e.pid)));
+                // every 5 minutes all of them are looked at again: one that raised itself is lowered again
+                let all = now >= low_at + 300;
+                if all {
+                    low_at = now;
+                }
+                let have: HashSet<u32> = enf.open().iter().filter(|e| e.feature == jobs::LOW).map(|e| e.pid).collect();
+                let v: Vec<jobs::LowProc> = low_tree(&procs, &born, &jobs, &low)
+                    .into_iter()
+                    .filter(|(p, c)| !denied.contains(&(p.pid, *c)))
+                    .filter_map(|(p, c)| {
+                        let (job, keeps) = (jobs.contains(&p.pid), keeps(p.pid, &p.exe));
+                        let look = if job && !keeps { all || !have.contains(&p.pid) } else { !low.settled(p.pid, c) };
+                        look.then(|| low_proc(p, &born, wall, &cfg.readonly)).flatten().map(|x| jobs::LowProc { job, keeps, ..x })
+                    })
+                    .collect();
+                // a background calming of the same process goes first: it is the milder of the two
+                for p in v.iter().map(|p| p.t.pid).filter(|p| restr.restrained.contains_key(p)).collect::<Vec<_>>() {
+                    enf.undo_where(now, "your background jobs run at the lowest priority instead", |e| e.pid == p && e.feature == "restraint");
+                    restr.restrained.remove(&p);
+                }
+                enf.act.ac.own.extend(v.iter().map(|p| p.t.pid));
+                denied.extend(low.lower(&mut enf, &v, jobs::INHERIT_SECS, &cfg.readonly, now));
+            } else if !low.is_empty() || enf.open().iter().any(|e| e.feature == jobs::LOW) {
+                // switched off, now or while no engine ran
+                take_young(&mut enf, &mut low, &names, &cfg.readonly, now);
+                enf.part_switched_off(now, &[jobs::LOW], "low priority for your jobs switched off");
+                put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "low priority for your jobs switched off");
+                low = Default::default();
+            }
             // Phase 1: rules ("Prioritize my games and listed apps"; cpu sets only with "Use cores efficiently")
             for p in procs.iter().filter(|_| goals.prioritize) {
                 let Some(rule) = governor::acting_rule(&cfg, &p.exe) else { continue };
@@ -1127,6 +1309,7 @@ mod win {
                     }
                 }
             }
+            let low_now: HashSet<u32> = enf.open().iter().filter(|e| e.feature == jobs::LOW).map(|e| e.pid).chain(low.waiting()).collect();
             // restraint bundle (foreground tree, games, exclusions never)
             if cfg.restraint.enabled {
                 let level = if cfg.restraint.level == "full" { Restraint::Full } else { Restraint::Light };
@@ -1136,6 +1319,7 @@ mod win {
                     .filter(|(pid, _)| {
                         let e = exe_of.get(pid).map(|s| s.as_str()).unwrap_or("");
                         calm_ok(*pid, &fg_tree, recording)
+                            && !low_now.contains(pid)
                             && !games.contains(pid)
                             && !cfg.exclusions.iter().any(|x| name_matches(x, e))
                             && !governor::match_rule(&cfg.rules, e).map(|r| r.exclude_restraint).unwrap_or(false)
@@ -1185,6 +1369,71 @@ mod win {
                 power_high = None;
                 enf.undo_where(now, "on battery or power switching off", |e| e.feature == "power");
             }
+            // the memory rule and the busy-disk hold (src/jobs.rs) read every job process once
+            let mono = (crate::util::awake_secs() * 1000.0) as u64;
+            let job_parent: HashMap<u32, u32> = job_pairs.iter().copied().collect();
+            let mut job_procs: Vec<JobProc> = Vec::new();
+            let mut pausable: HashSet<u32> = HashSet::new();
+            if disk_on || mem_on {
+                let paused: HashSet<u32> = enf.open().iter().filter(|e| e.action == Action::Suspend).map(|e| e.pid).collect();
+                let cmd = |p: &u32| cmd_cache.get(p).and_then(|c| c.as_deref());
+                let exempt = collectors::descendants(&job_pairs, &jobs.iter().copied().filter(|p| exe_of.get(p).is_some_and(|e| names.exempt.has(e, cmd(p)) || cfg.exclusions.iter().any(|x| name_matches(x, e)))).collect());
+                for p in &jobs {
+                    let (Some(u), Some(exe)) = (use_of.get(p), exe_of.get(p)) else { continue };
+                    if own_jobs.contains(p) && !exempt.contains(p) {
+                        pausable.insert(*p);
+                    }
+                    let may_pause = pausable.contains(p) && !paused.contains(p) && !g2.may_hold(*p) && !denied.contains(&(*p, u.created));
+                    job_procs.push(JobProc { pid: *p, created: u.created, parent: *job_parent.get(p).unwrap_or(&0), exe: exe.clone(), age_secs: age_secs(u.created, wall), io_ops: u.io_ops, mem_mb: u.private as f64 / 1_048_576.0, may_pause });
+                }
+            }
+            let probed = crate::engine::probe_readings(root);
+            let (mut disk_now, mut free_now) = (None::<jobs::DiskReading>, None::<f64>);
+            // paused, and since then no job any more (its parent ended) or exempt by an edit: nothing would let it go later
+            let strays = |enf: &mut Enforcer<WinActuator>, part: &str, held: &dyn Fn(u32) -> bool| {
+                if enf.open().iter().any(|e| e.feature == part && !(held(e.pid) && pausable.contains(&e.pid))) {
+                    enf.undo_where(now, "it is not one of the jobs that may be paused any more", |e| e.feature == part && !(held(e.pid) && pausable.contains(&e.pid)));
+                }
+            };
+            // governor2 holds the jobs (or this one): Paceline's own pause of it ends, two guards never pause one process
+            let mem_open = |enf: &Enforcer<WinActuator>| enf.open().iter().any(|e| e.feature == jobs::MEMORY);
+            if mem_open(&enf) && (gov2.holds() || g2.releasing || !g2.light.is_empty()) {
+                for e in enf.undo_where(now, "governor2 holds this job now: Paceline's pause steps aside", |e| e.feature == jobs::MEMORY && (gov2.holds() || g2.may_hold(e.pid))) {
+                    mem_hold.forget(e.pid);
+                }
+            }
+            if mem_on {
+                free_now = probed.map(|p| p.1).or_else(live::free_ram_mb);
+                for step in mem_hold.update(mono, free_now, &job_procs, !hold.holding && !gov2.holds() && !g2.releasing) {
+                    match step {
+                        MemStep::Pause(pid, why) => {
+                            let row = enf.act(Mode::Live, jobs::MEMORY, &target(pid), Action::Suspend, &why, &cfg.readonly, now);
+                            if row.kind != "live" {
+                                mem_hold.forget(pid);
+                                denied.insert((pid, row.created));
+                            }
+                        }
+                        MemStep::Resume(pid) => {
+                            enf.undo_where(now, "enough RAM is free again", |e| e.pid == pid && e.feature == jobs::MEMORY);
+                        }
+                        MemStep::Report(pid, what) => {
+                            enf.report(jobs::MEMORY, &target(pid), &what, now);
+                        }
+                        MemStep::End(pid, why) => {
+                            let row = enf.end(jobs::MEMORY, &target(pid), &why, &cfg.readonly, now);
+                            if row.kind != "ended" {
+                                denied.insert((pid, row.created));
+                            }
+                        }
+                    }
+                }
+                strays(&mut enf, jobs::MEMORY, &|p| mem_hold.holds(p));
+            } else {
+                if mem_open(&enf) {
+                    enf.part_switched_off(now, &[jobs::MEMORY], "the memory rule was switched off");
+                }
+                mem_hold = Default::default();
+            }
             // governor2 hold: our jobs suspended while any game runs (one sample under 3% 3D never
             // releases); released after governor2's quiet window $Q (60 s; doubles, cap 600 s,
             // when a hold returns within 3 min of a release; halves after 15 min clean)
@@ -1203,13 +1452,46 @@ mod win {
             } else if let Some(r) = &rec_exe {
                 hold_cause = format!("the RecBox recording ({r})");
             }
-            let step = hold.update_with(games.iter().copied(), recording.is_some(), same, !own_jobs.is_empty(), now);
+            // the owner's pause file holds like a game, for as long as it is there (governor2's flag)
+            let by_file = crate::engine::pause_file_name(&cfg.hold.pause_file);
+            if by_file.is_some() && now_games.is_empty() && rec_exe.is_none() {
+                hold_cause = "your pause file".into();
+            }
+            hold.releasing = release.active();
+            let step = hold.update_with(games.iter().copied(), recording.is_some() || by_file.is_some(), same, !own_jobs.is_empty(), now);
             hold_ident.retain(|p, _| hold.games.contains(p) || games.contains(p));
             let kept: Vec<String> = hold.games.iter().filter_map(|g| exe_of.get(g).cloned()).collect();
-            let hold_why = crate::engine::hold_reason(&now_games, rec_exe.as_deref(), &kept, &hold_cause);
+            let hold_why = match &by_file {
+                Some(n) if now_games.is_empty() && rec_exe.is_none() => format!("your pause file is there ({n}): our jobs held (no timed release)"),
+                _ => crate::engine::hold_reason(&now_games, rec_exe.as_deref(), &kept, &hold_cause),
+            };
+            // the disk hold ends before a game hold starts (one pause per process), and while governor2 runs
+            let disk_open = enf.open().iter().any(|e| e.feature == jobs::DISK);
+            if disk_open && (!disk_on || hold.holding || g2.running) {
+                let why = if !disk_on { "the busy-disk hold was switched off" } else if g2.running { "governor2 runs: it looks after the disk" } else { "the game hold takes over" };
+                enf.undo_where(now, why, |e| e.feature == jobs::DISK);
+                disk_hold.let_go();
+            }
+            // paused for memory already: the game hold takes such a job when that pause ends
+            let mem_paused: HashSet<u32> = enf.open().iter().filter(|e| e.feature == jobs::MEMORY).map(|e| e.pid).collect();
             // about to suspend a job, governor2's state is read at this moment (not
             // up to 5 s old), so Paceline never holds what governor2 already holds at a game start
             let about_to_suspend = hold.holding && own_jobs.iter().any(|p| !applied.contains(&(*p, "hold".to_string())));
+            // what its light hold or its staged release may still pause: read every sample above when another part needs it
+            if hold.holding && !(disk_on || mem_on) {
+                g2 = collectors::Gov2Light::read(collectors::governor2_log_any_age().as_deref(), || gov2_running(&procs));
+            }
+            // its light hold took one that is held here already: this pause ends (the job is taken again when that one does)
+            if !g2.light.is_empty() && enf.open().iter().any(|e| e.feature == "hold" && g2.light.contains(&e.pid)) {
+                enf.undo_where(now, "governor2 holds this job now: Paceline's pause steps aside", |e| e.feature == "hold" && g2.light.contains(&e.pid));
+                applied.retain(|k| k.1 != "hold" || !g2.light.contains(&k.0));
+            }
+            // an app on the Never touch list, with everything it starts, is paused by no hold, this one included
+            let never: HashSet<u32> = if hold.holding { collectors::descendants(&job_pairs, &own_jobs.iter().copied().filter(|p| exe_of.get(p).is_some_and(|e| cfg.exclusions.iter().any(|x| name_matches(x, e)))).collect()) } else { HashSet::new() };
+            if enf.open().iter().any(|e| e.feature == "hold" && never.contains(&e.pid)) {
+                enf.undo_where(now, "it is on your Never touch list", |e| e.feature == "hold" && never.contains(&e.pid));
+                applied.retain(|k| k.1 != "hold" || !never.contains(&k.0));
+            }
             gov2.fresh_before_hold(now, about_to_suspend, || collectors::Gov2Seen::read(now, collectors::governor2_log_tail().as_deref(), || gov2_running(&procs)));
             match step {
                 // never every job in one tick (governor2's 12-05 freeze); a staged
@@ -1223,13 +1505,14 @@ mod win {
                 }
                 // governor2 holds now: Paceline steps aside (its hold rows undone; governor2's own
                 // suspend keeps the jobs held), and takes over the moment governor2 lets go
-                _ if hold.holding && !collectors::paceline_holds(true, gov2.alive, gov2.holding) => {
+                _ if hold.holding && (g2.releasing || !collectors::paceline_holds(true, gov2.alive, gov2.holding)) => {
                     if !enf.undo_where(now, "governor2 holds our jobs now: Paceline's hold steps aside", |e| e.feature == "hold").is_empty() {
                         applied.retain(|k| k.1 != "hold");
                     }
                 }
                 _ if hold.holding => {
-                    for pid in own_jobs {
+                    // one that governor2's light hold pauses is taken when that pause ends
+                    for pid in own_jobs.iter().filter(|p| !mem_paused.contains(p) && !g2.may_hold(**p) && !never.contains(p)) {
                         if applied.insert((*pid, "hold".into())) {
                             enf.act(mode(Feature::Hold), "hold", &target(*pid), Action::Suspend, &hold_why, &cfg.readonly, now);
                         }
@@ -1255,8 +1538,29 @@ mod win {
                         // the last batch went: rows of jobs that exited meanwhile are closed too
                         enf.undo_where(now, &why, |e| e.feature == "hold");
                         applied.retain(|k| k.1 != "hold");
+                        hold.released(now);
                     }
                 }
+            }
+            // the busy-disk hold: only while no game hold holds or lets go, and governor2 does not run
+            if disk_on {
+                disk_now = probed.map(|p| p.0).or_else(|| gauge.get_or_insert_with(live::DiskGauge::new).read());
+                if !hold.holding && !release.active() && !g2.running {
+                    let (pause, go) = disk_hold.update(mono, disk_now, &job_procs);
+                    for pid in go {
+                        enf.undo_where(now, "the disk had time to catch up: the job runs again", |e| e.pid == pid && e.feature == jobs::DISK);
+                    }
+                    let why = disk_now.map(|d| d.words()).unwrap_or_default();
+                    for pid in pause.into_iter().filter(|p| !enf.open().iter().any(|e| e.pid == *p && e.action == Action::Suspend)).collect::<Vec<_>>() {
+                        let row = enf.act(Mode::Live, jobs::DISK, &target(pid), Action::Suspend, &why, &cfg.readonly, now);
+                        if row.kind != "live" {
+                            denied.insert((pid, row.created));
+                        }
+                    }
+                    strays(&mut enf, jobs::DISK, &|p| disk_hold.holds(p));
+                }
+            } else {
+                (gauge, disk_hold) = (None, Default::default());
             }
             // the hold switched off (hand edit or config reload) while jobs are held: released at
             // once, not when the game ends (the one switch-off rule, Enforcer::part_switched_off)
@@ -1286,6 +1590,9 @@ mod win {
                 // each pid is asked on its own (live::liveness): an empty or failed process list
                 // closes nothing
                 let closed = enf.close_exited(now, live::liveness);
+                enf.act.forget_exited();
+                denied.retain(|(p, c)| born.get(p) == Some(c));
+                low.forget_exited(|(p, c)| born.get(&p) == Some(&c));
                 crate::engine::forget_applied(&mut applied, &closed);
             }
             // view buttons
@@ -1356,7 +1663,7 @@ mod win {
                         "power_plan" if arm == "high_performance" => vec![(0, Action::PowerPlan(arm.into()))],
                         "restraint" if arm != "none" => {
                             let lv = if arm == "full" { Restraint::Full } else { Restraint::Light };
-                            per.iter().filter(|(p, c)| *c >= cfg.restraint.proc_cpu_pct && calm_ok(*p, &fg_tree, recording)).map(|(p, _)| (*p, Action::Restrain(lv))).collect()
+                            per.iter().filter(|(p, c)| *c >= cfg.restraint.proc_cpu_pct && !low_now.contains(p) && calm_ok(*p, &fg_tree, recording)).map(|(p, _)| (*p, Action::Restrain(lv))).collect()
                         }
                         _ => vec![],
                     }
@@ -1551,7 +1858,9 @@ mod win {
             {
                 if restart_into_update {
                     let now = crate::engine::wait_until_undo_ready(enf.open(), &enf.act.ac, now);
-                    let out = enf.undo_all(now, "restarting into the new version");
+                    take_young(&mut enf, &mut low, &names, &cfg.readonly, now);
+                    let mut out = enf.undo_all(now, "restarting into the new version");
+                    out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "restarting into the new version"));
                     crate::engine::report_stranded(&mut store, &out, now);
                     close_frames(&mut frames, &mut store, ncpu);
                     if let Some(row) = cmp.finish(now) {
@@ -1612,6 +1921,8 @@ mod win {
                         let off = *n == "power" && !cfg.power.enabled;
                         (n.to_string(), json!(if off { "off" } else if mode(*f) == Mode::Live { "live" } else { "shadow" }))
                     })
+                    // the jobs' parts, off without a job pattern
+                    .chain([(jobs::LOW, low_on), (jobs::DISK, disk_on), (jobs::MEMORY, mem_on)].map(|(n, on)| (n.to_string(), json!(if on { "live" } else { "off" }))))
                     .collect();
                 v.status = json!({"version": env!("CARGO_PKG_VERSION"), "modes": modes, "cpu_pct_1m": last_meter["cpu_pct_1m"], "ram_mb": last_meter["ram_mb"],
                     "over_budget": over_budget, "game": game_fg.and_then(|g| exe_of.get(&g)), "foreground": exe_of.get(&fg),
@@ -1620,7 +1931,10 @@ mod win {
                     "promotion": crate::engine::promotion_json(&cfg, &ev), "could_not_undo": no_undo, "game_session": cmp.running(now),
                     "kernel_anti_cheat": ac_running, "games": ours, "memory": mem_view, "cpu_total": total, "on_ac": on_ac, "ts": now,
                     "ram": ram_now.and_then(|m| crate::memory::ram_json(&m, ram_at)),
-                    "goals_warning": goals_warning, "hold_state": {"holding": hold.holding, "governor2_holds": gov2.holds(), "jobs": jobs.len(), "targets": own_jobs.len(), "cause": if hold.holding { Some(&hold_cause) } else { None }}});
+                    "goals_warning": goals_warning, "hold_state": {"holding": hold.holding, "governor2_holds": gov2.holds() || g2.releasing, "jobs": jobs.len(), "targets": own_jobs.len(), "cause": if hold.holding { Some(&hold_cause) } else { None },
+                        "paused": jobs::paused(enf.open()), "low_priority": low_now.len(), "governor2_runs": g2.running, "disk_ms": disk_now.map(|d| (d.ms * 10.0).round() / 10.0), "disk_queue": disk_now.map(|d| d.queue), "free_ram_mb": free_now.map(|f| f.round())},
+                    // whose engine this is: the app tells its own from one of another folder on the same port
+                    "root": root.to_string_lossy(), "pid": std::process::id()});
                 v.recent = recent.iter().cloned().collect();
                 v.push_history(json!({"ts": now, "cpu": total, "self": last_meter["cpu_pct_1m"], "ram": last_meter["ram_mb"], "mem": ram_pct, "game": !games.is_empty(), "awake": crate::util::awake_secs()}));
             }
@@ -2157,6 +2471,37 @@ mod tests {
         got.sort();
         assert_eq!(got, vec![10, 20, 21], "claude.exe (any case) and everything under it are never held");
         assert!(hold_targets(&HashSet::new(), &pairs, &exe_of).is_empty());
+    }
+    /// `hold.claude_jobs`: what a claude.exe started is held too, as governor2 does; claude.exe never.
+    #[test]
+    fn jobs_under_claude_are_held_only_when_asked() {
+        use std::collections::{HashMap, HashSet};
+        let pairs = vec![(10, 1), (11, 10), (12, 11), (30, 1), (31, 30)];
+        let exe_of: HashMap<u32, String> = [(10, "node.exe"), (11, "claude.exe"), (12, "bash.exe"), (30, "claude.exe"), (31, "bash.exe")].into_iter().map(|(p, e)| (p, e.to_string())).collect();
+        let jobs: HashSet<u32> = [10, 11, 12].into_iter().collect();
+        assert_eq!(hold_targets_with(true, &jobs, &pairs, &exe_of), [10, 12].into_iter().collect(), "31 is in a Claude session but no job");
+        assert_eq!(hold_targets_with(false, &jobs, &pairs, &exe_of), [10].into_iter().collect());
+    }
+    /// A crash while a hold holds, with pauses made by handle: Windows let the jobs run when the engine ended, so the
+    /// next engine closes the rows at once (also under an anti-cheat), queues nothing, and a game still on holds again.
+    #[test]
+    fn a_crash_with_pauses_by_handle_leaves_nothing_to_release() {
+        use crate::shadow::{Enforcer, Entry};
+        let journal: Vec<Entry> = ["hold", crate::jobs::DISK, crate::jobs::MEMORY].iter().enumerate().map(|(i, f)| serde_json::from_value(serde_json::json!({"id": i + 1, "ts": 1, "kind": "live", "feature": f, "pid": i + 50, "exe": "job.exe",
+            "action": "suspend", "reason": "r", "before": crate::actuate::PAUSED_BY_HANDLE, "created": 5})).unwrap()).collect();
+        let mut e = Enforcer::new(crate::actuate::FakeActuator::default(), 10);
+        let (out, pending, held) = startup_replay(&mut e, &journal, &["vgk".into()], &["vgk".into()], &Default::default(), 1_797_000_000, |_, _| {});
+        assert_eq!((out.len(), pending.is_none(), held.len(), e.open().len()), (3, true, 0, 0));
+        assert!(out.iter().all(|r| r.kind == "undo" && r.reason.contains("Windows let this process run")));
+    }
+    #[test]
+    fn the_pause_file_counts_only_while_it_is_there() {
+        let d = crate::util::test_dir("pause-file");
+        let p = d.join("HOLD-NOW");
+        let path = p.to_string_lossy().into_owned();
+        assert_eq!((pause_file_name(""), pause_file_name(&path)), (None, None));
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(pause_file_name(&path).as_deref(), Some("HOLD-NOW"));
     }
     /// Every hold reason names what holds.
     #[test]

@@ -57,6 +57,12 @@ pub struct Usage {
     pub cpu_100ns: u64,
     pub working_set: u64,
     pub write_bytes: u64,
+    /// creation time (100 ns)
+    pub created: u64,
+    /// read, write and other operations so far
+    pub io_ops: u64,
+    /// memory only this process uses (its commit charge)
+    pub private: u64,
 }
 
 fn ft(f: &FILETIME) -> u64 {
@@ -74,7 +80,14 @@ unsafe fn usage_of(h: HANDLE) -> Option<Usage> {
     K32GetProcessMemoryInfo(h, &mut m, m.cb);
     let mut io: IO_COUNTERS = std::mem::zeroed();
     GetProcessIoCounters(h, &mut io);
-    Some(Usage { cpu_100ns: ft(&k) + ft(&u), working_set: m.WorkingSetSize as u64, write_bytes: io.WriteTransferCount })
+    Some(Usage {
+        cpu_100ns: ft(&k) + ft(&u),
+        working_set: m.WorkingSetSize as u64,
+        write_bytes: io.WriteTransferCount,
+        created: ft(&c),
+        io_ops: io.ReadOperationCount + io.WriteOperationCount + io.OtherOperationCount,
+        private: m.PagefileUsage as u64,
+    })
 }
 
 pub fn usage(pid: u32) -> Option<Usage> {
@@ -336,6 +349,40 @@ pub fn command_line(pid: u32) -> Option<String> {
 }
 
 
+/// The memory priority of an open process, 5 (normal) when it cannot be read.
+pub(crate) fn memory_priority(h: HANDLE) -> u32 {
+    use windows_sys::Win32::System::Threading::{GetProcessInformation, ProcessMemoryPriority};
+    let mut mem = 5u32;
+    unsafe { GetProcessInformation(h, ProcessMemoryPriority, &mut mem as *mut u32 as *mut c_void, 4) };
+    mem
+}
+/// (priority class, I/O priority, memory priority) of a process now, query-only rights.
+pub fn priorities(pid: u32) -> Option<(u32, u32, u32)> {
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
+    use windows_sys::Win32::System::Threading::GetPriorityClass;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if null(h) {
+            return None;
+        }
+        let (class, mut io, mut len) = (GetPriorityClass(h), 0u32, 0u32);
+        let st = NtQueryInformationProcess(h, 33, &mut io as *mut u32 as *mut c_void, 4, &mut len);
+        let mem = memory_priority(h);
+        CloseHandle(h);
+        (class != 0 && st >= 0).then_some((class, io, mem))
+    }
+}
+
+/// RAM Windows can hand out at once (Task Manager's "Available"), MB.
+pub fn free_ram_mb() -> Option<f64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut m) != 0).then_some(m.ullAvailPhys as f64 / 1_048_576.0)
+    }
+}
+
 pub fn exe_path(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -437,6 +484,32 @@ impl Gpu {
 /// disk0 idle % since the previous read (None: the counter is not there), as governor2 reads it.
 pub fn disk0_idle(c: &mut Gpu) -> Option<f64> {
     c.sample().first().map(|v| v.1.clamp(0.0, 100.0).round())
+}
+
+/// How fast disk0 answers: the average time per transfer since the previous read, and the transfers waiting now
+/// (governor2.ps1 `slowDisk`). None at the first read, after a pause of 15 s between two reads (the average would
+/// mix in another time), and when a counter is not there.
+pub struct DiskGauge {
+    ms: Gpu,
+    queue: Gpu,
+    at: std::time::Instant,
+    warm: bool,
+}
+impl DiskGauge {
+    pub fn new() -> DiskGauge {
+        DiskGauge { ms: Gpu::with_path("\\PhysicalDisk(0*)\\Avg. Disk sec/Transfer"), queue: Gpu::with_path("\\PhysicalDisk(0*)\\Current Disk Queue Length"), at: std::time::Instant::now(), warm: false }
+    }
+    pub fn read(&mut self) -> Option<crate::jobs::DiskReading> {
+        let (ms, queue) = (self.ms.sample().first()?.1 * 1000.0, self.queue.sample().first()?.1);
+        let fresh = std::mem::replace(&mut self.warm, true) && self.at.elapsed().as_millis() as u64 <= crate::jobs::GAP_MS;
+        self.at = std::time::Instant::now();
+        (fresh && ms.is_finite() && queue.is_finite()).then_some(crate::jobs::DiskReading { ms, queue })
+    }
+}
+impl Default for DiskGauge {
+    fn default() -> Self {
+        DiskGauge::new()
+    }
 }
 
 impl Default for Gpu {

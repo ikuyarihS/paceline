@@ -9,7 +9,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$Version,
   [ValidateSet('stable', 'beta')][string]$Channel = 'stable',
-  [string]$Key = $(if ($env:PACELINE_RELEASE_KEY) { $env:PACELINE_RELEASE_KEY } else { Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'paceline-release.key' }),
+  [string]$Key = '',
   [string]$Repo = 'ikuyarihS/paceline',
   [string]$Out = '',
   [string]$Notes = '',
@@ -18,6 +18,8 @@ param(
   [switch]$Publish
 )
 $ErrorActionPreference = 'Stop'
+# the default key: next to the repo folder. Not in param(): Windows PowerShell 5.1 has no $PSScriptRoot there with -File
+if (-not $Key) { $Key = if ($env:PACELINE_RELEASE_KEY) { $env:PACELINE_RELEASE_KEY } else { Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'paceline-release.key' } }
 # the release key's public half: every copy built here trusts it, and no other key signs a release
 $releasePub = '258789664b1874bc5e3022ff75400b690d4038aa2dcd4500ee38fb35dd397bf5'
 $repoRoot = Split-Path -Parent $PSScriptRoot

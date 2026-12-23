@@ -196,28 +196,97 @@ pub fn choose(current: &Version, channel: &str, rel: &[Release], bad: &[String])
         .cloned()
 }
 
-/// "What's new": the release text cut to its first lines, markdown marks dropped.
-pub fn short_notes(body: &str) -> String {
-    let mut out = Vec::new();
-    let mut len = 0;
-    for l in body.lines() {
-        let t = l.trim().trim_start_matches('#').trim();
-        if t.is_empty() {
+/// Markdown marks inside one line dropped: **bold**, __bold__, *italic*, `code`, [text](url) (the address stays when it
+/// says more than the text), \* escapes. A lone * or _ (2 * 3, file_name) stays.
+fn plain_line(l: &str) -> String {
+    use std::sync::OnceLock;
+    static MARKS: OnceLock<Vec<(regex::Regex, &str)>> = OnceLock::new();
+    let marks = MARKS.get_or_init(|| {
+        [
+            (r"!\[([^\]]*)\]\([^)\s]*(?:\s[^)]*)?\)", "$1"),
+            (r"<(https?://[^>\s]+)>", "$1"),
+            (r"<!--.*?-->|</?[a-zA-Z][^<>]*>", ""),
+            (r"\[(https?://[^\]\s]+)\]\([^)]*\)", "$1"),
+            (r"\[([^\]]+)\]\((https?://[^)\s]+)(?:\s[^)]*)?\)", "$1 ($2)"),
+            (r"\[([^\]]+)\]\([^)]*\)", "$1"),
+            (r"\*\*(\S(?:.*?\S)?)\*\*", "$1"),
+            (r"\b__(\S(?:.*?\S)?)__\b", "$1"),
+            (r"~~(\S(?:.*?\S)?)~~", "$1"),
+            (r"(^|[^\w*])\*(\S(?:[^*]*?\S)?)\*($|[^\w*])", "$1$2$3"),
+            (r"(^|[^\w])_(\S(?:[^_]*?\S)?)_($|[^\w])", "$1$2$3"),
+        ]
+        .map(|(r, to)| (regex::Regex::new(r).expect("markdown mark"), to))
+        .into()
+    });
+    // what stands in `code` is shown as it is: a * or _ there is no mark
+    let mut out = String::new();
+    let parts: Vec<&str> = l.split('`').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if i % 2 == 1 && i + 1 < parts.len() {
+            out.push_str(part);
             continue;
         }
-        let t = match t.strip_prefix("* ").or_else(|| t.strip_prefix("- ")) {
-            Some(rest) => format!("- {}", rest.trim()),
-            None => t.to_string(),
-        };
-        let t = t.replace("**", "").replace('`', "");
-        if out.len() >= 6 || len + t.len() > 500 {
-            out.push("...".to_string());
-            break;
+        let mut t = part.to_string();
+        for (r, to) in marks {
+            t = r.replace_all(&t, *to).into_owned();
         }
-        len += t.len();
-        out.push(t);
+        let mut c = t.chars().peekable();
+        while let Some(x) = c.next() {
+            if x == '\\' && c.peek().is_some_and(|n| "\\`*_{}[]()#+-.!|>~".contains(*n)) {
+                continue;
+            }
+            out.push(x);
+        }
     }
-    out.join("\n")
+    out.trim_end().to_string()
+}
+
+/// "What's new": the whole release text without markdown marks, one line per line, an empty one before a heading. The app
+/// shows its first lines and the rest under "Show all" (ui/MainWindow.Updates.cs).
+pub fn plain_notes(body: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut code = false;
+    for l in body.lines() {
+        let t = l.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            code = !code;
+            continue;
+        }
+        if code {
+            out.push(format!("  {}", l.trim_end()));
+            continue;
+        }
+        let rule = t.len() >= 3 && ["-", "*", "_", "="].iter().any(|c| t.replace(' ', "").trim_matches(|x| x == c.chars().next().unwrap()).is_empty());
+        let table_rule = t.starts_with('|') && t.chars().all(|c| "|-: ".contains(c));
+        if t.is_empty() || rule || table_rule {
+            continue;
+        }
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+            if !out.is_empty() {
+                out.push(String::new());
+            }
+            out.push(plain_line(t[hashes..].trim().trim_end_matches('#').trim_end()));
+            continue;
+        }
+        let t = t.trim_start_matches("> ").trim_start_matches('>');
+        // a list item under another one keeps its step to the right
+        let step = " ".repeat((l.len() - l.trim_start().len()).min(8) / 2 * 2);
+        let line = match ["* ", "- ", "+ "].iter().find_map(|m| t.strip_prefix(m)) {
+            Some(rest) => {
+                let rest = rest.trim();
+                let rest = rest.strip_prefix("[ ] ").or_else(|| rest.strip_prefix("[x] ")).unwrap_or(rest);
+                format!("{step}- {}", plain_line(rest))
+            }
+            None if t.starts_with('|') => t.trim_matches('|').split('|').map(|c| plain_line(c.trim())).collect::<Vec<_>>().join(" | "),
+            None => plain_line(t),
+        };
+        if !line.trim().is_empty() {
+            out.push(line);
+        }
+    }
+    // a release text is a few KB; what the state files hold stays bounded
+    out.join("\n").chars().take(20_000).collect()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -416,7 +485,7 @@ pub struct Status {
     pub version: String,
     /// 0 to 100 while downloading.
     pub progress: f64,
-    /// "What's new" (short_notes of the release text).
+    /// "What's new" (plain_notes of the release text).
     pub notes: String,
     pub error: String,
     pub ts: u64,
@@ -814,7 +883,7 @@ pub fn download(root: &Path, from: &str, m: &Manifest, pubkey: &str, net: &mut d
         st.previous.clear();
     }
     st.ready = Some(v.to_string());
-    st.ready_notes = short_notes(notes);
+    st.ready_notes = plain_notes(notes);
     save_state(root, &st)?;
     prune(root, &st);
     progress(100.0);
@@ -847,6 +916,7 @@ pub fn say_error(e: &str) -> &'static str {
 /// step is told to `emit` (the hub's state line): checking, then up to date, downloading n% and
 /// ready, or error; without a release key only no_key. Returns the version now waiting, if any.
 pub fn check_and_download(root: &Path, cfg: &crate::config::UpdateCfg, current: &Version, net: &mut dyn Net, now: u64, emit: &mut dyn FnMut(&Status)) -> Result<Option<Version>, String> {
+    let said = read_status(root);
     let mut s = Status { state: CHECKING.into(), ts: now, ..Default::default() };
     let key = release_key(cfg);
     if key.is_empty() {
@@ -885,11 +955,13 @@ pub fn check_and_download(root: &Path, cfg: &crate::config::UpdateCfg, current: 
     let Some(r) = choose(current, st.channel(cfg), &rel, &st.bad) else {
         s.state = UP_TO_DATE.into();
         s.version = st.current.clone();
+        // what is new in the version in use: whole, also when an older version that kept a few lines downloaded it
+        s.notes = rel.iter().find(|r| r.version.to_string() == st.current).map(|r| plain_notes(&r.notes)).unwrap_or_else(|| if said.version == st.current { said.notes.clone() } else { String::new() });
         emit(&s);
         return Ok(None);
     };
     s.version = r.version.to_string();
-    s.notes = short_notes(&r.notes);
+    s.notes = plain_notes(&r.notes);
     if st.ready.as_deref() == Some(s.version.as_str()) && app_dir(root, &s.version).is_dir() {
         s.state = READY.into();
         s.progress = 100.0;
@@ -1009,6 +1081,16 @@ mod tests {
         assert_eq!(choose(&v("1.0.0"), "beta", &rel, &[]).unwrap().version, v("1.2.0-beta.1"));
         assert!(choose(&v("1.0.0"), "stable", &rel, &["1.1.0".into()]).is_none(), "bad versions are never offered");
         assert!(choose(&v("1.1.0"), "stable", &rel, &[]).is_none());
+    }
+
+    /// The whole release text, readable: nothing cut, no markdown mark left, what only looks like a mark kept.
+    #[test]
+    fn plain_notes_keep_every_line_without_marks() {
+        let body = "# Paceline 0.2.0\r\n\r\nFirst **release** of *Paceline*: _process_ control.\r\n\r\n* Games page: see `*.exe` names\r\n- Plugins\r\n  - Memory (__frees__ standby)\r\n+ Updates itself\r\n1. one\r\n7\r\n8\r\n\r\n## Install ##\r\n\r\n```\r\npaceline.exe install  # once\r\n```\r\n> See [the guide](https://x.org/a_b_c) or <https://x.org>\r\n\r\n---\r\n\r\n### Known limits\r\n| a | b |\r\n|---|:-:|\r\n| 1 | **2** |\r\n2 * 3 * 4, file_name_x, 5 \\* 6 #7<br>\r\n- [x] done";
+        let want = "Paceline 0.2.0\nFirst release of Paceline: process control.\n- Games page: see *.exe names\n- Plugins\n  - Memory (frees standby)\n- Updates itself\n1. one\n7\n8\n\nInstall\n  paceline.exe install  # once\nSee the guide (https://x.org/a_b_c) or https://x.org\n\nKnown limits\na | b\n1 | 2\n2 * 3 * 4, file_name_x, 5 * 6 #7\n- done";
+        assert_eq!(plain_notes(body), want);
+        assert_eq!((plain_notes(""), plain_notes("**")), (String::new(), "**".into()));
+        assert_eq!(plain_notes(&"line\n".repeat(300)).lines().count(), 300, "no line is dropped");
     }
 
     fn manifest(seed: &[u8; 32], body: &[u8]) -> Manifest {
@@ -1135,6 +1217,20 @@ mod tests {
             (r, seen)
         };
         let states = |seen: &[Status]| seen.iter().map(|s| s.state.clone()).collect::<Vec<_>>();
+        // the version in use, up to date: its whole notes, also over a cut text an older version left
+        {
+            let own = crate::util::test_dir("updater-own-notes");
+            save_state(&own, &UpdateState { current: "1.1.0".into(), ..Default::default() }).unwrap();
+            write_status(&own, &Status { state: UP_TO_DATE.into(), version: "1.1.0".into(), notes: "Faster start\n...".into(), ..Default::default() });
+            let (mut last, mut up) = (Status::default(), Fake { feed: net.feed.clone(), m: vec![], body: vec![], up: true, gets: 0 });
+            let mut check = |net: &mut Fake| {
+                check_and_download(&own, &cfg, &v("1.1.0"), net, 5, &mut |s| { last = s.clone(); write_status(&own, s) }).unwrap();
+                (last.state.clone(), last.notes.clone())
+            };
+            assert_eq!(check(&mut up), (UP_TO_DATE.to_string(), "Faster start\n- fixes the tray".to_string()));
+            up.feed = "[]".into();
+            assert_eq!(check(&mut up).1, "Faster start\n- fixes the tray", "a feed without it keeps them");
+        }
         // no server: checking, then the error in plain words
         let (r, seen) = run(&mut net, "1.0.0");
         assert!(r.is_err());

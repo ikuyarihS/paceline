@@ -5,6 +5,7 @@
 #   checking, up to date, downloading 42% (bar + percent), ready (Restart to update, What's new; tray dot and
 #   "Update ready: restart"), waiting until your game closes (tray item disabled), could not reach the update server,
 #   not checked since a go back, a newer beta given up (beta.10 is above beta.9),
+#   long notes (the first lines and Show all; pressed: every line, readable, no mark), also in the smallest window,
 #   not checked yet, no release key (a test build: a grey dot, no Check now, nothing about trying again). The states themselves (what the updater writes from a fake feed) are the Rust test
 #   updater::tests::fake_feed_drives_every_state and no_release_key_is_its_own_state.
 # Exit 0 = pass, 1 = fail, 2 = unmeasured. Starts only its own process (the offscreen render).
@@ -41,10 +42,11 @@ try {
     '7-not-checked'  = @{ has = @('Not checked yet', 'Automatic checks are off: use Check now.', 'Never checked'); not = @('Go back to version'); tray = @('icon: plain'); notray = @() }
     '9-gone-back'    = @{ has = @('Not checked since the last change', 'Last checked'); not = @('Not checked yet', 'is the newest'); tray = @('icon: plain'); notray = @('Update ready: restart') }
     '10-beta-given-up' = @{ has = @('No update to install', '0.3.0-beta.10'); not = @('is the newest'); tray = @('icon: plain'); notray = @('Update ready: restart') }
+    '11-long-notes' = @{ has = @("What's new in version 0.4.0", 'signed manifest first', 'Show all'); not = @('Known limits', 'Run paceline.exe install', '| ...'); tray = @('icon: plain'); notray = @('Update ready: restart') }
     '8-no-key'       = @{ has = @('Updates start with the first signed release.', 'This is a test build.', 'Version 0.1.0', 'Channel'); not = @('Check now', 'Last checked', 'Never checked', 'tries', 'every 6 hours', 'Check for updates', 'release key', 'Restart to update'); tray = @('icon: plain'); notray = @('Update ready: restart') }
   }
   foreach ($k in $want.Keys) {
-    foreach ($v in 'light-1040', 'dark-420') {
+    foreach ($v in 'light-1040', 'dark-420', 'light-366') {
       $c = Read-Card $k $v
       if ($null -eq $c) { Test-Row $false "$k ${v}: no Updates card in the render"; continue }
       $miss = @($want[$k].has | Where-Object { -not $c.Contains($_) })
@@ -71,6 +73,11 @@ try {
     $tray = if (Test-Path $tf) { (Get-Content $tf) -join "`n" } else { '' }
     $tm = @($want[$k].tray | Where-Object { -not $tray.Contains($_) }); $tx = @($want[$k].notray | Where-Object { $tray.Contains($_) })
     Test-Row ((Test-Path $tf) -and (Test-Path (Join-Path $D "status-update-$k-tray.png")) -and $tm.Count -eq 0 -and $tx.Count -eq 0) "$k tray: $($tray -replace "`n", ' | ')"
+  }
+  foreach ($v in 'all-light-1040', 'all-dark-366') {
+    $c = Read-Card '11-long-notes' $v
+    $miss = @('signed manifest first', 'Install', 'Run paceline.exe install', 'Known limits', 'kernel anti-cheat is left untouched', 'Show less' | Where-Object { -not "$c".Contains($_) })
+    Test-Row ($c -and $miss.Count -eq 0 -and $c -notmatch '(?m)^CUT ') "11-long-notes ${v}: Show all shows every line, none cut $($miss -join '; ')"
   }
 } catch {
   Test-Row $false "probe error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"

@@ -83,8 +83,23 @@ namespace PacelineApp
             using (var mutex = new Mutex(true, @"Local\PacelineApp" + id, out bool first))
             using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\PacelineApp" + id + ".Show"))
             {
-                // a second launch asks the running copy to show its window, then exits (one tray icon only)
-                if (!first) { if (!tray) show.Set(); return 0; }
+                // a second launch asks the running copy to show its window, then exits (one tray icon only). A copy that is
+                // exiting (its stop is not done yet) shows nothing any more: this launch waits until it is gone, then starts
+                if (!first)
+                {
+                    if (!tray) show.Set();
+                    if (!Exiting(TimeSpan.FromMilliseconds(500))) return 0;
+                    bool mine;
+                    try { mine = mutex.WaitOne(TimeSpan.FromMinutes(2)); } catch (AbandonedMutexException) { mine = true; }
+                    if (!mine)
+                    {
+                        const string stuck = "Paceline is still closing, so it was not started again. If this stays, end PacelineApp.exe in Task Manager and open Paceline again.";
+                        Log(stuck);
+                        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PACELINE_INSTANCE"))) System.Windows.MessageBox.Show(stuck, "Paceline");
+                        return 1;
+                    }
+                    show.Reset();
+                }
                 // a stop asked from here on is one of this app's time (Engine.Ensure)
                 Engine.Want();
                 // updates: the install folder follows the current version (an update applied or a rollback while this
@@ -122,6 +137,17 @@ namespace PacelineApp
             }
         }
 
+        // set from this copy's Exit until its process ends
+        static EventWaitHandle exiting;
+        internal static void MarkExiting() => exiting = new EventWaitHandle(true, EventResetMode.ManualReset, @"Local\PacelineApp" + InstanceId() + ".Exiting");
+        static bool Exiting(TimeSpan within)
+        {
+            for (var t = System.Diagnostics.Stopwatch.StartNew(); ; Thread.Sleep(50))
+            {
+                if (EventWaitHandle.TryOpenExisting(@"Local\PacelineApp" + InstanceId() + ".Exiting", out var e)) { e.Dispose(); return true; }
+                if (t.Elapsed >= within) return false;
+            }
+        }
         // every folder has its own name: a hash of its path
         static string InstanceId()
         {

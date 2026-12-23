@@ -1,0 +1,13 @@
+{
+  "status": {
+    "state": "up_to_date",
+    "version": "0.4.0",
+    "notes": "Paceline 0.4.0\nFirst release with holds for your own background jobs: process control for Windows 10 and 11.\n- Keeps the PC responsive under load, with priority, efficiency and core choices per program, and undoes every change it made when it stops\n- Games page: see what is treated as a game, and overrule it\n- Plugins: Process, Fans, RecBox and Memory (frees standby memory)\n- Updates itself. Every file is checked against a signed manifest first\n\nInstall\n1. Unpack the zip into a folder of its own, for example C:\\Apps\\Paceline\n2. Run paceline.exe install\n  - Windows may warn about an unknown publisher: More info, then Run anyway\n\nKnown limits\n- Two copies in two folders cannot share one port\n- Frame times need PresentMon (https://github.com/GameTechDev/PresentMon/releases/tag/a-very-long-address-without-any-space-in-it)\n- A game with a kernel anti-cheat is left untouched",
+    "ts": 1797763611
+  },
+  "state": {
+    "current": "0.4.0",
+    "previous": "0.3.0",
+    "last_check": 1797763611
+  }
+}

@@ -130,11 +130,13 @@ namespace PacelineApp
             Activate();
             _ = ReadBoot();
         }
-        // Exit: the engine undoes its changes and stops (paceline.exe stop), then this app quits
+        // Exit: the engine undoes its changes and stops (Engine.Stop), then this app quits. Paceline opened again meanwhile
+        // waits for that (Program.cs), so this stop is never one of the next session
         void ExitApp()
         {
             if (exiting) return;
             exiting = true;
+            Program.MarkExiting();
             Engine.GiveUp();
             timer.Stop();
             Plugins.StopAdapters();
@@ -156,6 +158,8 @@ namespace PacelineApp
         }
 
         // ---------- offscreen render (design receipt): never shown, never activated ----------
+        // the page's width in the smallest window: WindowMinW less the frame (16) and the scroll bar (17)
+        const double SmallestPage = Tokens.WindowMinW - 34;
         public static int RenderAll(string dir, string fixture)
         {
             Directory.CreateDirectory(dir);
@@ -174,6 +178,11 @@ namespace PacelineApp
             renderGames = fixture == "live" ? (Rules.Run("games", "--json") is var gr && gr.Ok ? JsonNode.Parse(gr.Out) as JsonObject : null) : fdir != null && File.Exists(Path.Combine(fdir, "games.json")) ? JsonNode.Parse(File.ReadAllText(Path.Combine(fdir, "games.json"))) as JsonObject : null;
             renderRules = fixture == "live" ? Rules.List() : fdir != null && File.Exists(Path.Combine(fdir, "rules.json")) ? JsonNode.Parse(File.ReadAllText(Path.Combine(fdir, "rules.json"))) as JsonObject : null;
             renderImport = fdir != null && File.Exists(Path.Combine(fdir, "import-preview.json")) ? JsonNode.Parse(File.ReadAllText(Path.Combine(fdir, "import-preview.json"))) as JsonObject : null;
+            // something paused: the smallest window too, and the Details page (its Right now card)
+            if (stem == "status-jobs")
+                foreach (int p in new[] { 0, Array.IndexOf(PageNames, "Details") })
+                    foreach (var w in p == 0 ? new[] { SmallestPage } : new[] { Tokens.WindowW, SmallestPage })
+                        RenderOne(data, false, w, 96, p, Path.Combine(dir, $"{stem}-{PageNames[p].ToLowerInvariant()}-light-{w}.png"));
             // every page of a fixture: the Overview in every variant; the Settings and the Decisions log (its first group
             // opened) light and dark at both widths; the not-running and could-not-undo states on the Overview only
             int n = 0;
@@ -323,6 +332,12 @@ namespace PacelineApp
                             if (dpi > 96 && theme == "dark") continue;
                             RenderOne(data, theme == "dark", w, dpi, Array.IndexOf(PageNames, "Settings"), Path.Combine(dir, $"{stem}-update-{uname}-{theme}-{w}{(dpi > 96 ? "@150" : "")}.png")); n++;
                         }
+                    // the smallest window (its page, without the frame and the scroll bar), and notes longer than the short form
+                    // with Show all pressed
+                    RenderOne(data, false, SmallestPage, 96, Array.IndexOf(PageNames, "Settings"), Path.Combine(dir, $"{stem}-update-{uname}-light-{SmallestPage}.png")); n++;
+                    if (FirstLines(Updates.Fixture.Notes).Length < Updates.Fixture.Notes.Length)
+                        foreach (var (theme, w) in new[] { ("light", Tokens.WindowW), ("dark", SmallestPage) })
+                        { RenderOne(data, theme == "dark", w, 96, Array.IndexOf(PageNames, "Settings"), Path.Combine(dir, $"{stem}-update-{uname}-all-{theme}-{w}.png"), tweak: x => { x.upNotesAll = true; x.DrawNotes(x.upNow.Notes); }); n++; }
                 }
                 Updates.Fixture = null;
             }

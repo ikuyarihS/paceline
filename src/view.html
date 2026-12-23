@@ -119,6 +119,7 @@ main{max-width:var(--page-max);margin:0 auto;padding:0 var(--sp-4) var(--sp-7);d
 .facts div:last-child{box-shadow:none}
 .facts dt{font-size:var(--fs-sm);color:var(--t2)}
 .facts dd{margin:0;font-weight:var(--w-strong);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.facts dd.all{white-space:normal}
 .chart{position:relative}
 .chart svg{display:block;width:100%;height:var(--chart-h);overflow:visible}
 .chart.small svg{height:var(--chart-h-sm)}
@@ -291,12 +292,12 @@ const ICON={
   ok:'<svg class="ico md" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor"/><path d="m5.2 8.2 1.9 1.9 3.7-4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   wait:'<svg class="ico md" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor"/><path d="M8 4.6V8l2.2 1.4" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>'
 };
-const PART={rules:["Your app rules","Priority and cores you set per app"],restraint:["Background calming","Slows busy background apps while you work"],power:["Power plan","High performance only when it pays off"],hold:["Game hold","Pauses our own jobs while you play"],learner:["Learning","Tries one setting at a time per game, keeps what wins"]};
-const OUT={shadow:["would","Only logged"],live:["changed","Done"],denied:["blocked","Blocked"],failed:["failed","Failed"],undo:["undone","Undone"],dropped:["skipped","Skipped"],unrestorable:["stuck","Could not undo"]};
+const PART={rules:["Your app rules","Priority and cores you set per app"],restraint:["Background calming","Slows busy background apps while you work"],power:["Power plan","High performance only when it pays off"],hold:["Game hold","Pauses our own jobs while you play"],learner:["Learning","Tries one setting at a time per game, keeps what wins"],jobs:["Low priority for your jobs","Your background jobs run when nothing else needs the PC"],"hold-disk":["Busy-disk pause","Pauses disk-heavy jobs while the disk is slow"],"hold-memory":["Low-memory pause","Pauses jobs that keep growing while RAM runs out"]};
+const OUT={shadow:["would","Only logged"],live:["changed","Done"],denied:["blocked","Blocked"],failed:["failed","Failed"],undo:["undone","Undone"],dropped:["skipped","Skipped"],unrestorable:["stuck","Could not undo"],ended:["failed","Ended"],reported:["blocked","Reported"]};
 const PRIO={idle:"lowest",below_normal:"below normal",normal:"normal",above_normal:"above normal",high:"high"};
 function what(a){
   if(a==null)return "-";
-  if(typeof a==="string")return a==="suspend"?"Pause":a;
+  if(typeof a==="string")return a==="suspend"?"Pause":a.charAt(0).toUpperCase()+a.slice(1);
   const k=Object.keys(a)[0],v=a[k];
   switch(k){
     case "priority":return "Priority: "+(PRIO[v]||v);
@@ -395,12 +396,14 @@ function meter(label,val,max,budget,unit,digits){
   return `<div class="meter"><div class="top-row"><span>${esc(label)}</span><span class="num"><b>${val.toFixed(digits)}${unit}</b> of ${budget}${unit} budget</span></div><div class="bar" data-over="${over}" role="img" aria-label="${esc(label)} ${val.toFixed(digits)}${unit}, budget ${budget}${unit}${over?", over budget":""}"><b style="transform:scaleX(${pct.toFixed(3)})"></b><u style="left:${(budget/max*100).toFixed(1)}%"></u></div></div>`;
 }
 function features(m,off){
-  $("cards").innerHTML=["rules","restraint","power","hold","learner"].map(k=>{const live=m[k]==="live",paused=k==="learner"&&off;return `<li class="card"><div><span class="n">${esc(PART[k][0])}</span><span class="d">${esc(PART[k][1])}</span></div>${paused?stateTag("paused","Paused"):stateTag(live?"live":"watch",live?"Acting":"Watching")}</li>`}).join("");
+  $("cards").innerHTML=["rules","restraint","power","hold","learner"].concat(["jobs","hold-disk","hold-memory"].filter(k=>m[k]==="live")).map(k=>{const live=m[k]==="live",paused=k==="learner"&&off;return `<li class="card"><div><span class="n">${esc(PART[k][0])}</span><span class="d">${esc(PART[k][1])}</span></div>${paused?stateTag("paused","Paused"):stateTag(live?"live":"watch",live?"Acting":"Watching")}</li>`}).join("");
 }
 function facts(s){
   const rows=[["Game in front",s.game||"None"],["App in front",s.foreground||"-"],["Power",s.on_ac===false?"Battery":"Plugged in"],["Data collected",count(Math.floor(s.baseline_days||0),"day")],["Paceline version",s.version||"-"]];
   if((s.kernel_anti_cheat||[]).length)rows.push(["Anti-cheat running",`${s.kernel_anti_cheat.join(", ")}: games are left untouched`]);
-  $("facts").innerHTML=rows.map(r=>`<div><dt>${esc(r[0])}</dt><dd title="${esc(r[1])}">${esc(r[1])}</dd></div>`).join("");
+  // your background jobs that are paused: what, since when, why
+  for(const g of (s.hold_state&&s.hold_state.paused)||[])rows.push(["Paused now",`${Object.entries(g.apps||{}).map(([a,n])=>n>1?`${a} (${n})`:a).join(", ")}, for ${dur(Date.now()/1000-g.since)}: ${g.why}`]);
+  $("facts").innerHTML=rows.map(r=>`<div><dt>${esc(r[0])}</dt><dd${r[0]==="Paused now"?' class="all"':""} title="${esc(r[1])}">${esc(r[1])}</dd></div>`).join("");
 }
 function stuck(list){
   if(!list.length){

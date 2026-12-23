@@ -356,8 +356,15 @@ namespace PacelineApp
             ["power"] = ("Power plan", "High performance only when it pays off"),
             ["hold"] = ("Game hold", "Pauses our own jobs while you play"),
             ["learner"] = ("Learning", "Tries one setting at a time per game, keeps what wins"),
+            ["jobs"] = ("Low priority for your jobs", "Your background jobs run when nothing else needs the PC"),
+            ["hold-disk"] = ("Busy-disk pause", "Pauses disk-heavy jobs while the disk is slow"),
+            ["hold-memory"] = ("Low-memory pause", "Pauses jobs that keep growing while RAM runs out"),
         };
+        // the parts for your own background jobs: shown only where they are switched on (src/jobs.rs)
+        public static readonly string[] JobParts = { "jobs", "hold-disk", "hold-memory" };
         public static readonly string[] PartOrder = { "rules", "restraint", "power", "hold", "learner" };
+        // the parts a page lists and counts now
+        public static string[] PartsNow(System.Text.Json.Nodes.JsonObject modes) => PartOrder.Concat(JobParts.Where(p => modes?[p] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var m) && m == "live")).ToArray();
         // the stacking and legend order of outcomes, and each one's bar fill (would-do in the neutral chart grey, so what
         // was changed, blocked or failed stands out)
         public static readonly string[] OutcomeOrder = { "live", "shadow", "denied", "failed", "unrestorable", "undo", "dropped" };
@@ -367,6 +374,7 @@ namespace PacelineApp
         {
             ["shadow"] = ("watch", "Only logged"), ["live"] = ("acc", "Done"), ["denied"] = ("warn", "Blocked"), ["failed"] = ("bad", "Failed"),
             ["undo"] = ("t2", "Undone"), ["dropped"] = ("t3", "Skipped"), ["unrestorable"] = ("bad", "Could not undo"),
+            ["ended"] = ("bad", "Ended"), ["reported"] = ("warn", "Reported"),
         };
         public static readonly Dictionary<string, string> Next = new()
         {
@@ -380,7 +388,7 @@ namespace PacelineApp
         public static string What(System.Text.Json.Nodes.JsonNode a)
         {
             if (a == null) return "-";
-            if (a is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s)) return s == "suspend" ? "Pause" : s;
+            if (a is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s)) return s == "suspend" ? "Pause" : Cap(s);
             if (a is System.Text.Json.Nodes.JsonObject o && o.Count > 0)
             {
                 var kv = o.First(); string k = kv.Key; var val = kv.Value; string vs = val is System.Text.Json.Nodes.JsonValue jv && jv.TryGetValue<string>(out var x) ? x : "";
@@ -432,7 +440,7 @@ namespace PacelineApp
         // what an action did, in the past tense (the process timeline's one plain sentence)
         public static string Did(System.Text.Json.Nodes.JsonNode a)
         {
-            if (a is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s)) return s == "suspend" ? "paused" : s.Replace("_", " ");
+            if (a is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var s)) return s == "suspend" ? "paused" : s == "end" ? "ended" : s.Replace("_", " ");
             if (a is System.Text.Json.Nodes.JsonObject o && o.Count > 0)
             {
                 var kv = o.First(); var val = kv.Value; string vs = val is System.Text.Json.Nodes.JsonValue jv && jv.TryGetValue<string>(out var x) ? x : "";
@@ -459,6 +467,9 @@ namespace PacelineApp
                 string n = i >= 0 && j > i ? r.Substring(i + 1, j - i - 1).Trim() : "";
                 return n.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? $"{head} ({n})" : head;
             }
+            // the job parts' reasons are written to be read as they are (src/jobs.rs)
+            if (feature != null && JobParts.Contains(feature)) return r.Length > 160 ? r.Substring(0, 157) + "..." : r;
+            if (r.Contains("your pause file", StringComparison.Ordinal)) return r.StartsWith("your pause file is there", StringComparison.Ordinal) ? "your pause file is there" : "your pause file was taken away";
             if (feature == "hold" || r.Contains("game", StringComparison.OrdinalIgnoreCase) || r.Contains("RecBox", StringComparison.Ordinal))
             {
                 if (r.StartsWith("quiet window", StringComparison.OrdinalIgnoreCase)) return "the game had ended";
@@ -484,6 +495,8 @@ namespace PacelineApp
                 "failed" => $"Could not be {did}: {why}",
                 "unrestorable" => $"Could not be put back: {why}",
                 "dropped" => $"Skipped: {why}",
+                "ended" => $"Ended: {why}",
+                "reported" => $"Reported: {why}",
                 _ => $"{Cap(did)}: {why}",
             };
         }

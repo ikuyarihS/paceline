@@ -17,6 +17,8 @@ namespace PacelineApp
         public long Id, Pid; public double Ts; public long? UndoOf;
         public string Kind = "", Feature = "", Exe = "", Reason = "";
         public JsonNode Action;
+        // a pause Windows itself ends with the engine that made it (src/actuate.rs PAUSED_BY_HANDLE)
+        public bool ByHandle;
         static double? D(JsonNode n) => n is JsonValue v && v.TryGetValue<double>(out var x) ? x : null;
         public static JRow Parse(string line)
         {
@@ -29,7 +31,7 @@ namespace PacelineApp
                 {
                     Id = (long)(D(o["id"]) ?? -1), Ts = D(o["ts"]) ?? 0, Pid = (long)(D(o["pid"]) ?? 0), UndoOf = D(o["undo_of"]) is double u ? (long)u : null,
                     Kind = string.Intern((string)o["kind"] ?? ""), Feature = string.Intern((string)o["feature"] ?? ""), Exe = string.Intern((string)o["exe"] ?? ""), Reason = (string)o["reason"] ?? "",
-                    Action = act,
+                    Action = act, ByHandle = o["before"] is JsonValue bv && bv.TryGetValue<string>(out var bs) && bs == "handle",
                 };
             }
             catch { return null; }

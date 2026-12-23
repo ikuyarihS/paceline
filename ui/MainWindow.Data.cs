@@ -27,17 +27,22 @@ namespace PacelineApp
             connText.Text = text;
         }
 
+        string otherFolder; // the folder of another Paceline that answers on our port ("" = not known), null = ours or none
         async Task Tick()
         {
             if (busy) return; busy = true;
             try
             {
                 var d = await Engine.Status();
+                // another folder's engine on our port: its data is not this Paceline's
+                otherFolder = Engine.OtherFolder(d);
+                if (otherFolder != null) throw new InvalidOperationException("another folder's engine");
                 lastOk = DateTime.UtcNow; everOk = true;
                 Apply(d); ovStatus = d;
             }
-            catch
+            catch (Exception ex)
             {
+                if (ex is not InvalidOperationException) otherFolder = null;
                 if (!everOk) Offline(true);
                 else if ((DateTime.UtcNow - lastOk).TotalMilliseconds > Tokens.LostMs) Lost();
             }
@@ -197,7 +202,7 @@ namespace PacelineApp
         void Parts(JsonObject modes)
         {
             parts.Children.Clear();
-            foreach (var k in Format.PartOrder)
+            foreach (var k in Format.PartsNow(modes))
             {
                 bool live = Str(modes[k]) == "live", paused = k == "learner" && learningOff;
                 var g = new Grid { MinHeight = Tokens.Row, Margin = new Thickness(0, 0, 0, Tokens.Sp2) };
@@ -223,6 +228,7 @@ namespace PacelineApp
             };
             var acs = (s["kernel_anti_cheat"] as JsonArray ?? new JsonArray()).Select(Str).Where(x => x != null).ToList();
             if (acs.Count > 0) rows.Add(("Anti-cheat running", string.Join(", ", acs) + ": games are left untouched"));
+            foreach (var g in PausedGroups(s)) rows.Add(("Paused now", $"{PausedApps(g)}: {PausedWhy(g)}"));
             FillFacts(rows);
         }
         void FillFacts(List<(string, string)> rows)
@@ -233,7 +239,7 @@ namespace PacelineApp
                 facts.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
                 var k = Txt(rows[i].Item1, Tokens.FsSm, "t2"); var v = Txt(rows[i].Item2, Tokens.FsMd, "t1");
                 k.Margin = new Thickness(0, 0, Tokens.Sp3, Tokens.Sp3); v.Margin = new Thickness(0, 0, 0, Tokens.Sp3); k.VerticalAlignment = VerticalAlignment.Center;
-                v.TextTrimming = TextTrimming.CharacterEllipsis; v.TextWrapping = TextWrapping.NoWrap; v.ToolTip = rows[i].Item2;
+                v.TextTrimming = TextTrimming.CharacterEllipsis; v.TextWrapping = rows[i].Item1 == "Paused now" ? TextWrapping.Wrap : TextWrapping.NoWrap; v.ToolTip = rows[i].Item2;
                 Grid.SetRow(k, i); Grid.SetRow(v, i); Grid.SetColumn(v, 1);
                 facts.Children.Add(k); facts.Children.Add(v);
             }

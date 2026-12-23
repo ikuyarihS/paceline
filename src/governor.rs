@@ -62,6 +62,9 @@ pub struct Hold {
     pub window: u64,
     /// Time of the last release (governor2 `$lastRel`).
     pub last_release: Option<u64>,
+    /// The staged release still lets jobs go (the engine sets it): a game now goes on with the same hold, so the
+    /// window neither doubles nor halves (governor2: "GAME again during staged release").
+    pub releasing: bool,
 }
 
 impl Hold {
@@ -84,7 +87,7 @@ impl Hold {
         if !self.holding {
             self.games.clear();
             // governor2: Q halves after 15 min clean (and the clean clock restarts)
-            if let Some(r) = self.last_release {
+            if let Some(r) = self.last_release.filter(|_| !self.releasing) {
                 if now >= r + CLEAN_SECS && self.window > QUIET_SECS {
                     self.window = (self.window / 2).max(QUIET_SECS);
                     self.last_release = Some(now);
@@ -94,7 +97,7 @@ impl Hold {
                 return None;
             }
             // governor2: a hold back within 3 min of a release doubles Q (cap 600 s)
-            if self.last_release.is_some_and(|r| now < r + RELAPSE_SECS) {
+            if !self.releasing && self.last_release.is_some_and(|r| now < r + RELAPSE_SECS) {
                 self.window = (self.window * 2).min(QUIET_MAX_SECS);
             }
             self.holding = true;
@@ -116,6 +119,32 @@ impl Hold {
             return Some(false);
         }
         None
+    }
+}
+
+impl Hold {
+    /// The staged release let the last job go: governor2 counts its 3 and 15 minutes from here.
+    pub fn released(&mut self, now: u64) {
+        if self.last_release.is_some() {
+            self.last_release = Some(now);
+        }
+    }
+}
+
+/// `hold.exempt` and `hold.skip`: an entry with a slash or backslash in it is a regex over the command line, else an
+/// exe name (`*` and `?` allowed).
+#[derive(Default)]
+pub struct Named {
+    exes: Vec<String>,
+    cmds: Vec<regex::Regex>,
+}
+impl Named {
+    pub fn new(list: &[String]) -> Named {
+        let (cmds, exes): (Vec<&String>, Vec<&String>) = list.iter().partition(|x| x.contains(['/', '\\']));
+        Named { exes: exes.into_iter().cloned().collect(), cmds: cmds.iter().filter_map(|r| regex::RegexBuilder::new(r).case_insensitive(true).build().ok()).collect() }
+    }
+    pub fn has(&self, exe: &str, cmd: Option<&str>) -> bool {
+        self.exes.iter().any(|x| name_matches(x, exe)) || cmd.is_some_and(|c| self.cmds.iter().any(|r| r.is_match(c)))
     }
 }
 
@@ -380,6 +409,37 @@ mod tests {
         assert_eq!(h.update([0u32; 0], |_| false, true, 5002 + QUIET_SECS), Some(false));
     }
 
+    /// A game that comes back while the staged release still runs goes on with the same hold: the window keeps its
+    /// length, and the 3 minutes count from the end of the release (governor2: `$lastRel` is set when it is done).
+    #[test]
+    fn a_game_during_the_release_does_not_double_the_window() {
+        let on = |p: u32| p == 7;
+        let released = |h: &mut Hold| {
+            h.update([7u32], on, true, 0);
+            h.update([0u32; 0], |_| false, true, 1);
+            assert_eq!(h.update([0u32; 0], |_| false, true, 61), Some(false));
+        };
+        let mut h = Hold::default();
+        released(&mut h);
+        h.releasing = true;
+        assert_eq!((h.update([7u32], on, true, 90), h.window), (Some(true), QUIET_SECS));
+        let mut h = Hold::default();
+        released(&mut h);
+        h.releasing = true;
+        h.update([0u32; 0], |_| false, true, 400);
+        h.releasing = false;
+        h.released(400);
+        assert_eq!((h.update([7u32], on, true, 500), h.window), (Some(true), 2 * QUIET_SECS), "100 s after the last job went");
+        let mut h = Hold::default();
+        h.released(5);
+        assert_eq!(h.last_release, None, "what a crash left is no release of a hold");
+    }
+    #[test]
+    fn named_takes_exe_names_and_command_line_patterns() {
+        let n = Named::new(&["mongod*.exe".into(), r"bench[\\/]run-".into()]);
+        assert!(n.has("MongoD5.exe", None) && n.has("node.exe", Some(r"node D:\Apps\bench\run-7\a.js")));
+        assert!(!n.has("node.exe", Some("node a.js")) && !n.has("node.exe", None) && !Named::default().has("x.exe", Some("x")));
+    }
     /// A recording holds while it is on; once it ends the quiet window
     /// runs even though RecBox's pid is still alive, and the hold is released.
     #[test]

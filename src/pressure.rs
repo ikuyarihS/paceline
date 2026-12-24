@@ -14,6 +14,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 /// Journal feature of a calming, and of a pause of our own jobs.
 pub const CALM: &str = "calm";
 pub const PAUSE: &str = "hold-choke";
+/// The memory priority of a calmed app: one step under normal (5), so its memory is not the first to go, and the mark a
+/// calmed app leaves on what it starts.
+pub const CALM_MEMORY: u32 = 4;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields, default)]
@@ -421,8 +424,6 @@ impl Front {
 pub struct Hands<'a> {
     pub now: u64,
     pub procs: &'a [P],
-    /// background calming at the "full" level
-    pub full: bool,
     pub target: &'a dyn Fn(u32) -> Target,
     /// (priority class, I/O priority, memory priority) now
     pub prio: &'a dyn Fn(u32) -> Option<(u32, u32, u32)>,
@@ -519,16 +520,20 @@ fn rows<'a, A: Actuator>(enf: &'a Enforcer<A>, feature: &'a str) -> impl Iterato
     enf.open().iter().filter(move |e| e.feature == feature)
 }
 
-/// The mark a calming leaves on what a calmed program starts: all three at once is set by nothing but Paceline.
-fn inherited(p: (u32, u32, u32), full: bool) -> bool {
-    p == if full { (0x40, 0, crate::jobs::LOW_MEMORY) } else { (0x4000, 1, crate::jobs::LOW_MEMORY) }
+/// The mark a calming leaves on what a calmed program starts: nothing else is known to set this memory priority.
+fn inherited(p: (u32, u32, u32)) -> bool {
+    matches!(p.0, 0x4000 | 0x40) && p.2 == CALM_MEMORY
+}
+/// The marks 0.4.0 left. Task Scheduler starts its programs with the same values, so they count only below a calmed one.
+fn inherited_0_4_0(p: (u32, u32, u32)) -> bool {
+    p == (0x40, 0, crate::jobs::LOW_MEMORY) || p == (0x4000, 1, crate::jobs::LOW_MEMORY)
 }
 
 /// It may be opened for a change now (a new program beside an anti-cheat waits its minute, and leaves no row for that).
 fn may(t: &Target) -> bool {
     t.refused.is_none() && t.writable && !t.service
 }
-/// Low CPU, disk and memory priority, and off the kept cores. False: refused.
+/// Low CPU priority, memory priority a step lower, and off the kept cores; never the disk priority. False: refused.
 fn calm_one<A: Actuator>(enf: &mut Enforcer<A>, h: &Hands, pid: u32, reason: &str, undo_to: Option<&str>) -> bool {
     // the single-process calming of the same program goes first: one change per setting
     if enf.open().iter().any(|e| e.pid == pid && e.feature == "restraint") {
@@ -538,8 +543,7 @@ fn calm_one<A: Actuator>(enf: &mut Enforcer<A>, h: &Hands, pid: u32, reason: &st
     if !may(&t) {
         return false;
     }
-    let level = if h.full { Restraint::Full } else { Restraint::Calm };
-    if enf.act_as(Mode::Live, CALM, &t, Action::Restrain(level), reason, h.readonly, h.now, undo_to).kind != "live" {
+    if enf.act_as(Mode::Live, CALM, &t, Action::Restrain(Restraint::Calm), reason, h.readonly, h.now, undo_to).kind != "live" {
         return false;
     }
     if let Some(ids) = h.steer {
@@ -706,12 +710,8 @@ impl Choke {
         self.waiting = 0;
         for p in young {
             // it takes its parent's priority when it starts, never later: one look is enough
-            if !(h.prio)(p.pid).is_some_and(|x| inherited(x, h.full)) || rows(enf, crate::jobs::LOW).any(|e| e.pid == p.pid) {
+            if !(h.prio)(p.pid).is_some_and(inherited) || rows(enf, crate::jobs::LOW).any(|e| e.pid == p.pid) {
                 self.own_pace.insert((p.pid, p.created));
-                continue;
-            }
-            // at the "full" level our own jobs carry the same mark (jobs::Low): only a child of a calmed program is ours then
-            if h.full && !before.contains_key(&p.ppid) {
                 continue;
             }
             if !may(&(h.target)(p.pid)) {
@@ -897,11 +897,14 @@ impl Choke {
 /// (pid, creation time) of every such process.
 pub fn left_slowed(procs: &[P], journal_open: &[Entry], prio: &dyn Fn(u32) -> Option<(u32, u32, u32)>) -> Vec<(u32, u64)> {
     let Some(first) = journal_open.iter().filter(|e| e.feature == CALM).map(|e| e.ts).min() else { return vec![] };
+    let rows: HashSet<(u32, u64)> = journal_open.iter().filter(|e| e.feature == CALM).map(|e| (e.pid, e.created)).collect();
+    let born: HashMap<u32, u64> = procs.iter().map(|p| (p.pid, p.created)).collect();
+    let below = |p: &P| born.get(&p.ppid).is_some_and(|c| *c <= p.created && rows.contains(&(p.ppid, *c)));
     let have: HashSet<u32> = journal_open.iter().filter(|e| matches!(e.action, Action::Restrain(_))).map(|e| e.pid).collect();
     procs
         .iter()
         .filter(|p| p.pid > 4 && p.session != 0 && !have.contains(&p.pid) && crate::safety::filetime_secs(p.created) + 1 >= first)
-        .filter(|p| prio(p.pid).is_some_and(|x| inherited(x, false) || inherited(x, true)))
+        .filter(|p| prio(p.pid).is_some_and(|x| inherited(x) || inherited_0_4_0(x) && below(p)))
         .map(|p| (p.pid, p.created))
         .collect()
 }
@@ -1038,7 +1041,7 @@ mod tests {
                 Target { pid, exe: x.exe.clone(), same_user: true, writable: true, created: x.created, service: x.session == 0, own_job: self.jobs.contains(&pid), ..Default::default() }
             };
             let c = Ctx {
-                h: Hands { now: T0 + self.ms / 1000, procs, full: false, target: &target, prio: &|p| prio.get(&p).copied().or(Some((0x20, 2, 5))), readonly: &[], steer: self.steer.as_deref() },
+                h: Hands { now: T0 + self.ms / 1000, procs, target: &target, prio: &|p| prio.get(&p).copied().or(Some((0x20, 2, 5))), readonly: &[], steer: self.steer.as_deref() },
                 ms: self.ms,
                 cfg: &self.cfg,
                 calm_on: self.on,
@@ -1282,7 +1285,7 @@ mod tests {
         // one that took over the slow start, one that set its own priority, one nobody slowed
         procs.push(P { created: born(now), ..p(8000, 4000, "git.exe") });
         procs.push(P { created: born(now), ..p(8001, 4000, "own.exe") });
-        pc.prio.insert(8000, (0x4000, 1, 2));
+        pc.prio.insert(8000, (0x4000, 2, CALM_MEMORY));
         pc.prio.insert(8001, (0x4000, 2, 5));
         pc.look(1_000, &calm_reading(100.0), &procs);
         let row = pc.e.open().iter().find(|e| e.pid == 8000).expect("it has its own row").clone();
@@ -1290,7 +1293,7 @@ mod tests {
         assert!(!pc.slowed().contains(&8001));
         // a busy one of an app that chokes the PC is no new culprit: what it was started with is not taken for its own
         procs.push(P { created: born(pc.ms / 1000), cpu: 9.0, mem_mb: 200.0, ..p(8004, 4000, "node.exe") });
-        pc.prio.insert(8004, (0x4000, 1, 2));
+        pc.prio.insert(8004, (0x4000, 2, CALM_MEMORY));
         let was = pc.e.act.before.replace("0x4000,1".into());
         pc.look(1_000, &calm_reading(100.0), &procs);
         pc.e.act.before = was;
@@ -1299,7 +1302,7 @@ mod tests {
         assert!(pc.e.open().is_empty() && pc.e.act.undone.iter().any(|u| u.0 == 8000 && u.2 == "0x20,2"));
         // started in the very moment of the undo
         procs.push(P { created: born(pc.ms / 1000), ..p(8002, 4000, "tar.exe") });
-        pc.prio.insert(8002, (0x4000, 1, 2));
+        pc.prio.insert(8002, (0x4000, 2, CALM_MEMORY));
         pc.look(1_000, &calm_reading(20.0), &procs);
         assert!(pc.e.act.undone.iter().any(|u| u.0 == 8002) && pc.e.open().is_empty());
         // a crash: the rows are replayed, and a child without a row is found by its mark
@@ -1307,7 +1310,7 @@ mod tests {
         pc.run(6, &calm_reading(100.0), &procs);
         let journal: Vec<Entry> = pc.e.drain();
         procs.push(P { created: born(pc.ms / 1000), ..p(8003, 4000, "py.exe") });
-        let prio = |x: u32| Some(if x == 8003 || x == 4000 { (0x4000, 1, 2) } else { (0x20, 2, 5) });
+        let prio = |x: u32| Some(if x == 8003 || x == 4000 { (0x4000, 2, CALM_MEMORY) } else { (0x20, 2, 5) });
         let left = left_slowed(&procs, &journal, &prio);
         assert_eq!(left.iter().map(|x| x.0).collect::<Vec<_>>(), vec![8003]);
         let mut next = Pc::new();
@@ -1316,6 +1319,18 @@ mod tests {
         next.c.orphans = left;
         next.look(1_000, &calm_reading(20.0), &procs);
         assert!(next.c.orphans.is_empty() && next.e.act.undone.last().unwrap().0 == 8003 && next.e.open().is_empty());
+        // ...and one that 0.4.0 left, which lowered the disk priority too
+        for old in [(0x4000, 1, 2), (0x40, 0, 2)] {
+            let mark = |x: u32| Some(if x == 8003 { old } else { (0x20, 2, 5) });
+            assert_eq!(left_slowed(&procs, &journal, &mark).len(), 1, "{old:?}");
+            // a scheduled task has the same values: not below a calmed app, or below another program with its old id
+            let mut other = procs.clone();
+            other.iter_mut().find(|p| p.pid == 8003).unwrap().ppid = 1;
+            assert!(left_slowed(&other, &journal, &mark).is_empty(), "{old:?} of a scheduled task");
+            let mut boot = procs.clone();
+            boot.iter_mut().filter(|p| p.pid == 4000).for_each(|p| p.created += 1);
+            assert!(left_slowed(&boot, &journal, &mark).is_empty(), "{old:?} after a restart of the PC");
+        }
         assert!(left_slowed(&procs, &[], &prio).is_empty(), "nothing was slowed: nothing is touched");
     }
 

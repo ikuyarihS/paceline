@@ -3,7 +3,7 @@
 # reads CPU, disk, memory and "a game runs" from state\probe-readings.json and may touch only programs whose name starts with
 # this run's own prefix (c<4 digits>-). No real pressure is made and no program of this PC is changed. The dummies are started through WMI and use next to nothing.
 #   fine     a full PC without paging: nothing is slowed
-#   disk     queue 109, CPU 9%: within 5 s both processes of the busy app are slowed (CPU, disk, memory priority, cores), an
+#   disk     queue 109, CPU 9%: within 5 s both processes of the busy app are slowed (CPU, memory priority, cores; never the disk priority), an
 #            app with a rule and one on Never touch are not; status and journal say why
 #   child    what a slowed program starts gets its own journal row
 #   kill     the engine is killed in the middle: the next engine puts everything back, a child without a row too
@@ -103,7 +103,7 @@ try {
   Start-Sleep 12
   Test-Row ((Get-Prio $app) -eq $was -and @(Read-Journal | Where-Object feature -eq 'calm').Count -eq 0) "fine: RAM full, no paging, nothing slowed ($was)"
   Set-Readings $stuck; $t = [Diagnostics.Stopwatch]::StartNew()
-  $low = { (Get-Prio $app) -like 'BelowNormal/1/2/*' -and (Get-Prio $part) -like 'BelowNormal/1/2/*' }
+  $low = { (Get-Prio $app) -like 'BelowNormal/2/4/*' -and (Get-Prio $part) -like 'BelowNormal/2/4/*' }
   $ok = Wait-For $low 8; $secs = [Math]::Round($t.Elapsed.TotalSeconds, 1)
   Test-Row ($ok -and $secs -le 5) "disk: the app and its second process slowed after $secs s: $(Get-Prio $app), $(Get-Prio $part)"
   $few = [int]((Get-Prio $app) -split '/')[3]; $all = [Environment]::ProcessorCount
@@ -147,7 +147,7 @@ try {
   # game
   $game = Start-Dummy "${x}game.exe" 'io'; Set-Readings ($fine.Replace('"free_mb":900', '"free_mb":1640') + ',"game":"' + $x + 'game.exe"'); $t = [Diagnostics.Stopwatch]::StartNew()
   # an app counts for a game from 1% CPU, 1 MB/s or 300 MB on: these write about 2 MB a second to one small file
-  $slow = Wait-For { (Get-Prio $app) -like 'BelowNormal/1/2/*' -or (Get-Prio $part) -like 'BelowNormal/1/2/*' } 8
+  $slow = Wait-For { (Get-Prio $app) -like 'BelowNormal/2/4/*' -or (Get-Prio $part) -like 'BelowNormal/2/4/*' } 8
   $s = Get-State
   Test-Row ($s.notice.title -eq "Only 1.6 GB of RAM free for ${x}game.exe" -and $s.notice.text -match 'Most RAM is held by') "game: the note: $($s.notice.title). $($s.notice.text)"
   Test-Row ((Get-Prio $game) -eq $was -and $slow) "game: itself untouched ($(Get-Prio $game)); slowed for it within $([Math]::Round($t.Elapsed.TotalSeconds,1)) s: $slow, $(@($s.choke.for_game) -join ' | ')"

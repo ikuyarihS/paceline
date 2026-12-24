@@ -882,7 +882,7 @@ mod win {
                 let refused = guard.refuse(pid, &live::exe_path(pid).unwrap_or_else(|| exe.clone()), created, now_secs());
                 Target { pid, created, same_user: me.is_some() && live::user_sid(pid) == me, writable, refused, exe, ..Default::default() }
             };
-            let h = pressure::Hands { now, procs: &procs, full: cfg.restraint.level == "full", target: &target, prio: &live::priorities, readonly: &cfg.readonly, steer: None };
+            let h = pressure::Hands { now, procs: &procs, target: &target, prio: &live::priorities, readonly: &cfg.readonly, steer: None };
             choke.put_back(enf, &h);
             let undone = choke.let_go(enf, &h, why);
             clean = if undone.is_empty() { clean + 1 } else { 0 };
@@ -1561,7 +1561,7 @@ mod win {
             laps.lap("rules");
             // restraint bundle (foreground tree, games, exclusions never)
             if cfg.restraint.enabled {
-                let level = if cfg.restraint.level == "full" { Restraint::Full } else { Restraint::Light };
+                let level = if cfg.restraint.level == "full" { Restraint::Calm } else { Restraint::Light };
                 let cand: Vec<(u32, f64)> = per
                     .iter()
                     .copied()
@@ -1853,7 +1853,6 @@ mod win {
                     h: pressure::Hands {
                         now,
                         procs: &rated,
-                        full: cfg.restraint.level == "full",
                         target: &|p| Target { foreground_tree: front.contains(&p), ..target(p) },
                         prio: &live::priorities,
                         readonly: &cfg.readonly,
@@ -1978,7 +1977,7 @@ mod win {
                         "cpu_set" => topo.resolve(arm).map(|ids| vec![(g, Action::CpuSets(ids))]).unwrap_or_default(),
                         "power_plan" if arm == "high_performance" => vec![(0, Action::PowerPlan(arm.into()))],
                         "restraint" if arm != "none" => {
-                            let lv = if arm == "full" { Restraint::Full } else { Restraint::Light };
+                            let lv = if arm == "full" { Restraint::Calm } else { Restraint::Light };
                             per.iter().filter(|(p, c)| *c >= cfg.restraint.proc_cpu_pct && !low_now.contains(p) && calm_ok(*p, &fg_tree, recording)).map(|(p, _)| (*p, Action::Restrain(lv))).collect()
                         }
                         _ => vec![],

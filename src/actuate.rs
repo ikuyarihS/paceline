@@ -304,6 +304,11 @@ mod win {
         unsafe { GetPriorityClass(h.0) }
     }
 
+    /// Below normal, unless it is Idle already.
+    fn slower_class(h: &H) -> Result<(), String> {
+        if get_class(h) == 0x40 { Ok(()) } else { set_class(h, 0x4000) }
+    }
+
     fn get_io(h: &H) -> Result<u32, String> {
         unsafe {
             let f: NtQuery = std::mem::transmute(sym("ntdll.dll", b"NtQueryInformationProcess\0")?);
@@ -392,10 +397,13 @@ mod win {
             Action::IoPriority(_) => get_io(h)?.to_string(),
             Action::CpuSets(_) => encode_cpusets(&get_cpusets(h)?),
             Action::Restrain(_) => {
-                let b = encode_restraint_before(get_class(h), get_io(h).unwrap_or(2));
-                // 5 is normal; LOW_MEMORY came from us (jobs::LOW_MEMORY)
+                let (class, io) = (get_class(h), get_io(h).unwrap_or(2));
+                let b = encode_restraint_before(class, io);
+                // 5 is normal; a calmed app's is from us, and a job's together with the other two of its values (Task
+                // Scheduler starts its programs at low memory priority too, those keep it)
                 match crate::collectors::live::memory_priority(h.0) {
-                    5 | crate::jobs::LOW_MEMORY => b,
+                    5 | crate::pressure::CALM_MEMORY => b,
+                    crate::jobs::LOW_MEMORY if (class, io) == (0x40, 0) => b,
                     m => format!("{b},{m}"),
                 }
             }
@@ -510,14 +518,16 @@ mod win {
                 Action::CpuSets(ids) => set_cpusets(h, ids),
                 Action::Restrain(level) => {
                     match level {
-                        Restraint::Light => {
-                            set_class(h, 0x4000)?;
-                            let _ = set_io(h, 1);
-                        }
+                        // Never the disk priority of an app: beside other disk use Windows lets a lowered one read back
+                        // its paged-out memory 300 times slower (227 reads a second for 76,000), and on 2026-12-24 a
+                        // laptop short of memory stood still for it with 8 GB free again. Only our own jobs (Full) get it.
+                        // One that runs lower by itself is not raised.
+                        Restraint::Light => slower_class(h)?,
                         Restraint::Calm => {
-                            set_class(h, 0x4000)?;
-                            let _ = set_io(h, 1);
-                            let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[crate::jobs::LOW_MEMORY]);
+                            slower_class(h)?;
+                            if crate::collectors::live::memory_priority(h.0) > crate::pressure::CALM_MEMORY {
+                                let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[crate::pressure::CALM_MEMORY]);
+                            }
                             if self.hybrid {
                                 let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 1, 1]);
                             }
@@ -717,6 +727,38 @@ mod tests {
             }
             assert!(last.is_empty(), "before, apply and undo disagree: {last}");
         }
+        // a slowed app keeps its disk priority, and has all of its own back after
+        for (level, memory) in [(Restraint::Light, 5), (Restraint::Calm, crate::pressure::CALM_MEMORY)] {
+            let act = Action::Restrain(level);
+            let ok = (0..5).any(|_| {
+                w.change(pid, who, &Action::IoPriority(IoPriority::Normal), &mut |_| Ok(())).unwrap();
+                w.change(pid, who, &Action::Priority(Priority::Normal), &mut |_| Ok(())).unwrap();
+                let b = w.change(pid, who, &act, &mut |_| Ok(())).unwrap();
+                let slowed = crate::collectors::live::priorities(pid);
+                // slowed twice (it inherited it): our memory priority is not taken for its own
+                let again = w.change(pid, who, &act, &mut |_| Ok(())).unwrap();
+                w.undo(pid, who, &act, &b).unwrap();
+                slowed == Some((0x4000, 2, memory)) && restraint_memory(&again) == 5 && crate::collectors::live::priorities(pid) == Some((0x20, 2, 5))
+            });
+            assert!(ok, "{level:?}: {:?}", crate::collectors::live::priorities(pid));
+        }
+        // what Task Scheduler starts runs low by itself: slowing raises nothing, and it has its own values back after
+        for class in [Priority::BelowNormal, Priority::Idle] {
+            let own = (class.class(), 1, 2);
+            let calm = Action::Restrain(Restraint::Calm);
+            let ok = (0..5).any(|_| {
+                w.change(pid, who, &Action::Priority(class), &mut |_| Ok(())).unwrap();
+                w.change(pid, who, &Action::IoPriority(IoPriority::Low), &mut |_| Ok(())).unwrap();
+                win::raw_memory_priority(pid, 2).unwrap();
+                let b = w.change(pid, who, &calm, &mut |_| Ok(())).unwrap();
+                let slowed = crate::collectors::live::priorities(pid);
+                w.undo(pid, who, &calm, &b).unwrap();
+                slowed == Some(own) && crate::collectors::live::priorities(pid) == Some(own)
+            });
+            assert!(ok, "{class:?} {:?}", crate::collectors::live::priorities(pid));
+        }
+        w.change(pid, who, &Action::IoPriority(IoPriority::Normal), &mut |_| Ok(())).unwrap();
+        w.change(pid, who, &Action::Priority(Priority::Normal), &mut |_| Ok(())).unwrap();
         // the memory priority a program set itself comes back after a full restraint, else normal
         let mem = || crate::collectors::live::priorities(pid).unwrap().2;
         let full = Action::Restrain(Restraint::Full);

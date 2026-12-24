@@ -1,0 +1,1430 @@
+//! Keeps the app in front responsive while background work floods the CPU, the memory or the disk.
+//!
+//! `Detector` turns cheap readings (total CPU, the busiest disk, free RAM and hard page-ins) into pressure that starts
+//! within seconds and ends with hysteresis. `families` sums what each app uses over all its processes. `Choke::tick`
+//! is the one decision: calm the background apps behind the pressure (or, while a game runs, all of them that matter),
+//! then pause our own jobs when that was not enough, and undo it all when it is over. It writes through the
+//! journal like every other part, so a stop, a crash or an update undoes it too.
+use crate::actuate::Actuator;
+use crate::safety::{Action, Restraint, Target};
+use crate::shadow::{Enforcer, Entry, Mode};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+/// Journal feature of a calming, and of a pause of our own jobs.
+pub const CALM: &str = "calm";
+pub const PAUSE: &str = "hold-choke";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct PressureCfg {
+    pub enabled: bool,
+    /// The disk is stuck: a request waits this long (ms) with at least `disk_queue` of them waiting.
+    pub disk_wait_ms: f64,
+    pub disk_queue: f64,
+    /// Memory runs out: less than this share of RAM is free, and Windows reads this many pages a second back from disk.
+    pub free_ram_pct: f64,
+    pub pageins_per_sec: f64,
+    /// An app counts as a cause from this share of the CPU on, all its processes together.
+    pub group_cpu_pct: f64,
+    /// Step 2: pause our own jobs (hold.job_roots) when calming did not help within `pause_after_secs`.
+    pub pause: bool,
+    pub pause_after_secs: u64,
+    /// Keep calmed apps off a few whole cores: "auto" (where it was measured to help), "on", "off".
+    pub steer: String,
+    pub reserve_cores: u32,
+    /// Calm background apps for as long as a game runs, before the PC chokes.
+    pub games: bool,
+    /// One note when a game starts with little free RAM: which apps hold the most.
+    pub low_ram_note: bool,
+    /// Leave out a few memory cleans at random while RAM is nearly full, to measure what a clean does.
+    pub measure_cleaner: bool,
+}
+impl Default for PressureCfg {
+    fn default() -> Self {
+        PressureCfg {
+            enabled: true,
+            disk_wait_ms: 25.0,
+            disk_queue: 4.0,
+            free_ram_pct: 15.0,
+            pageins_per_sec: 1000.0,
+            group_cpu_pct: 10.0,
+            pause: true,
+            pause_after_secs: 20,
+            steer: "auto".into(),
+            reserve_cores: 2,
+            games: true,
+            low_ram_note: true,
+            measure_cleaner: true,
+        }
+    }
+}
+
+// ---------- readings and triggers ----------
+
+/// The busiest disk since the last reading.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiskNow {
+    /// "0 C: D:"
+    pub name: String,
+    pub ms: f64,
+    pub queue: f64,
+    pub per_sec: f64,
+}
+impl DiskNow {
+    /// How long one request waits. A disk that finished nothing reports 0 ms, so the queue against what it got done
+    /// counts too (Little's law): 109 waiting and none done is the longest wait there is.
+    pub fn wait_ms(&self) -> f64 {
+        let by_queue = if self.queue < 1.0 { 0.0 } else { (self.queue * 1000.0 / self.per_sec.max(0.1)).min(60_000.0) };
+        // the queue is one moment, the average a whole second: a short queue says nothing on its own
+        if self.queue >= 8.0 || self.per_sec < 1.0 { self.ms.max(by_queue) } else { self.ms }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reading {
+    /// MB a second read from all disks
+    pub read_mb: Option<f64>,
+    pub cpu: f64,
+    pub disk: Option<DiskNow>,
+    pub free_mb: Option<f64>,
+    pub total_mb: f64,
+    pub pageins: Option<f64>,
+}
+impl Reading {
+    pub fn free_pct(&self) -> Option<f64> {
+        self.free_mb.filter(|_| self.total_mb > 0.0).map(|f| 100.0 * f / self.total_mb)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Cpu,
+    Disk,
+    Memory,
+}
+pub const KINDS: [Kind; 3] = [Kind::Cpu, Kind::Disk, Kind::Memory];
+impl Kind {
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Cpu => "CPU",
+            Kind::Disk => "disk",
+            Kind::Memory => "memory",
+        }
+    }
+}
+
+/// Readings older than this say nothing about now.
+const WINDOW_MS: u64 = 5_000;
+/// Two readings further apart (the PC slept, the engine was stuck) are no unbroken stretch.
+pub const GAP_MS: u64 = 15_000;
+/// Pressure is over after this long without it; twice as long after each quick return, up to the cap.
+const QUIET_MS: u64 = 10_000;
+const QUIET_MAX_MS: u64 = 80_000;
+const RELAPSE_MS: u64 = 60_000;
+const CLEAN_MS: u64 = 300_000;
+
+#[derive(Clone, Debug)]
+struct Track {
+    hits: VecDeque<(u64, bool)>,
+    since: Option<u64>,
+    fine_since: Option<u64>,
+    quiet: u64,
+    ended: Option<u64>,
+}
+impl Default for Track {
+    fn default() -> Self {
+        Track { hits: VecDeque::new(), since: None, fine_since: None, quiet: QUIET_MS, ended: None }
+    }
+}
+impl Track {
+    /// `span`: hits this far apart are needed before it counts.
+    fn note(&mut self, ms: u64, hit: bool, fine: bool, span: u64) {
+        let gap = self.hits.back().is_some_and(|h| ms.saturating_sub(h.0) > GAP_MS);
+        self.hits.push_back((ms, hit));
+        while self.hits.front().is_some_and(|h| ms.saturating_sub(h.0) > WINDOW_MS) {
+            self.hits.pop_front();
+        }
+        match self.since {
+            None => {
+                let on: Vec<u64> = self.hits.iter().filter(|h| h.1).map(|h| h.0).collect();
+                let long = on.first().zip(on.last()).is_some_and(|(a, b)| b - a >= span);
+                if hit && long && on.len() * 2 >= self.hits.len() {
+                    self.quiet = match self.ended {
+                        Some(e) if ms.saturating_sub(e) < RELAPSE_MS => (self.quiet * 2).min(QUIET_MAX_MS),
+                        Some(e) if ms.saturating_sub(e) < CLEAN_MS => self.quiet,
+                        _ => QUIET_MS,
+                    };
+                    (self.since, self.fine_since) = (Some(on[0]), None);
+                }
+            }
+            Some(_) if !fine => self.fine_since = None,
+            Some(_) => {
+                let from = *self.fine_since.get_or_insert(ms);
+                if gap {
+                    // nobody looked in between: the quiet stretch starts now
+                    self.fine_since = Some(ms);
+                } else if ms.saturating_sub(from) >= self.quiet {
+                    (self.since, self.fine_since, self.ended) = (None, None, Some(ms));
+                    self.hits.clear();
+                }
+            }
+        }
+    }
+}
+
+/// Which of the three is choking the PC, from readings about a second apart (uneven steps are fine).
+#[derive(Clone, Debug, Default)]
+pub struct Detector {
+    t: [Track; 3],
+    pub last: Reading,
+    /// the worst since each began: what is told, however the last reading looks
+    peak_cpu: f64,
+    peak_queue: f64,
+}
+impl Detector {
+    pub fn note(&mut self, cfg: &PressureCfg, cpu_pct: f64, r: &Reading, ms: u64) {
+        self.t[0].note(ms, r.cpu >= cpu_pct, r.cpu < cpu_pct - 15.0, 3_000);
+        // a counter that did not answer is neither pressure nor the end of it
+        if let Some(d) = &r.disk {
+            let w = d.wait_ms();
+            self.t[1].note(ms, w >= cfg.disk_wait_ms && d.queue >= cfg.disk_queue, w < cfg.disk_wait_ms / 2.0 || d.queue < cfg.disk_queue / 2.0, 1_000);
+        }
+        if let (Some(free), Some(p)) = (r.free_pct(), r.pageins) {
+            // a full PC that pages nothing is fine; so is paging (a program starting) with RAM to spare
+            self.t[2].note(ms, free < cfg.free_ram_pct && p >= cfg.pageins_per_sec, free >= cfg.free_ram_pct * 1.25 || p < cfg.pageins_per_sec / 4.0, 2_000);
+        }
+        self.last = r.clone();
+        let worst = |on: bool, was: f64, v: f64| if on { was.max(v) } else { v };
+        self.peak_cpu = worst(self.is(Kind::Cpu), self.peak_cpu, r.cpu);
+        self.peak_queue = worst(self.is(Kind::Disk), self.peak_queue, r.disk.as_ref().map_or(0.0, |d| d.queue));
+    }
+    pub fn active(&self) -> Vec<Kind> {
+        KINDS.iter().copied().filter(|k| self.t[*k as usize].since.is_some()).collect()
+    }
+    pub fn since(&self) -> Option<u64> {
+        self.t.iter().filter_map(|t| t.since).min()
+    }
+    pub fn is(&self, k: Kind) -> bool {
+        self.t[k as usize].since.is_some()
+    }
+    /// The last reading already looked like a stuck disk: nothing waits for a synced write now.
+    pub fn disk_slow(&self, cfg: &PressureCfg) -> bool {
+        self.is(Kind::Disk) || self.last.disk.as_ref().is_some_and(|d| d.queue >= cfg.disk_queue && d.wait_ms() >= cfg.disk_wait_ms / 2.0)
+    }
+    /// "the disk is stuck (109 requests waiting)", in the owner's words.
+    pub fn words(&self) -> String {
+        let r = &self.last;
+        let v: Vec<String> = self
+            .active()
+            .iter()
+            .map(|k| match k {
+                Kind::Cpu => format!("the CPU is full ({:.0}%)", self.peak_cpu),
+                Kind::Disk => format!("the disk is stuck ({:.0} requests waiting)", self.peak_queue),
+                Kind::Memory => match r.free_mb {
+                    Some(f) => format!("memory ran out ({} free, {} pages a second read back from disk)", crate::jobs::gb(f), r.pageins.unwrap_or(0.0).round()),
+                    None => "memory ran out".into(),
+                },
+            })
+            .collect();
+        v.join(", ")
+    }
+}
+
+// ---------- apps ----------
+
+/// One process, with what it used per second since the last look.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct P {
+    pub pid: u32,
+    pub ppid: u32,
+    pub created: u64,
+    pub session: u32,
+    pub exe: String,
+    pub cpu: f64,
+    pub bytes: f64,
+    pub ops: f64,
+    pub faults: f64,
+    pub mem_mb: f64,
+}
+impl P {
+    fn busy(&self) -> bool {
+        self.cpu >= 0.1 || self.ops >= 1.0 || self.faults >= 1.0
+    }
+}
+
+/// Programs that start everybody's apps: a tree ends below them.
+const STARTERS: &[&str] = &[
+    "explorer.exe", "services.exe", "svchost.exe", "wininit.exe", "winlogon.exe", "userinit.exe", "sihost.exe", "taskhostw.exe", "system", "smss.exe",
+    "runtimebroker.exe", "taskeng.exe", "wmiprvse.exe", "dllhost.exe",
+];
+/// What you see, type with and hear with, and what records you: never slowed. Protected and anti-cheat processes are
+/// refused by safety::check; whatever plays sound right now is told by the engine (live::playing_sound).
+const HANDS_OFF: &[&str] = &[
+    "explorer.exe", "sihost.exe", "ctfmon.exe", "textinputhost.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "shellhost.exe",
+    "lockapp.exe", "logonui.exe", "applicationframehost.exe", "taskmgr.exe", "systemsettings.exe", "taskhostw.exe", "tabtip.exe", "osk.exe", "magnify.exe", "narrator.exe",
+    "chsime.exe", "unikeynt.exe", "evkey64.exe", "consent.exe", "fancurveapp.exe", "recbox.exe", "obs64.exe", "obs32.exe", "streamlabs obs.exe", "gamebar.exe", "gamebarftserver.exe",
+    "bcastdvr.exe", "nvcontainer.exe", "amdrsserv.exe", "xsplit.core.exe", "bandicam.exe", "sharex.exe", "voicemeeter.exe", "voicemeeterpro.exe", "voicemeeter8x64.exe",
+];
+/// Programs that start games: a game takes over the priority of what starts it, and beside an anti-cheat it could never be
+/// given back. They are left alone with everything they started.
+const LAUNCHERS: &[&str] = &[
+    "steam.exe", "epicgameslauncher.exe", "battle.net.exe", "agent.exe", "riotclientservices.exe", "riotclientux.exe", "leagueclient.exe", "galaxyclient.exe", "ubisoftconnect.exe",
+    "upc.exe", "eadesktop.exe", "ealauncher.exe", "origin.exe", "xboxpcapp.exe", "gamingservices.exe", "rockstar games launcher.exe", "launcher.exe", "playnite.desktopapp.exe",
+];
+pub fn hands_off(exe: &str) -> bool {
+    let e = exe.to_ascii_lowercase();
+    HANDS_OFF.contains(&e.as_str()) || e.starts_with("paceline") || crate::safety::readonly_reason(&e, &[]).is_some()
+}
+
+/// An app: a program with everything it started; programs of one name are one app.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct App {
+    pub name: String,
+    pub pids: Vec<u32>,
+    pub cpu: f64,
+    pub bytes: f64,
+    pub ops: f64,
+    pub faults: f64,
+    pub mem_mb: f64,
+}
+impl App {
+    fn who(&self) -> String {
+        match self.pids.len() {
+            1 => self.name.clone(),
+            n => format!("{} ({n} processes)", self.name),
+        }
+    }
+    /// What it did, in the unit of the pressure.
+    fn what(&self, kinds: &[Kind]) -> String {
+        let mut v = vec![];
+        if kinds.is_empty() || kinds.contains(&Kind::Cpu) {
+            v.push(format!("{:.0}% CPU", self.cpu));
+        }
+        if kinds.contains(&Kind::Disk) {
+            v.push(format!("{:.1} MB/s disk", self.bytes / 1_048_576.0));
+        }
+        if kinds.is_empty() || kinds.contains(&Kind::Memory) {
+            v.push(format!("{} RAM", if self.mem_mb < 1024.0 { format!("{:.0} MB", self.mem_mb) } else { crate::jobs::gb(self.mem_mb) }));
+        }
+        v.join(", ")
+    }
+    fn add(&mut self, p: &P) {
+        self.pids.push(p.pid);
+        self.cpu += p.cpu;
+        self.bytes += p.bytes;
+        self.ops += p.ops;
+        self.faults += p.faults;
+        self.mem_mb += p.mem_mb;
+    }
+}
+
+/// Every process's app: the program at the top of its tree, below the shell that starts everything. A parent younger
+/// than its child is a reused process id, no parent.
+pub fn roots(procs: &[P]) -> HashMap<u32, String> {
+    let by: HashMap<u32, &P> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut out: HashMap<u32, String> = HashMap::new();
+    for p in procs {
+        let mut top = p;
+        for _ in 0..64 {
+            match by.get(&top.ppid) {
+                Some(up) if up.pid > 4 && up.pid != top.pid && up.created <= top.created && !STARTERS.contains(&up.exe.to_ascii_lowercase().as_str()) => top = up,
+                _ => break,
+            }
+        }
+        out.insert(p.pid, top.exe.to_ascii_lowercase());
+    }
+    out
+}
+
+pub fn families(procs: &[P], roots: &HashMap<u32, String>, skip: &dyn Fn(&P) -> bool) -> Vec<App> {
+    let mut m: BTreeMap<&str, App> = BTreeMap::new();
+    for p in procs.iter().filter(|p| !skip(p)) {
+        let key = roots.get(&p.pid).map(String::as_str).unwrap_or("");
+        let a = m.entry(key).or_default();
+        if a.name.is_empty() || p.exe.eq_ignore_ascii_case(key) {
+            a.name = p.exe.clone();
+        }
+        a.add(p);
+    }
+    m.into_values().collect()
+}
+
+/// The apps behind the pressure, biggest first: each with a tenth or more of it, then the next ones until the
+/// chosen carry half of what the background does, so many small apps are not all let off.
+fn causes(kind: Kind, cfg: &PressureCfg, apps: &[App], total_mb: f64) -> Vec<usize> {
+    let sum = |f: &dyn Fn(&App) -> f64| apps.iter().map(f).sum::<f64>().max(1e-9);
+    let (ops, bytes, faults) = (sum(&|a| a.ops), sum(&|a| a.bytes), sum(&|a| a.faults));
+    // (weight of the app, big enough on its own, too small to matter)
+    let w = |a: &App| -> (f64, bool, bool) {
+        match kind {
+            Kind::Cpu => (a.cpu, a.cpu >= cfg.group_cpu_pct, a.cpu < 1.0),
+            Kind::Disk => {
+                // pages read back count as disk reads: they are in no process's own read counter
+                let s = ((a.ops + a.faults) / (ops + faults)).max(a.bytes / bytes);
+                (s, s >= 0.1, a.ops + a.faults < 2.0 && a.bytes < 65_536.0)
+            }
+            Kind::Memory => {
+                let s = (a.faults / faults).max(if total_mb > 0.0 { a.mem_mb / total_mb } else { 0.0 });
+                (s, s >= 0.1 || a.mem_mb >= total_mb * 0.05 && total_mb > 0.0, a.faults < 2.0 && a.mem_mb < 200.0)
+            }
+        }
+    };
+    let mut v: Vec<(usize, f64, bool)> = apps.iter().enumerate().map(|(i, a)| (i, w(a))).filter(|(_, x)| !x.2).map(|(i, x)| (i, x.0, x.1)).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let all: f64 = v.iter().map(|x| x.1).sum();
+    let mut have = 0.0;
+    v.into_iter()
+        .filter(|(_, w, big)| {
+            let take = *big || have < all / 2.0;
+            if take {
+                have += w;
+            }
+            take
+        })
+        .map(|x| x.0)
+        .collect()
+}
+
+// ---------- the app in front ----------
+
+/// An app that just left the front is not slowed for this long: Alt+Tab and the taskbar are no reason to calm it.
+const FRONT_KEEP_MS: u64 = 30_000;
+
+/// The app in front with its family, and the one before it for a while.
+#[derive(Clone, Debug, Default)]
+pub struct Front {
+    /// (app root, exe) -> last seen in front
+    seen: HashMap<(String, String), u64>,
+    pub exe: String,
+}
+impl Front {
+    fn note(&mut self, pid: u32, procs: &[P], roots: &HashMap<u32, String>, ms: u64) {
+        self.seen.retain(|_, t| ms.saturating_sub(*t) <= FRONT_KEEP_MS);
+        // the desktop and the taskbar are no app: what was in front before stays covered
+        if let Some(p) = procs.iter().find(|p| p.pid == pid).filter(|p| !STARTERS.contains(&p.exe.to_ascii_lowercase().as_str())) {
+            self.exe = p.exe.clone();
+            self.seen.insert((roots.get(&pid).cloned().unwrap_or_default(), p.exe.to_ascii_lowercase()), ms);
+        }
+    }
+    /// In its tree, or another process of the same program.
+    pub fn covers(&self, p: &P, roots: &HashMap<u32, String>) -> bool {
+        let (root, exe) = (roots.get(&p.pid).map(String::as_str).unwrap_or(""), p.exe.to_ascii_lowercase());
+        self.seen.keys().any(|(r, e)| r == root || *e == exe)
+    }
+}
+
+// ---------- the decision ----------
+
+/// What a change and its undo need.
+pub struct Hands<'a> {
+    pub now: u64,
+    pub procs: &'a [P],
+    /// background calming at the "full" level
+    pub full: bool,
+    pub target: &'a dyn Fn(u32) -> Target,
+    /// (priority class, I/O priority, memory priority) now
+    pub prio: &'a dyn Fn(u32) -> Option<(u32, u32, u32)>,
+    pub readonly: &'a [String],
+    /// CPU sets that leave some whole cores to the app in front; None = no steering on this PC.
+    pub steer: Option<&'a [u32]>,
+}
+
+/// What one look at the PC gives the decision.
+pub struct Ctx<'a> {
+    pub h: Hands<'a>,
+    pub ms: u64,
+    pub cfg: &'a PressureCfg,
+    /// Background calming is on (restraint.enabled).
+    pub calm_on: bool,
+    pub front: u32,
+    /// The game that runs, by pid (collectors::GameJudge, or a known game in front that does not draw yet).
+    pub games: &'a [u32],
+    /// Processes that play sound now: their whole app is left alone.
+    pub sound: &'a HashSet<u32>,
+    /// Left alone for another reason: an owner's rule, the Never touch list, recording, a job that runs at the
+    /// lowest priority already.
+    pub skip: &'a dyn Fn(&P) -> bool,
+    /// Our own jobs that may be paused now: named in hold.job_roots, the hold on, held by nobody else.
+    pub jobs: &'a HashSet<u32>,
+    /// governor2 holds our jobs or lets them go: hands off.
+    pub gov2: bool,
+    /// Late wake-ups of a normal thread over the last 10 s, ms (feel::Feel).
+    pub late_ms: Option<f64>,
+}
+
+/// One time the PC choked, as stored (kind "chokes") and shown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Episode {
+    pub ts: u64,
+    pub end: u64,
+    /// "cpu", "disk", "memory"
+    pub kinds: Vec<String>,
+    pub words: String,
+    /// The apps calmed, as "msedge.exe (23 processes): 12% CPU"
+    pub calmed: Vec<String>,
+    pub paused: u32,
+    /// Why nothing was done, when nothing was.
+    pub nothing: String,
+    /// Delay of a normal thread before Paceline acted and from 5 s after, ms.
+    pub late_before: Option<f64>,
+    pub late_after: Option<f64>,
+    pub front: String,
+}
+
+#[derive(Default)]
+pub struct Choke {
+    pub det: Detector,
+    pub front: Front,
+    recent: HashMap<String, (f64, f64, f64, f64)>,
+    recent_ms: u64,
+    acted_ms: Option<u64>,
+    paused_ms: Option<u64>,
+    pause_done: Option<u64>,
+    game_last: Option<u64>,
+    /// refused: asked once more after a minute (the anti-cheat wait of a new program), then not again. (when, times)
+    refused: HashMap<(u32, u64), (u64, u8)>,
+    pub release: crate::governor::Release,
+    pub now_ep: Option<Episode>,
+    after: Vec<f64>,
+    /// episodes that ended since the last look, for the store
+    pub ended: Vec<Episode>,
+    /// the background apps calmed for a game now
+    pub for_game: Vec<String>,
+    /// since when something runs slowed by us, kept a while after the undo; and what started since and is not slowed
+    since: Option<u64>,
+    let_go_ms: Option<u64>,
+    own_pace: HashSet<(u32, u64)>,
+    /// started slowed, and may not be opened yet: new beside an installed anti-cheat (safety::AC_GRACE_SECS)
+    waiting: usize,
+    /// slowed by an engine that crashed, with no row of their own (left_slowed)
+    pub orphans: Vec<(u32, u64)>,
+}
+/// After an undo, programs that started in that very moment are looked for this long.
+const LATE_CHILD_MS: u64 = 10_000;
+
+/// Step 2 lets the jobs go after this long: a pause that does not help is not kept.
+const PAUSE_MAX_MS: u64 = 60_000;
+const PAUSE_AGAIN_MS: u64 = 300_000;
+/// A normal thread that waits this long for its turn: the PC feels stuck.
+pub const LATE_BAD_MS: f64 = 50.0;
+/// A game that left for less than this (a loading screen, a relaunch) keeps its cover.
+const GAME_KEEP_MS: u64 = 20_000;
+/// At most this many processes are changed in one look, so that look stays short.
+const MAX_PER_TICK: usize = 150;
+
+fn rows<'a, A: Actuator>(enf: &'a Enforcer<A>, feature: &'a str) -> impl Iterator<Item = &'a Entry> {
+    enf.open().iter().filter(move |e| e.feature == feature)
+}
+
+/// The mark a calming leaves on what a calmed program starts: all three at once is set by nothing but Paceline.
+fn inherited(p: (u32, u32, u32), full: bool) -> bool {
+    p == if full { (0x40, 0, crate::jobs::LOW_MEMORY) } else { (0x4000, 1, crate::jobs::LOW_MEMORY) }
+}
+
+/// It may be opened for a change now (a new program beside an anti-cheat waits its minute, and leaves no row for that).
+fn may(t: &Target) -> bool {
+    t.refused.is_none() && t.writable && !t.service
+}
+/// Low CPU, disk and memory priority, and off the kept cores. False: refused.
+fn calm_one<A: Actuator>(enf: &mut Enforcer<A>, h: &Hands, pid: u32, reason: &str, undo_to: Option<&str>) -> bool {
+    // the single-process calming of the same program goes first: one change per setting
+    if enf.open().iter().any(|e| e.pid == pid && e.feature == "restraint") {
+        enf.undo_where(h.now, "calmed together with its app instead", |e| e.pid == pid && e.feature == "restraint");
+    }
+    let t = (h.target)(pid);
+    if !may(&t) {
+        return false;
+    }
+    let level = if h.full { Restraint::Full } else { Restraint::Calm };
+    if enf.act_as(Mode::Live, CALM, &t, Action::Restrain(level), reason, h.readonly, h.now, undo_to).kind != "live" {
+        return false;
+    }
+    if let Some(ids) = h.steer {
+        enf.act(Mode::Live, CALM, &t, Action::CpuSets(ids.to_vec()), "off the cores kept for the app in front", h.readonly, h.now);
+    }
+    true
+}
+
+impl Choke {
+    /// Something chokes the PC, or a game is covered: the engine looks every second.
+    pub fn busy(&self) -> bool {
+        self.now_ep.is_some() || !self.det.active().is_empty()
+    }
+
+    pub fn tick<A: Actuator>(&mut self, enf: &mut Enforcer<A>, c: &Ctx) {
+        let h = &c.h;
+        let roots = roots(h.procs);
+        self.front.note(c.front, h.procs, &roots, c.ms);
+        let by: HashMap<u32, &P> = h.procs.iter().map(|p| (p.pid, p)).collect();
+        self.put_back_orphans(enf, h, &by);
+        self.refused.retain(|(p, t), _| by.get(p).is_some_and(|x| x.created == *t));
+        let launch = h.procs.iter().filter(|p| LAUNCHERS.contains(&p.exe.to_ascii_lowercase().as_str())).map(|p| &p.pid);
+        let kept_root: HashSet<&str> = c.games.iter().chain(c.sound).chain(launch).filter_map(|g| roots.get(g)).map(String::as_str).collect();
+        // never: the app in front and its family, a game and its family, what the owner or safety keeps out
+        let front = &self.front;
+        let keep = |p: &P| p.pid <= 4 || p.session == 0 || hands_off(&p.exe) || front.covers(p, &roots) || c.games.contains(&p.pid) || kept_root.contains(roots.get(&p.pid).map(String::as_str).unwrap_or("")) || (c.skip)(p);
+        let on = c.cfg.enabled && c.calm_on;
+        let kinds = if c.cfg.enabled { self.det.active() } else { vec![] };
+        if !c.games.is_empty() {
+            self.game_last = Some(c.ms);
+        } else if self.game_last.is_some_and(|t| c.ms.saturating_sub(t) > GAME_KEEP_MS) {
+            self.game_last = None;
+        }
+        let game = on && c.cfg.games && self.game_last.is_some();
+
+        // came to the front, or is kept out by now (a game, a rule, playing sound): put back at once
+        let back: HashSet<u32> = rows(enf, CALM).map(|e| e.pid).filter(|p| by.get(p).is_some_and(|p| keep(p))).collect();
+        if !back.is_empty() {
+            enf.undo_where(h.now, "in front now, or not to be slowed any more", |e| e.feature == CALM && back.contains(&e.pid));
+        }
+
+        let mut apps = families(h.procs, &roots, &|p| keep(p));
+        self.smooth(&mut apps, &roots, c.ms);
+        if !(kinds.is_empty() && !game) && on {
+            // before anything else: a busy new program of a slowed app would be taken for one more culprit, and the slowed
+            // values it was started with for its own
+            self.children(enf, h, &by);
+            let mut chosen: BTreeMap<usize, ()> = BTreeMap::new();
+            for k in &kinds {
+                chosen.extend(causes(*k, c.cfg, &apps, self.det.last.total_mb).into_iter().map(|i| (i, ())));
+            }
+            if game {
+                // before it chokes: every background app that uses something worth having
+                chosen.extend(apps.iter().enumerate().filter(|(_, a)| a.cpu >= 1.0 || a.bytes >= 1_048_576.0 || a.mem_mb >= 300.0).map(|(i, _)| (i, ())));
+            }
+            let words = self.det.words();
+            let names: Vec<&str> = c.games.iter().filter_map(|g| by.get(g)).map(|p| p.exe.as_str()).collect();
+            let why = if !kinds.is_empty() { words.clone() } else { format!("{} runs and goes first", names.first().copied().unwrap_or("your game")) };
+            let mut done: Vec<String> = Vec::new();
+            let mut n = 0;
+            let mut have: HashSet<(u32, u64)> = rows(enf, CALM).map(|e| (e.pid, e.created)).collect();
+            for (i, _) in chosen {
+                let a = &apps[i];
+                let mut any = false;
+                for p in a.pids.iter().filter_map(|p| by.get(p)) {
+                    let key = (p.pid, p.created);
+                    if have.contains(&key) {
+                        any = true;
+                        continue;
+                    }
+                    // a sleeping helper process costs nothing: it is taken when it wakes up
+                    if self.refuses(&key, c.ms) || n >= MAX_PER_TICK || !(p.busy() || p.mem_mb >= 100.0) {
+                        continue;
+                    }
+                    n += 1;
+                    let reason = format!("{why}: {}, {}", a.who(), a.what(&kinds));
+                    if calm_one(enf, h, p.pid, &reason, None) {
+                        self.since.get_or_insert(h.now);
+                        self.let_go_ms = None;
+                        have.insert(key);
+                        any = true;
+                    } else {
+                        let r = self.refused.entry(key).or_insert((0, 0));
+                        *r = (c.ms, r.1 + 1);
+                    }
+                }
+                if any {
+                    done.push(format!("{}: {}", a.who(), a.what(&kinds)));
+                }
+            }
+            if kinds.is_empty() {
+                self.for_game = done;
+            } else {
+                self.episode(c, &kinds, words, done, &apps);
+            }
+        }
+        if kinds.is_empty() {
+            self.end_episode(h.now);
+        } else if !on {
+            self.episode(c, &kinds, self.det.words(), vec![], &apps);
+        }
+        if !game {
+            self.for_game.clear();
+        }
+        if (kinds.is_empty() && !game || !on) && rows(enf, CALM).next().is_some() {
+            let why = if !c.cfg.enabled || !c.calm_on { "background calming switched off" } else { "the PC has room again" };
+            self.let_go(enf, h, why);
+            self.let_go_ms = Some(c.ms);
+        } else if let Some(t) = self.let_go_ms {
+            // started in the moment of the undo, by a program that was still slowed
+            if self.children(enf, h, &by) > 0 {
+                enf.undo_where(h.now, "the PC has room again", |e| e.feature == CALM);
+            }
+            if c.ms.saturating_sub(t) > LATE_CHILD_MS && self.waiting == 0 {
+                (self.let_go_ms, self.since) = (None, None);
+                self.own_pace.clear();
+            }
+        }
+        self.pauses(enf, c, &kinds, &by);
+        if self.busy() {
+            if let (Some(l), Some(t)) = (c.late_ms, self.acted_ms) {
+                if c.ms >= t + 5_000 && self.after.len() < 600 {
+                    self.after.push(l);
+                }
+            }
+        }
+    }
+
+    fn refuses(&self, k: &(u32, u64), ms: u64) -> bool {
+        self.refused.get(k).is_some_and(|(t, n)| *n > 1 || ms.saturating_sub(*t) < 60_000)
+    }
+
+    /// A stuck disk finishes nothing, so what an app did a few seconds ago still counts, less each second.
+    fn smooth(&mut self, apps: &mut [App], roots: &HashMap<u32, String>, ms: u64) {
+        let keep = 0.8f64.powf(ms.saturating_sub(self.recent_ms) as f64 / 1000.0);
+        self.recent_ms = ms;
+        let mut next = HashMap::new();
+        for a in apps.iter_mut() {
+            let key = a.pids.first().and_then(|p| roots.get(p)).cloned().unwrap_or_default();
+            if let Some(o) = self.recent.get(&key) {
+                a.cpu = a.cpu.max(o.0 * keep);
+                a.ops = a.ops.max(o.1 * keep);
+                a.bytes = a.bytes.max(o.2 * keep);
+                a.faults = a.faults.max(o.3 * keep);
+            }
+            next.insert(key, (a.cpu, a.ops, a.bytes, a.faults));
+        }
+        self.recent = next;
+    }
+
+    /// What a calmed program starts runs slowed from its first moment: it gets its own row, so it is put back too.
+    /// Its undo value is what its parent had before, else normal.
+    fn children<A: Actuator>(&mut self, enf: &mut Enforcer<A>, h: &Hands, by: &HashMap<u32, &P>) -> usize {
+        let Some(first) = self.since else { return 0 };
+        let have: HashSet<(u32, u64)> = rows(enf, CALM).map(|e| (e.pid, e.created)).collect();
+        let before: HashMap<u32, (u64, String)> = rows(enf, CALM).filter(|e| matches!(e.action, Action::Restrain(_))).map(|e| (e.pid, (e.created, e.before.clone()))).collect();
+        let mut young: Vec<&&P> = by
+            .values()
+            .filter(|p| p.pid > 4 && p.session != 0 && crate::safety::filetime_secs(p.created) + 1 >= first)
+            .filter(|p| !have.contains(&(p.pid, p.created)) && !self.own_pace.contains(&(p.pid, p.created)))
+            .collect();
+        young.sort_by_key(|p| p.created);
+        let mut n = 0;
+        self.waiting = 0;
+        for p in young {
+            // it takes its parent's priority when it starts, never later: one look is enough
+            if !(h.prio)(p.pid).is_some_and(|x| inherited(x, h.full)) || rows(enf, crate::jobs::LOW).any(|e| e.pid == p.pid) {
+                self.own_pace.insert((p.pid, p.created));
+                continue;
+            }
+            // at the "full" level our own jobs carry the same mark (jobs::Low): only a child of a calmed program is ours then
+            if h.full && !before.contains_key(&p.ppid) {
+                continue;
+            }
+            if !may(&(h.target)(p.pid)) {
+                self.waiting += 1;
+                continue;
+            }
+            let to = before.get(&p.ppid).filter(|b| b.0 <= p.created).map(|b| b.1.clone()).unwrap_or_else(|| crate::actuate::encode_restraint_before(0x20, 2));
+            n += calm_one(enf, h, p.pid, "started by an app that runs slowed now", Some(&to)) as usize;
+        }
+        n
+    }
+
+    /// Programs a crashed engine left slowed: what they had before is not known, so they go back to normal. One that
+    /// may not be opened yet (the anti-cheat wait) is tried again at the next look.
+    pub fn put_back<A: Actuator>(&mut self, enf: &mut Enforcer<A>, h: &Hands) {
+        let by: HashMap<u32, &P> = h.procs.iter().map(|p| (p.pid, p)).collect();
+        self.put_back_orphans(enf, h, &by);
+    }
+    fn put_back_orphans<A: Actuator>(&mut self, enf: &mut Enforcer<A>, h: &Hands, by: &HashMap<u32, &P>) {
+        let normal = crate::actuate::encode_restraint_before(0x20, 2);
+        let mut left = std::mem::take(&mut self.orphans);
+        left.retain(|(pid, created)| {
+            if !by.get(pid).is_some_and(|p| p.created == *created) {
+                return false;
+            }
+            let steer = Hands { steer: None, ..*h };
+            if !may(&(h.target)(*pid)) || !calm_one(enf, &steer, *pid, "left slowed by a Paceline that ended without its stop", Some(&normal)) {
+                return true;
+            }
+            enf.undo_where(h.now, crate::shadow::REPLAY_WHY, |e| e.pid == *pid && e.feature == CALM);
+            false
+        });
+        self.orphans = left;
+    }
+
+    /// Undoes every calming; what a calmed program started since the last look is put back too.
+    pub fn let_go<A: Actuator>(&mut self, enf: &mut Enforcer<A>, h: &Hands, why: &str) -> Vec<Entry> {
+        let by: HashMap<u32, &P> = h.procs.iter().map(|p| (p.pid, p)).collect();
+        self.children(enf, h, &by);
+        self.acted_ms = None;
+        enf.undo_where(h.now, why, |e| e.feature == CALM)
+    }
+    /// Something is slowed by us, or was a moment ago.
+    pub fn slows(&self) -> bool {
+        self.since.is_some()
+    }
+    /// Programs that started slowed and may not be put back yet.
+    pub fn waits(&self) -> bool {
+        self.waiting > 0 || !self.orphans.is_empty()
+    }
+    /// Step 2 may be due at this look: the engine reads governor2 again first.
+    pub fn pause_due(&self, cfg: &PressureCfg, ms: u64) -> bool {
+        cfg.pause && self.acted_ms.is_some_and(|t| ms.saturating_sub(t) >= cfg.pause_after_secs * 1000)
+    }
+
+    // ---------- step 2 ----------
+
+    fn pauses<A: Actuator>(&mut self, enf: &mut Enforcer<A>, c: &Ctx, kinds: &[Kind], by: &HashMap<u32, &P>) {
+        let now = c.h.now;
+        let held: Vec<(u32, String)> = rows(enf, PAUSE).map(|e| (e.pid, e.exe.clone())).collect();
+        if !held.is_empty() {
+            let gone: HashSet<u32> = held.iter().map(|h| h.0).filter(|p| c.gov2 || !c.jobs.contains(p)).collect();
+            if !gone.is_empty() {
+                let why = if c.gov2 { "governor2 holds our jobs now: Paceline's pause steps aside" } else { "it is not one of the jobs that may be paused any more" };
+                enf.undo_where(now, why, |e| e.feature == PAUSE && gone.contains(&e.pid));
+                self.release.queue.retain(|p| !gone.contains(p));
+            }
+            if rows(enf, PAUSE).next().is_none() {
+                self.release.cancel();
+                self.paused_ms = None;
+                return;
+            }
+            let long = self.paused_ms.is_some_and(|t| c.ms.saturating_sub(t) >= PAUSE_MAX_MS);
+            if !self.release.active() && (kinds.is_empty() || long || !c.cfg.pause || !c.cfg.enabled) {
+                // staged, as after a game: all at once would choke the disk again
+                self.release.start(&held, now);
+                self.pause_done = long.then_some(c.ms);
+            }
+            if self.release.active() {
+                let idle = self.det.last.disk.as_ref().map(|d| if d.queue < 1.0 && d.wait_ms() < 5.0 { 60.0 } else { 10.0 });
+                for pid in self.release.tick(now, idle, |p| by.contains_key(&p)) {
+                    enf.undo_where(now, "the PC has room again: jobs go on a few at a time", |e| e.pid == pid && e.feature == PAUSE);
+                }
+                if !self.release.active() {
+                    enf.undo_where(now, "the PC has room again", |e| e.feature == PAUSE);
+                    self.paused_ms = None;
+                }
+            }
+            return;
+        }
+        self.paused_ms = None;
+        // calming had its time; a full CPU alone is fine as long as nothing waits for its turn
+        let Some(acted) = self.acted_ms else { return };
+        let stuck = kinds.iter().any(|k| *k != Kind::Cpu) || !kinds.is_empty() && c.late_ms.is_some_and(|l| l >= LATE_BAD_MS);
+        let again = self.pause_done.is_none_or(|t| c.ms.saturating_sub(t) >= PAUSE_AGAIN_MS);
+        if !(c.cfg.enabled && c.calm_on && c.cfg.pause && stuck && again) || c.gov2 || c.jobs.is_empty() || c.ms.saturating_sub(acted) < c.cfg.pause_after_secs * 1000 {
+            return;
+        }
+        let why = format!("{} for {} s although background apps were slowed: our own jobs wait", self.det.words(), c.ms.saturating_sub(acted) / 1000);
+        let mut n = 0;
+        let roots = roots(c.h.procs);
+        for p in c.jobs.iter().filter_map(|p| by.get(p)).filter(|p| !self.front.covers(p, &roots) && !c.games.contains(&p.pid)) {
+            // one pause per process, whichever part made it
+            if enf.open().iter().any(|e| e.pid == p.pid && e.action == Action::Suspend) {
+                continue;
+            }
+            if enf.act(Mode::Live, PAUSE, &(c.h.target)(p.pid), Action::Suspend, &why, c.h.readonly, now).kind == "live" {
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.paused_ms = Some(c.ms);
+            if let Some(e) = &mut self.now_ep {
+                e.paused += n;
+            }
+        } else {
+            self.pause_done = Some(c.ms);
+        }
+    }
+
+    // ---------- what is told ----------
+
+    fn episode(&mut self, c: &Ctx, kinds: &[Kind], words: String, done: Vec<String>, apps: &[App]) {
+        let acted = !done.is_empty();
+        if acted && self.acted_ms.is_none() {
+            self.acted_ms = Some(c.ms);
+        }
+        let first = self.now_ep.is_none();
+        if first {
+            self.after.clear();
+        }
+        let e = self.now_ep.get_or_insert_with(|| Episode { ts: c.h.now, words: words.clone(), late_before: c.late_ms, ..Default::default() });
+        for k in kinds.iter().map(|k| k.word().to_ascii_lowercase()) {
+            if !e.kinds.contains(&k) {
+                e.kinds.push(k);
+                e.words = words.clone();
+            }
+        }
+        if !self.front.exe.is_empty() {
+            e.front = self.front.exe.clone();
+        }
+        // an app keeps its first line; its numbers fall once it is slowed
+        for d in done {
+            let name = d.split([' ', ':']).next().unwrap_or("").to_string();
+            if !e.calmed.iter().any(|x| x.split([' ', ':']).next() == Some(name.as_str())) {
+                e.calmed.push(d);
+            }
+        }
+        e.nothing = if !e.calmed.is_empty() {
+            String::new()
+        } else if !c.cfg.enabled || !c.calm_on {
+            "background calming is switched off".into()
+        } else if apps.iter().all(|a| a.cpu < 1.0 && a.ops + a.faults < 2.0) {
+            format!("no background app was behind it: it came from {} in front, or from Windows itself", if e.front.is_empty() { "the app" } else { &e.front })
+        } else {
+            "the busy background apps may not be changed (Windows itself, a service, or another user's)".into()
+        };
+        e.end = c.h.now;
+    }
+
+    fn end_episode(&mut self, now: u64) {
+        if let Some(mut e) = self.now_ep.take() {
+            e.end = now;
+            if self.after.is_empty() {
+                e.late_after = None;
+            } else {
+                self.after.sort_by(f64::total_cmp);
+                e.late_after = Some(self.after[(self.after.len() * 95 / 100).min(self.after.len() - 1)]);
+            }
+            self.ended.push(e);
+        }
+        self.acted_ms = None;
+        self.after.clear();
+    }
+    /// The engine stops: a choke that runs is stored as it is.
+    pub fn finish(&mut self, now: u64) -> Vec<Episode> {
+        self.end_episode(now);
+        std::mem::take(&mut self.ended)
+    }
+}
+
+/// After a crash: what a calmed program started just before it, and has no row, is put back too.
+/// (pid, creation time) of every such process.
+pub fn left_slowed(procs: &[P], journal_open: &[Entry], prio: &dyn Fn(u32) -> Option<(u32, u32, u32)>) -> Vec<(u32, u64)> {
+    let Some(first) = journal_open.iter().filter(|e| e.feature == CALM).map(|e| e.ts).min() else { return vec![] };
+    let have: HashSet<u32> = journal_open.iter().filter(|e| matches!(e.action, Action::Restrain(_))).map(|e| e.pid).collect();
+    procs
+        .iter()
+        .filter(|p| p.pid > 4 && p.session != 0 && !have.contains(&p.pid) && crate::safety::filetime_secs(p.created) + 1 >= first)
+        .filter(|p| prio(p.pid).is_some_and(|x| inherited(x, false) || inherited(x, true)))
+        .map(|p| (p.pid, p.created))
+        .collect()
+}
+
+/// Logical processors that background apps keep: all but `reserve` whole cores (both threads of each), the last ones,
+/// because Windows fills the first ones first. Never more than a quarter of the cores. On a CPU with two kinds
+/// of cores: the efficient ones. None: too few cores to keep any free.
+pub fn background_cores(topo: &crate::collectors::Topology, reserve: u32) -> Option<Vec<u32>> {
+    if topo.hybrid() {
+        return topo.resolve("ECORE").ok().filter(|v| !v.is_empty());
+    }
+    let cores: std::collections::BTreeSet<(u16, u8)> = topo.sets.iter().map(|s| (s.group, s.core)).collect();
+    let keep = (reserve as usize).min(cores.len() / 4);
+    if keep == 0 {
+        return None;
+    }
+    let free: HashSet<(u16, u8)> = cores.iter().rev().take(keep).copied().collect();
+    Some(topo.sets.iter().filter(|s| !free.contains(&(s.group, s.core))).map(|s| s.id).collect())
+}
+
+// ---------- today, in one answer ----------
+
+/// The first page's answer (O.5): how often, what was done, and the delay before and after.
+pub fn today(eps: &[Episode], local_day: &str) -> serde_json::Value {
+    let v: Vec<&Episode> = eps.iter().filter(|e| crate::util::local_day_string(e.ts) == local_day).collect();
+    let acted: Vec<&&Episode> = v.iter().filter(|e| !e.calmed.is_empty()).collect();
+    let pair: Vec<(f64, f64)> = acted.iter().filter_map(|e| Some((e.late_before?, e.late_after?))).collect();
+    let med = |f: fn(&(f64, f64)) -> f64| crate::util::median(&pair.iter().map(f).collect::<Vec<_>>()).map(f64::round);
+    serde_json::json!({"times": v.len(), "secs": v.iter().map(|e| e.end.saturating_sub(e.ts)).sum::<u64>(), "acted": acted.len(), "nothing": v.len() - acted.len(),
+        "paused": v.iter().filter(|e| e.paused > 0).count(), "measured": pair.len(), "late_before": med(|p| p.0), "late_after": med(|p| p.1)})
+}
+
+/// CPUs (Topology::class_name) where keeping background apps off two whole cores was measured to help the app in
+/// front, beyond what low priority alone does (docs/DEVELOPMENT.md "Core steering").
+pub const STEER_HELPS: &[&str] = &["uniform-8c16t"];
+pub fn steers(cfg: &PressureCfg, efficient_cores: bool, topo: &crate::collectors::Topology) -> bool {
+    match cfg.steer.as_str() {
+        "on" => true,
+        "off" => false,
+        // two kinds of cores: calmed apps went to the efficient ones before this part existed
+        _ => efficient_cores && (topo.hybrid() || STEER_HELPS.contains(&topo.class_name().as_str())),
+    }
+}
+/// The app in front as safety::check wants it: its tree, but the desktop (explorer) started every app and is only itself.
+pub fn front_tree(front: u32, procs: &[P], tree: &HashSet<u32>) -> HashSet<u32> {
+    match procs.iter().find(|p| p.pid == front) {
+        Some(p) if STARTERS.contains(&p.exe.to_ascii_lowercase().as_str()) => HashSet::from([front]),
+        _ => tree.clone(),
+    }
+}
+
+/// The apps that hold the most memory now: for the note at a game's start and the page.
+pub fn memory_holders(procs: &[P], n: usize) -> Vec<(String, f64)> {
+    let r = roots(procs);
+    let mut v: Vec<(String, f64)> = families(procs, &r, &|p| p.pid <= 4 || p.session == 0).into_iter().map(|a| (a.name, a.mem_mb)).collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    v.truncate(n);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actuate::FakeActuator;
+
+    const T0: u64 = 1_800_000_000;
+    const FT: u64 = (T0 - 3_600 + 11_644_473_600) * 10_000_000;
+    const ME: u64 = 32_768; // MB of RAM
+
+    fn p(pid: u32, ppid: u32, exe: &str) -> P {
+        P { pid, ppid, exe: exe.into(), session: 1, created: FT + pid as u64, mem_mb: 60.0, ..Default::default() }
+    }
+    /// The owner's evening: many small programs of a few apps, none over 6% CPU, the chat app in front with what it
+    /// started, two runs of our own jobs, a service.
+    fn evening(cpu: f64, disk: bool) -> Vec<P> {
+        let mut v = vec![p(1000, 4, "explorer.exe"), p(1100, 1000, "claude.exe"), p(1101, 1100, "node.exe"), p(700, 4, "svchost.exe"), p(701, 700, "SearchIndexer.exe")];
+        (v[3].session, v[4].session) = (0, 0);
+        v[4].cpu = 3.0;
+        for i in 0..24 {
+            v.push(p(2000 + i, if i == 0 { 1000 } else { 2000 }, "msedge.exe"));
+            v.push(p(3000 + i, if i == 0 { 1000 } else { 3000 }, "brave.exe"));
+        }
+        // detached scripts, each its own tree: only their name makes them one app
+        for i in 0..12 {
+            v.push(p(4000 + i, 9_999, "powershell.exe"));
+            v.push(p(4100 + i, 4000 + i, "node.exe"));
+        }
+        v.push(p(5000, 1000, "notes.exe"));
+        for x in &mut v {
+            if (2000..5000).contains(&x.pid) {
+                x.cpu = cpu / 72.0;
+                x.ops = if disk && x.pid >= 4000 { 3.0 } else if disk { 0.6 } else { 0.0 };
+                x.bytes = x.ops * 65_536.0;
+                x.faults = if disk && x.pid < 3000 { 40.0 } else { 0.0 };
+            }
+        }
+        v[2].cpu = 4.0;
+        v
+    }
+    fn calm_reading(cpu: f64) -> Reading {
+        Reading { read_mb: Some(1.0), cpu, disk: Some(DiskNow { name: "0 C: D: E:".into(), ms: 0.4, queue: 0.0, per_sec: 300.0 }), free_mb: Some(3_900.0), total_mb: ME as f64, pageins: Some(20.0) }
+    }
+    /// 19:06:50: queue 109, CPU 9%, paging, 88% of RAM in use
+    fn stuck() -> Reading {
+        Reading { disk: Some(DiskNow { name: "0 C: D: E:".into(), ms: 180.0, queue: 109.0, per_sec: 600.0 }), pageins: Some(2_400.0), ..calm_reading(9.0) }
+    }
+
+    struct Pc {
+        c: Choke,
+        e: Enforcer<FakeActuator>,
+        cfg: PressureCfg,
+        ms: u64,
+        front: u32,
+        games: Vec<u32>,
+        sound: HashSet<u32>,
+        jobs: HashSet<u32>,
+        gov2: bool,
+        on: bool,
+        late: Option<f64>,
+        prio: HashMap<u32, (u32, u32, u32)>,
+        steer: Option<Vec<u32>>,
+    }
+    impl Pc {
+        fn new() -> Pc {
+            Pc { c: Choke::default(), e: Enforcer::new(FakeActuator { before: Some("0x20,2".into()), ..Default::default() }, 1), cfg: PressureCfg::default(), ms: 1_000_000, front: 1100, games: vec![], sound: HashSet::new(), jobs: HashSet::new(), gov2: false, on: true, late: Some(3.0), prio: HashMap::new(), steer: None }
+        }
+        /// One look, `step` ms after the last.
+        fn look(&mut self, step: u64, r: &Reading, procs: &[P]) {
+            self.ms += step;
+            self.c.det.note(&self.cfg, 85.0, r, self.ms);
+            let prio = self.prio.clone();
+            let target = |pid: u32| {
+                let x = procs.iter().find(|x| x.pid == pid).cloned().unwrap_or_default();
+                Target { pid, exe: x.exe.clone(), same_user: true, writable: true, created: x.created, service: x.session == 0, own_job: self.jobs.contains(&pid), ..Default::default() }
+            };
+            let c = Ctx {
+                h: Hands { now: T0 + self.ms / 1000, procs, full: false, target: &target, prio: &|p| prio.get(&p).copied().or(Some((0x20, 2, 5))), readonly: &[], steer: self.steer.as_deref() },
+                ms: self.ms,
+                cfg: &self.cfg,
+                calm_on: self.on,
+                front: self.front,
+                games: &self.games,
+                sound: &self.sound,
+                skip: &|_| false,
+                jobs: &self.jobs,
+                gov2: self.gov2,
+                late_ms: self.late,
+            };
+            self.c.tick(&mut self.e, &c);
+        }
+        fn run(&mut self, secs: u64, r: &Reading, procs: &[P]) {
+            (0..secs).for_each(|_| self.look(1_000, r, procs));
+        }
+        fn slowed(&self) -> HashSet<u32> {
+            rows(&self.e, CALM).map(|e| e.pid).collect()
+        }
+        fn paused(&self) -> HashSet<u32> {
+            rows(&self.e, PAUSE).map(|e| e.pid).collect()
+        }
+    }
+
+    /// 0.3.0's own rule on the same evening: one process at 10% or more. (src/governor.rs Restrainer, unchanged.)
+    #[test]
+    fn the_evening_of_23_december_acts_within_5_s_and_the_old_rule_does_not() {
+        let (busy, disk) = (evening(92.0, false), evening(6.0, true));
+        let mut old = crate::governor::Restrainer::default();
+        for i in 0..1_440 {
+            let (total, procs) = if i < 1_400 { (100.0, &busy) } else { (9.0, &disk) };
+            let per: Vec<(u32, f64)> = procs.iter().map(|x| (x.pid, x.cpu)).collect();
+            assert!(old.update(&Default::default(), total, &per, i).0.is_empty(), "0.3.0 calms nothing");
+        }
+        // 18:43: the CPU full by many small ones
+        let mut pc = Pc::new();
+        pc.run(20, &calm_reading(40.0), &busy);
+        assert!(pc.slowed().is_empty());
+        let from = pc.ms;
+        while pc.slowed().is_empty() {
+            pc.look(1_000, &calm_reading(100.0), &busy);
+            assert!(pc.ms - from <= 5_000, "a full CPU: nothing after 5 s");
+        }
+        let s = pc.slowed();
+        assert!((0..24).all(|i| s.contains(&(2000 + i)) && s.contains(&(3000 + i))) && (0..12).all(|i| s.contains(&(4000 + i)) && s.contains(&(4100 + i))), "each app as a whole: {s:?}");
+        assert!(s.iter().all(|x| *x >= 2000 && *x != 5000), "never the app in front, what it started, a service, or an idle program: {s:?}");
+        let why = &pc.e.open()[0].reason;
+        assert!(why.contains("the CPU is full (100%)") && why.contains("processes)"), "{why}");
+        // a moment under the limit is no other story: the worst is told
+        pc.look(1_000, &calm_reading(71.0), &busy);
+        assert_eq!(pc.c.det.words(), "the CPU is full (100%)");
+        // it lasts: nothing more is written while nothing changes
+        let n = pc.e.open().len();
+        pc.run(120, &calm_reading(100.0), &busy);
+        assert_eq!(pc.e.open().len(), n);
+        pc.run(30, &calm_reading(30.0), &busy);
+        assert!(pc.slowed().is_empty(), "undone when it is over");
+        // 19:06:39: the disk stuck, CPU 9%
+        let from = pc.ms;
+        while pc.slowed().is_empty() {
+            pc.look(1_000, &stuck(), &disk);
+            assert!(pc.ms - from <= 5_000, "a stuck disk: nothing after 5 s");
+        }
+        assert!(pc.slowed().contains(&4000) && pc.slowed().contains(&2000), "the scripts that write and the browser that pages");
+        assert!(pc.e.open().iter().all(|e| e.reason.contains("109 requests waiting")));
+        pc.run(20, &stuck(), &disk);
+        pc.run(120, &calm_reading(20.0), &disk);
+        assert!(pc.e.open().is_empty() && pc.e.act.applied.len() == pc.e.act.undone.len(), "all put back");
+        assert_eq!(pc.c.ended.len(), 2, "two times it choked, both told");
+        assert!(pc.c.ended[1].words.contains("disk") && pc.c.ended[1].nothing.is_empty() && !pc.c.ended[1].calmed.is_empty());
+    }
+
+    #[test]
+    fn a_game_start_with_16_gb_taken_is_covered_within_5_s_and_undone_after() {
+        // 1.6 GB free, CPU 45%, no paging yet: nothing chokes, and 0.3.0 did nothing for 3.5 hours
+        let mut procs = evening(30.0, false);
+        procs.push(p(6000, 1000, "launcher.exe"));
+        // the shop that started another game, with its helper: a game inherits what its starter has
+        procs.push(P { cpu: 4.0, ..p(6100, 1000, "steam.exe") });
+        procs.push(P { cpu: 4.0, ..p(6101, 6100, "steamwebhelper.exe") });
+        procs.push(P { cpu: 25.0, mem_mb: 6_000.0, ..p(6001, 6000, "PathOfExile.exe") });
+        let r = Reading { free_mb: Some(1_640.0), ..calm_reading(45.0) };
+        let mut old = crate::governor::Restrainer::default();
+        for i in 0..600 {
+            assert!(old.update(&Default::default(), 45.0, &procs.iter().map(|x| (x.pid, x.cpu)).collect::<Vec<_>>(), i).0.is_empty());
+        }
+        let mut pc = Pc::new();
+        pc.run(10, &r, &procs);
+        assert!(pc.slowed().is_empty());
+        (pc.games, pc.front) = (vec![6001], 6001);
+        pc.look(2_000, &r, &procs);
+        let s = pc.slowed();
+        assert!(s.contains(&2000) && s.contains(&4000) && s.contains(&3000), "{s:?}");
+        assert!(![6000, 6001, 6100, 6101].iter().any(|x| s.contains(x)), "never the game, nor what started it, nor a program that starts games");
+        assert!(!s.contains(&1100), "the app that was in front a moment ago is left alone for now");
+        assert!(pc.c.now_ep.is_none() && !pc.c.for_game.is_empty(), "no choke is claimed");
+        assert!(pc.e.open()[0].reason.starts_with("PathOfExile.exe runs and goes first"), "{}", pc.e.open()[0].reason);
+        // a loading screen without 3D ends nothing
+        pc.games.clear();
+        pc.run(15, &r, &procs);
+        assert!(!pc.slowed().is_empty());
+        pc.games = vec![6001];
+        pc.run(3_600, &r, &procs);
+        procs.retain(|x| x.pid != 6001);
+        (pc.games, pc.front) = (vec![], 1100);
+        pc.run(40, &r, &procs);
+        assert!(pc.e.open().is_empty(), "undone after the game");
+        // switched off
+        let mut pc = Pc::new();
+        (pc.cfg.games, pc.games) = (false, vec![6001]);
+        pc.run(10, &r, &procs);
+        assert!(pc.e.open().is_empty());
+    }
+
+    #[test]
+    fn a_full_pc_without_paging_and_a_fast_copy_do_nothing() {
+        let procs = evening(20.0, true);
+        let mut pc = Pc::new();
+        // 97% of RAM in use, nothing read back
+        pc.run(60, &Reading { free_mb: Some(900.0), pageins: Some(40.0), ..calm_reading(30.0) }, &procs);
+        // programs starting: paging with RAM to spare
+        pc.run(60, &Reading { free_mb: Some(12_000.0), pageins: Some(9_000.0), ..calm_reading(30.0) }, &procs);
+        // a copy at full speed: 32 waiting, each served in 9 ms
+        pc.run(60, &Reading { disk: Some(DiskNow { name: "0 C:".into(), ms: 9.0, queue: 32.0, per_sec: 3_400.0 }), ..calm_reading(35.0) }, &procs);
+        // a big slow write now and then, one at a time: long, but nothing queues
+        pc.run(60, &Reading { disk: Some(DiskNow { name: "0 C:".into(), ms: 60.0, queue: 1.0, per_sec: 20.0 }), ..calm_reading(35.0) }, &procs);
+        // one busy second is a program opening
+        for _ in 0..20 {
+            pc.look(1_000, &calm_reading(100.0), &procs);
+            pc.run(7, &calm_reading(30.0), &procs);
+        }
+        assert!(pc.e.drain().is_empty() && pc.c.ended.is_empty() && pc.c.now_ep.is_none());
+        // unread counters are no pressure
+        pc.run(60, &Reading { disk: None, pageins: None, free_mb: Some(300.0), ..calm_reading(30.0) }, &procs);
+        assert!(pc.e.drain().is_empty());
+    }
+
+    #[test]
+    fn on_and_off_and_uneven_steps_neither_flap_nor_miss() {
+        let procs = evening(6.0, true);
+        let mut pc = Pc::new();
+        // stuck every other second, for two minutes: one stretch
+        for i in 0..120 {
+            pc.look(1_000, &if i % 2 == 0 { stuck() } else { calm_reading(9.0) }, &procs);
+        }
+        let live = pc.e.drain().iter().filter(|e| e.kind == "undo").count();
+        assert!(!pc.slowed().is_empty() && live == 0, "no flapping: {live} undone in between");
+        // looks 0.7, 3 and 4 s apart
+        for steps in [[700u64, 700, 700], [3_000, 3_000, 2_000], [4_000, 700, 3_000]] {
+            let mut pc = Pc::new();
+            pc.run(5, &calm_reading(9.0), &procs);
+            for s in steps {
+                pc.look(s, &stuck(), &procs);
+            }
+            assert!(!pc.slowed().is_empty(), "{steps:?}");
+        }
+        // the PC sleeps for an hour in the middle: old readings start nothing, and the end needs its quiet time again
+        let mut pc = Pc::new();
+        pc.look(1_000, &stuck(), &procs);
+        pc.look(3_600_000, &stuck(), &procs);
+        assert!(pc.slowed().is_empty(), "one look before and one after a gap are no stretch");
+        pc.look(1_000, &stuck(), &procs);
+        assert!(!pc.slowed().is_empty());
+        pc.look(3_600_000, &calm_reading(5.0), &procs);
+        assert!(!pc.slowed().is_empty(), "one fine look after a gap ends nothing");
+        pc.run(12, &calm_reading(5.0), &procs);
+        assert!(pc.slowed().is_empty());
+        // back within a minute: twice the quiet time is asked
+        pc.run(3, &stuck(), &procs);
+        assert!(!pc.slowed().is_empty());
+        pc.run(14, &calm_reading(5.0), &procs);
+        assert!(!pc.slowed().is_empty());
+        pc.run(10, &calm_reading(5.0), &procs);
+        assert!(pc.slowed().is_empty());
+    }
+
+    #[test]
+    fn the_front_app_its_family_sound_and_the_desktop() {
+        let mut procs = evening(92.0, false);
+        // the browser in front, by one of its child processes; another program of the same name elsewhere
+        procs.push(P { cpu: 2.0, ..p(7000, 9_999, "msedge.exe") });
+        let mut pc = Pc::new();
+        pc.front = 2005;
+        pc.run(6, &calm_reading(100.0), &procs);
+        assert!(!pc.slowed().is_empty() && !pc.slowed().iter().any(|x| (2000..2100).contains(x) || *x == 7000), "{:?}", pc.slowed());
+        // the other browser starts to play: put back at once, whole
+        pc.sound = [3007].into();
+        pc.look(1_000, &calm_reading(100.0), &procs);
+        assert!(!pc.slowed().iter().any(|x| (3000..3100).contains(x)));
+        assert!(pc.slowed().contains(&4000));
+        // a script comes to the front: put back at the next look
+        pc.front = 4100;
+        pc.look(1_000, &calm_reading(100.0), &procs);
+        assert!(!pc.slowed().contains(&4100) && !pc.slowed().contains(&4000));
+        // a click on the desktop: the app before it keeps its cover for a while, and the desktop covers nobody else
+        pc.front = 1000;
+        pc.sound.clear();
+        pc.run(20, &calm_reading(100.0), &procs);
+        assert!(!pc.slowed().contains(&4100) && pc.slowed().contains(&3000) && !pc.slowed().contains(&1000));
+        pc.run(31, &calm_reading(100.0), &procs);
+        assert!(pc.slowed().contains(&4100), "after that it is a background app like any other");
+        // everything comes from the app in front: nothing is done, and the reason is told
+        let mut pc = Pc::new();
+        let only: Vec<P> = evening(0.0, false).into_iter().map(|mut x| { if x.pid == 1101 { x.cpu = 90.0 } x }).collect();
+        pc.run(10, &calm_reading(100.0), &only);
+        assert!(pc.e.drain().is_empty());
+        let ep = pc.c.now_ep.clone().unwrap();
+        assert!(ep.nothing.contains("claude.exe in front"), "{ep:?}");
+        // switched off: told too
+        let mut pc = Pc::new();
+        pc.on = false;
+        pc.run(10, &calm_reading(100.0), &procs);
+        assert!(pc.e.drain().is_empty() && pc.c.now_ep.as_ref().unwrap().nothing.contains("switched off"));
+    }
+
+    #[test]
+    fn switching_off_undoes_and_a_refusal_is_not_repeated() {
+        let procs = evening(92.0, false);
+        let mut pc = Pc::new();
+        pc.run(6, &calm_reading(100.0), &procs);
+        assert!(!pc.slowed().is_empty());
+        pc.on = false;
+        pc.look(1_000, &calm_reading(100.0), &procs);
+        assert!(pc.e.open().is_empty());
+        let mut pc = Pc::new();
+        pc.e.act.fail = true;
+        pc.run(600, &calm_reading(100.0), &procs);
+        let rows = pc.e.drain();
+        let per = rows.iter().filter(|e| e.pid == 3000).count();
+        assert!((1..=2).contains(&per), "{per} rows for one refusing program in 10 minutes");
+        assert!(pc.c.now_ep.as_ref().unwrap().nothing.contains("may not be changed"));
+    }
+
+    #[test]
+    fn what_a_calmed_program_starts_is_put_back_too() {
+        let mut procs = evening(92.0, false);
+        let mut pc = Pc::new();
+        pc.run(6, &calm_reading(100.0), &procs);
+        let born = |s: u64| (T0 + s + 11_644_473_600) * 10_000_000;
+        let now = pc.ms / 1000;
+        // one that took over the slow start, one that set its own priority, one nobody slowed
+        procs.push(P { created: born(now), ..p(8000, 4000, "git.exe") });
+        procs.push(P { created: born(now), ..p(8001, 4000, "own.exe") });
+        pc.prio.insert(8000, (0x4000, 1, 2));
+        pc.prio.insert(8001, (0x4000, 2, 5));
+        pc.look(1_000, &calm_reading(100.0), &procs);
+        let row = pc.e.open().iter().find(|e| e.pid == 8000).expect("it has its own row").clone();
+        assert_eq!(row.before, "0x20,2", "its undo value is what its parent had, not the slowed one");
+        assert!(!pc.slowed().contains(&8001));
+        // a busy one of an app that chokes the PC is no new culprit: what it was started with is not taken for its own
+        procs.push(P { created: born(pc.ms / 1000), cpu: 9.0, mem_mb: 200.0, ..p(8004, 4000, "node.exe") });
+        pc.prio.insert(8004, (0x4000, 1, 2));
+        let was = pc.e.act.before.replace("0x4000,1".into());
+        pc.look(1_000, &calm_reading(100.0), &procs);
+        pc.e.act.before = was;
+        assert_eq!(pc.e.open().iter().find(|e| e.pid == 8004).expect("a row").before, "0x20,2");
+        pc.run(12, &calm_reading(20.0), &procs);
+        assert!(pc.e.open().is_empty() && pc.e.act.undone.iter().any(|u| u.0 == 8000 && u.2 == "0x20,2"));
+        // started in the very moment of the undo
+        procs.push(P { created: born(pc.ms / 1000), ..p(8002, 4000, "tar.exe") });
+        pc.prio.insert(8002, (0x4000, 1, 2));
+        pc.look(1_000, &calm_reading(20.0), &procs);
+        assert!(pc.e.act.undone.iter().any(|u| u.0 == 8002) && pc.e.open().is_empty());
+        // a crash: the rows are replayed, and a child without a row is found by its mark
+        let mut pc = Pc::new();
+        pc.run(6, &calm_reading(100.0), &procs);
+        let journal: Vec<Entry> = pc.e.drain();
+        procs.push(P { created: born(pc.ms / 1000), ..p(8003, 4000, "py.exe") });
+        let prio = |x: u32| Some(if x == 8003 || x == 4000 { (0x4000, 1, 2) } else { (0x20, 2, 5) });
+        let left = left_slowed(&procs, &journal, &prio);
+        assert_eq!(left.iter().map(|x| x.0).collect::<Vec<_>>(), vec![8003]);
+        let mut next = Pc::new();
+        next.e.replay(&journal, T0);
+        assert!(next.e.open().is_empty() && next.e.act.undone.len() == journal.len());
+        next.c.orphans = left;
+        next.look(1_000, &calm_reading(20.0), &procs);
+        assert!(next.c.orphans.is_empty() && next.e.act.undone.last().unwrap().0 == 8003 && next.e.open().is_empty());
+        assert!(left_slowed(&procs, &[], &prio).is_empty(), "nothing was slowed: nothing is touched");
+    }
+
+    #[test]
+    fn our_jobs_wait_only_when_calming_did_not_help() {
+        let procs = evening(6.0, true);
+        let jobs: HashSet<u32> = (0..12).flat_map(|i| [4000 + i, 4100 + i]).collect();
+        // no job named: never paused
+        let mut pc = Pc::new();
+        pc.run(200, &stuck(), &procs);
+        assert!(!pc.e.act.applied.iter().any(|a| a.1 == Action::Suspend));
+        // governor2 holds them: hands off
+        let mut pc = Pc::new();
+        (pc.jobs, pc.gov2) = (jobs.clone(), true);
+        pc.run(200, &stuck(), &procs);
+        assert!(pc.paused().is_empty());
+        // step 1 had its time: then they wait, and only they
+        let mut pc = Pc::new();
+        pc.jobs = jobs.clone();
+        pc.run(15, &stuck(), &procs);
+        assert!(pc.paused().is_empty() && !pc.slowed().is_empty());
+        pc.run(10, &stuck(), &procs);
+        assert_eq!(pc.paused(), jobs);
+        // governor2 takes over
+        pc.gov2 = true;
+        pc.look(1_000, &stuck(), &procs);
+        assert!(pc.paused().is_empty());
+        // over: a few at a time
+        let mut pc = Pc::new();
+        pc.jobs = jobs.clone();
+        pc.run(25, &stuck(), &procs);
+        pc.run(11, &calm_reading(9.0), &procs);
+        let left = pc.paused().len();
+        assert!(left > 0, "never all at once");
+        pc.run(30, &calm_reading(9.0), &procs);
+        assert!(pc.e.open().is_empty());
+        // it does not help: they go again after a minute, and are not paused over and over
+        let mut pc = Pc::new();
+        pc.jobs = jobs.clone();
+        pc.run(370, &stuck(), &procs);
+        let pauses = pc.e.act.applied.iter().filter(|a| a.0 == 4000 && a.1 == Action::Suspend).count();
+        assert!(pc.paused().is_empty() && pauses == 1, "{pauses}");
+        // a full CPU where nothing waits for its turn pauses nothing; one where turns come late does
+        let busy = evening(92.0, false);
+        let mut pc = Pc::new();
+        pc.jobs = jobs.clone();
+        pc.run(120, &calm_reading(100.0), &busy);
+        assert!(pc.paused().is_empty());
+        pc.late = Some(140.0);
+        pc.look(1_000, &calm_reading(100.0), &busy);
+        assert_eq!(pc.paused(), jobs);
+        // a job in front is never paused
+        let mut pc = Pc::new();
+        (pc.jobs, pc.front) = (jobs.clone(), 4100);
+        pc.run(40, &stuck(), &procs);
+        assert!(!pc.paused().iter().any(|x| [4000, 4100].contains(x)));
+    }
+
+    #[test]
+    fn some_whole_cores_stay_free() {
+        use crate::collectors::{CpuSet, Topology};
+        let set = |i: u32, core: u8, eff: u8| CpuSet { id: 256 + i, group: 0, logical: i as u8, core, llc: 0, numa: 0, efficiency: eff, parked: false, allocated: false };
+        let desk = Topology { sets: (0..16).map(|i| set(i, (i / 2 * 2) as u8, 0)).collect() };
+        let bg = background_cores(&desk, 2).unwrap();
+        assert_eq!(bg, (256..268).collect::<Vec<u32>>(), "both threads of the last two cores");
+        assert_eq!(background_cores(&desk, 9).unwrap().len(), 12, "never more than a quarter of the cores");
+        let lap = Topology { sets: (0..20).map(|i| set(i, i as u8, (i < 12) as u8)).collect() };
+        assert_eq!(background_cores(&lap, 2).unwrap(), (268..276).collect::<Vec<u32>>(), "two kinds of cores: the efficient ones");
+        assert!(background_cores(&Topology { sets: (0..2).map(|i| set(i, i as u8, 0)).collect() }, 2).is_none(), "a small CPU keeps all its cores for all");
+        let mut pc = Pc::new();
+        pc.steer = Some(bg.clone());
+        pc.run(6, &calm_reading(100.0), &evening(92.0, false));
+        assert!(pc.e.act.applied.contains(&(2000, Action::CpuSets(bg))));
+        pc.run(12, &calm_reading(10.0), &evening(92.0, false));
+        assert_eq!(pc.e.act.applied.len(), pc.e.act.undone.len());
+        let c = PressureCfg::default();
+        assert!(!steers(&c, false, &desk) && !steers(&PressureCfg { steer: "off".into(), ..c.clone() }, true, &desk));
+        assert!(steers(&PressureCfg { steer: "on".into(), ..c }, false, &desk));
+    }
+
+    /// The one call against the calls it replaced, on this very process.
+    #[cfg(windows)]
+    #[test]
+    fn the_snapshot_says_what_opening_the_process_says() {
+        use crate::collectors::live;
+        let me = std::process::id();
+        let _keep: Vec<u8> = vec![7; 8 << 20];
+        let s = live::snapshot().into_iter().find(|s| s.pid == me).expect("this process is listed");
+        let (u, o) = (s.usage(), live::self_usage().unwrap());
+        assert_eq!((u.created, live::exe_name(&live::exe_path(me).unwrap())), (o.created, s.exe.clone()));
+        let near = |a: u64, b: u64, by: u64| a.abs_diff(b) <= by;
+        assert!(near(u.private, o.private, 16 << 20) && near(u.working_set, o.working_set, 16 << 20) && near(u.cpu_100ns, o.cpu_100ns, 5_000_000), "{u:?} {o:?}");
+        assert!(o.io_ops >= u.io_ops && o.io_ops - u.io_ops < 20_000 && o.write_bytes >= u.write_bytes && s.private_ws <= s.working_set);
+        assert_eq!(live::session_of(me), Some(s.session));
+        let r = live::ChokeGauge::new().read();
+        assert!(r.free_mb.unwrap() > 0.0 && r.total_mb > r.free_mb.unwrap());
+    }
+
+    #[test]
+    fn a_dead_disk_waits_longest_and_today_is_counted() {
+        let d = |ms: f64, queue: f64, per_sec: f64| DiskNow { name: "0 C:".into(), ms, queue, per_sec }.wait_ms();
+        assert!(d(0.0, 109.0, 0.0) > 10_000.0, "nothing finished: Windows reports 0 ms");
+        assert_eq!(d(0.3, 1.0, 5_000.0), 0.3);
+        assert_eq!(d(0.0, 0.0, 0.0), 0.0, "an idle disk");
+        let e = |ts: u64, calmed: bool, b: f64, a: f64| Episode { ts, end: ts + 20, calmed: if calmed { vec!["x.exe".into()] } else { vec![] }, late_before: Some(b), late_after: Some(a), ..Default::default() };
+        let day = crate::util::local_day_string(T0);
+        let t = today(&[e(T0 - 3 * 86_400, true, 1.0, 1.0), e(T0, true, 80.0, 10.0), e(T0 + 1, false, 60.0, 60.0)], &day);
+        assert_eq!((t["times"].as_u64(), t["acted"].as_u64(), t["nothing"].as_u64()), (Some(2), Some(1), Some(1)));
+        assert_eq!((t["late_before"].as_f64(), t["late_after"].as_f64()), (Some(80.0), Some(10.0)), "only where something was done");
+        assert_eq!(today(&[], &day)["late_before"], serde_json::Value::Null);
+    }
+}

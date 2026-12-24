@@ -1,4 +1,4 @@
-# Paceline release (the maintainer runs it). Builds every exe (engine, CLI, plugins, and the app as one PacelineApp.exe),
+# Paceline release (the maintainer runs it). Builds every exe (engine, CLI, plugins, the desktop app), all of them Rust,
 # signs the update manifest release.json with the release key (you type its passphrase; the key file never goes in the
 # repo), makes the zip a new user downloads, writes the release notes and a local feed (feed.json, the GitHub release list
 # format with file:// links) to try the release before publishing. The signed tag goes on the public commit that
@@ -60,8 +60,8 @@ if (-not $Test) {
   if ($Notes) { Invoke-Public '--check-text', ((Resolve-Path $Notes).Path -replace '\\', '/') }
 }
 
-# folders of this PC that a build would write into the exes (panic messages, debug paths): remapped in the Rust exes
-# (PathMap in ui/PacelineApp.csproj for the app), and looked for in every built exe
+# folders of this PC that a build would write into the exes (panic messages, debug paths): remapped, and looked for in
+# every built exe
 $folders = [ordered]@{
   user   = $env:USERPROFILE
   rustup = $(if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' })
@@ -79,7 +79,7 @@ function Find-PcText([string]$exe) {
   }
 }
 
-# build: the Rust exes (trusting $pub) and the app as one file
+# build: every exe, trusting $pub
 if ($Bin) { $t = (Resolve-Path $Bin).Path }
 else {
   $env:CARGO_ENCODED_RUSTFLAGS = ($folders.GetEnumerator() | ForEach-Object { "--remap-path-prefix=$($_.Value)=/$($_.Key)" }) -join [char]0x1f
@@ -91,14 +91,9 @@ else {
 if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
-$hub = Join-Path $Out 'hub-build'
-dotnet publish ui -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:Version=$Version -o $hub | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'app build failed' }
-$names = 'paceline.exe', 'paceline-engine.exe', 'paceline-fans.exe', 'paceline-recbox.exe', 'paceline-memsvc.exe'
+$names = 'paceline.exe', 'paceline-engine.exe', 'paceline-fans.exe', 'paceline-recbox.exe', 'paceline-memsvc.exe', 'PacelineApp.exe'
 foreach ($n in $names) { Copy-Item (Join-Path $t $n) $Out }
-Copy-Item (Join-Path $hub 'PacelineApp.exe') $Out
-Remove-Item -Recurse -Force $hub
-$files = @($names + 'PacelineApp.exe' | ForEach-Object { Join-Path $Out $_ })
+$files = @($names | ForEach-Object { Join-Path $Out $_ })
 if (-not $Bin) {
   $found = @($files | ForEach-Object { $f = $_; Find-PcText $f | ForEach-Object { "$(Split-Path -Leaf $f): $_" } })
   if ($found.Count) { throw "a folder or name of this PC is in the built exes: $($found -join '; ')" }
@@ -128,7 +123,7 @@ try {
 }
 
 # a local feed in GitHub's format, to try the release: $env:PACELINE_UPDATE_FEED = 'file:///<Out>/feed.json'
-$assets = @(@('release.json') + $names + 'PacelineApp.exe' | ForEach-Object {
+$assets = @(@('release.json') + $names | ForEach-Object {
   $p = Join-Path $Out $_
   @{ name = $_; size = (Get-Item $p).Length; browser_download_url = 'file:///' + ($p -replace '\\', '/') }
 })

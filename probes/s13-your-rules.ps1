@@ -1,5 +1,5 @@
 # Probe: your rules in the app.
-# PacelineApp.exe --rule always|never|remove <exe> runs the same Rules calls as the row buttons (ui/Rules.cs), which
+# PacelineApp.exe --rule always|never|remove <exe> runs the same Rules calls as the row buttons (src/app/rules.rs), which
 # write through paceline.exe's validated config apply path (src/rules.rs -> ConfigStore::apply: validate, backup, write).
 # A scratch install (its own root, view and bus ports, mutex names via PACELINE_INSTANCE): every acting part is off
 # (restraint, power, hold, learner), so the engine changes nothing but the probe's own copy of ping.exe. No HKCU edit.
@@ -22,15 +22,15 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 if (-not $Bin) { $t = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target' }; $Bin = Join-Path $t 'release' }
-if (-not $App) { $App = Join-Path $repo 'ui\bin\Release\net11.0-windows' }
+if (-not $App) { $App = $Bin }
 $fail = New-Object System.Collections.Generic.List[string]
 function Test-Row([bool]$ok, [string]$what) { if ($ok) { "ok   $what" } else { "FAIL $what"; $fail.Add($what) } }
 if (-not (Test-Path "$Bin\paceline-engine.exe")) { "unmeasured: no engine at $Bin (cargo build --release)"; exit 2 }
-if (-not (Test-Path "$App\PacelineApp.exe")) { "unmeasured: no built app at $App (dotnet build ui -c Release)"; exit 2 }
+if (-not (Test-Path "$App\PacelineApp.exe")) { "unmeasured: no built app at $App (cargo build --release)"; exit 2 }
 $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $R = Join-Path $Scratch "s13-$id"; $P = Join-Path $Scratch "s13-$id-proc"
 New-Item -ItemType Directory -Force "$R\data\store", $P | Out-Null
-Copy-Item "$App\*" $R -Recurse
+Copy-Item "$App\PacelineApp*" $R
 Copy-Item "$Bin\paceline.exe", "$Bin\paceline-engine.exe" $R
 $exe = 'plrules13probe.exe'
 Copy-Item "$env:SystemRoot\System32\PING.EXE" "$P\$exe"

@@ -13,17 +13,10 @@
 # The helper's side of rows 2 and 3 is in the unit tests memory::tests::release_history_survives_an_older_helper and
 # a_failed_purge_keeps_the_last_purge_time, and helper_install_does_not_swallow_a_failed_count_copy.
 # Exit 0 = pass, 1 = fail, 2 = unmeasured (the app did not build or render).
-# -Exe: a built PacelineApp.exe; else the app in -Src (default: this repo's ui) is built under -Out.
-param([string]$Exe = '', [string]$Src = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }))
+# -Exe: a built PacelineApp.exe; else the one in PACELINE_BIN (cargo build --release).
+param([string]$Exe = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }))
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $Src) { $Src = Join-Path $repo 'ui' }
-if (-not $Exe) {
-    if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) { "unmeasured: dotnet missing"; exit 2 }
-    $art = Join-Path $Out 's35-app'
-    & dotnet build $Src -c Release -v q -nologo --artifacts-path $art | Out-Null
-    if ($LASTEXITCODE -ne 0) { "unmeasured: the app did not build"; exit 2 }
-    $Exe = Join-Path $art 'bin\PacelineApp\release\PacelineApp.exe'
-}
+if (-not $Exe) { $Exe = Join-Path $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }) 'PacelineApp.exe' }
 if (-not (Test-Path $Exe)) { "unmeasured: no $Exe"; exit 2 }
 Add-Type -AssemblyName System.Drawing
 $fail = New-Object System.Collections.Generic.List[string]
@@ -37,6 +30,7 @@ function New-Render([string]$name, $history) {
     $f = Join-Path $d 'status-ram-close.json'
     if ($history) {
         $j = Get-Content $f -Raw | ConvertFrom-Json; $j.history = @(& $history ([double]$j.status.ts))
+        $j.status.cpu_total = $j.history[-1].cpu; $j.status.ram.pct = $j.history[-1].ram # the end labels name the readings of this moment
         [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 50 -Compress), (New-Object Text.UTF8Encoding $false))
     }
     $env:PACELINE_RENDER_TEXT = '1'
@@ -104,7 +98,7 @@ $p = Start-Process $Exe -ArgumentList '--render', "`"$day`"", '--fixture', "`"$(
 Remove-Item Env:\PACELINE_RENDER_TEXT
 if ($p.ExitCode -ne 0) { "unmeasured: --render of status-day failed"; exit 2 }
 foreach ($v in '24h-light-1040', '7d-light-1040', '24h-light-420', '7d-light-420') {
-    $L = @(Get-Content (Join-Path $day "status-day-overview-$v.png.txt")); $gaps = @($L -match '^CHART-GAP')
+    $L = @(Get-Content (Join-Path $day "status-day-overview-$v.png.txt") | Where-Object { $_ -notlike 'NAMED*' }); $gaps = @($L -match '^CHART-GAP')
     Test-Row (@($gaps -like 'CHART-GAP OUTSIDE*').Count -eq 0 -and @($L -match '2 gaps \(shaded\): no reading, Paceline was off').Count -eq 1) "row 6 stored ${v}: no gap label outside its gap ($($gaps.Count) labels), the reason under the chart"
 }
 if ($fail.Count) { "FAIL: $($fail.Count) row(s)"; exit 1 }

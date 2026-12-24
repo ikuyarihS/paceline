@@ -25,17 +25,10 @@
 #        stay inside the chart and do not touch.
 # row 12: set up, but the engine silent for 15 minutes (memory.json 900 s old): the block says when the engine last
 #        reported, and neither place says to set up (no "set up" line the fresh render lacks, no Set up button).# Exit 0 = pass, 1 = fail, 2 = unmeasured (the app did not build or render). Fails on 4f349ff, passes after.
-# -Exe: a built PacelineApp.exe; else the app in -Src (default: this repo's ui) is built under -Out (keep it off E: and D:).
-param([string]$Exe = '', [string]$Src = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }))
+# -Exe: a built PacelineApp.exe; else the one in PACELINE_BIN (cargo build --release).
+param([string]$Exe = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }))
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $Src) { $Src = Join-Path $repo 'ui' }
-if (-not $Exe) {
-    if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) { "unmeasured: dotnet missing"; exit 2 }
-    $art = Join-Path $Out 's33-app'
-    & dotnet build $Src -c Release -v q -nologo --artifacts-path $art | Out-Null
-    if ($LASTEXITCODE -ne 0) { "unmeasured: the app did not build"; exit 2 }
-    $Exe = Join-Path $art 'bin\PacelineApp\release\PacelineApp.exe'
-}
+if (-not $Exe) { $Exe = Join-Path $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }) 'PacelineApp.exe' }
 if (-not (Test-Path $Exe)) { "unmeasured: no $Exe"; exit 2 }
 $fix = Join-Path $repo 'ui\fixtures\ram-close\status-ram-close.json'
 if (-not (Test-Path $fix)) { "unmeasured: no $fix"; exit 2 }
@@ -132,6 +125,7 @@ foreach ($ends in @(@(1, 99), @(99, 1))) {
     Copy-Item (Join-Path $repo 'ui\fixtures\ram-close\*') $xd
     $xf = Join-Path $xd 'status-ram-close.json'
     $xj = Get-Content $xf -Raw | ConvertFrom-Json; $xj.history[-1].cpu = $ends[0]; $xj.history[-1].mem = $ends[1]
+    $xj.status.cpu_total = $ends[0]; $xj.status.ram.pct = $ends[1] # the labels name the readings of this moment
     [IO.File]::WriteAllText($xf, ($xj | ConvertTo-Json -Depth 50 -Compress), (New-Object Text.UTF8Encoding $false))
     $env:PACELINE_RENDER_TEXT = '1'
     $xp = Start-Process $Exe -ArgumentList '--render', "`"$xr`"", '--fixture', "`"$xf`"" -WindowStyle Hidden -Wait -PassThru

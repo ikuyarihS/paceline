@@ -13,8 +13,7 @@ param([string]$Bin = $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-
 $ErrorActionPreference = 'Stop'
 $fail = New-Object System.Collections.Generic.List[string]
 function Test-Row([bool]$ok, [string]$what) { if ($ok) { "ok   $what" } else { "FAIL $what"; $fail.Add($what) } }
-foreach ($n in 'paceline.exe', 'paceline-engine.exe', 'paceline-fans.exe', 'paceline-recbox.exe', 'paceline-memsvc.exe') { if (-not (Test-Path "$Bin\$n")) { "unmeasured: no $n at $Bin (cargo build --release)"; exit 2 } }
-if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) { 'unmeasured: no dotnet'; exit 2 }
+foreach ($n in 'paceline.exe', 'paceline-engine.exe', 'paceline-fans.exe', 'paceline-recbox.exe', 'paceline-memsvc.exe', 'PacelineApp.exe') { if (-not (Test-Path "$Bin\$n")) { "unmeasured: no $n at $Bin (cargo build --release)"; exit 2 } }
 $repo = Split-Path -Parent $PSScriptRoot
 $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $S = Join-Path $Scratch "s19-$tag"

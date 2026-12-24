@@ -18,11 +18,13 @@
 #   never    an app on Never touch is let go while the pause file holds the rest
 #   stop     state\stop: every priority back, nothing paused, the engine gone
 #   late     the same with 40 jobs and three that keep starting programs: what they start during the undo is put back too
+# A tool that pauses this probe's engine from outside (governor2, or a job runner on a busy PC: up to a minute each time) makes
+# rows fail that say nothing about the engine: look in that tool's log for the time of the row, then run it again.
 # Exit 0 = pass, 1 = fail, 2 = unmeasured. Starts only its own processes and ends them by pid.
 param(
   [string]$Bin = $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }),
   [string]$Scratch = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }),
-  [int]$Port = 47681
+  [int]$Port = 0
 )
 $ErrorActionPreference = 'Stop'
 $fail = New-Object System.Collections.Generic.List[string]
@@ -31,6 +33,10 @@ if (-not (Test-Path "$Bin\paceline-engine.exe")) { "unmeasured: no engine at $Bi
 $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $R = Join-Path $Scratch "s38-$id"; $J = Join-Path $R 'jobs'; $N = Join-Path $R 'other'
 New-Item -ItemType Directory -Force "$R\data", "$R\state", $J, $N | Out-Null
+# (two runs at once, or a build into the same folder meanwhile, never meet: own port, own copy of the engine)
+function Get-FreePort { $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0; $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop(); $p }
+if (-not $Port) { $Port = Get-FreePort }; $Bus = Get-FreePort
+Copy-Item "$Bin\paceline-engine.exe" $R
 $src = @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices; using System.Threading;
 static class P {
@@ -75,7 +81,7 @@ function Get-State { try { (Invoke-RestMethod "http://127.0.0.1:$Port/api/status
 function Read-Journal { @(Get-ChildItem "$R\data\store" -Filter 'journal-*.jsonl' -ErrorAction SilentlyContinue | Get-Content | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json }) }
 function Set-Readings([double]$ms, [double]$queue, [double]$free) { [IO.File]::WriteAllText("$R\state\r.tmp", "{`"disk_ms`":$ms,`"queue`":$queue,`"free_mb`":$free}"); Move-Item -Force "$R\state\r.tmp" "$R\state\probe-readings.json" }
 function Start-Engine {
-  $si = New-Object Diagnostics.ProcessStartInfo "$Bin\paceline-engine.exe"; $si.UseShellExecute = $false; $si.CreateNoWindow = $true
+  $si = New-Object Diagnostics.ProcessStartInfo "$R\paceline-engine.exe"; $si.UseShellExecute = $false; $si.CreateNoWindow = $true
   $si.EnvironmentVariables['PACELINE_ROOT'] = $R; $si.EnvironmentVariables['PACELINE_INSTANCE'] = "s38-$id"; $si.EnvironmentVariables['PACELINE_GOV2_LOG'] = "$R\governor.log"
   $si.EnvironmentVariables['PACELINE_RUN_KEY'] = "HKCU\Software\PacelineProbe-s38-$id\Run"
   $p = [Diagnostics.Process]::Start($si); $mine.Add($p.Id)
@@ -85,7 +91,7 @@ function Start-Engine {
 $root = [regex]::Escape("s38-$id") + '[\\\\/]jobs[\\\\/]'
 $file = "$R\HOLD-NOW"
 @"
-{"view":{"port":$Port},"bus":{"port":$($Port + 50)},"restraint":{"enabled":false},"power":{"enabled":false},"learner":{"enabled":false},"memory":{"enabled":false},"update":{"auto":false},"collective":{"download_packs":false},"rules":[{"name":"plrule.exe","priority":"above_normal"}],
+{"view":{"port":$Port},"bus":{"port":$Bus},"restraint":{"enabled":false},"power":{"enabled":false},"learner":{"enabled":false},"memory":{"enabled":false},"update":{"auto":false},"collective":{"download_packs":false},"rules":[{"name":"plrule.exe","priority":"above_normal"}],
 "hold":{"enabled":true,"job_roots":["$root"],"pause_file":"$($file.Replace('\', '\\'))","claude_jobs":true,"disk":true,"memory":true,"low_priority":true}}
 "@ | Set-Content -Encoding ascii "$R\data\config.json"
 Set-Readings 0.5 0 9000
@@ -236,10 +242,10 @@ try {
   Get-Process plspawn -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$J\*" } | Stop-Process -Force # before the sweep below lists what is left
   Test-Row ($low -gt 60 -and $ended -and $left.Count -eq 0) "late: $low ran low, the engine ended after $([math]::Round($s, 1)) s, $($left.Count) still low"
 } catch {
-  Test-Row $false "probe error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
+  Test-Row $false "probe error: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)$(if ($e -and $e.HasExited) { "; the engine had ended, exit code $($e.ExitCode)" })"
 } finally {
   foreach ($q in Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$R\", 'OrdinalIgnoreCase') }) { $mine.Add([int]$q.ProcessId) }
-  foreach ($q in $mine | Select-Object -Unique) { $h = Get-Process -Id $q -ErrorAction SilentlyContinue; if ($h -and ($h.Path -like "$R\*" -or $h.Path -like "$Bin\*" -or ($gov -and $q -eq $gov.Id))) { Stop-Process -Id $q -Force -ErrorAction SilentlyContinue } }
+  foreach ($q in $mine | Select-Object -Unique) { $h = Get-Process -Id $q -ErrorAction SilentlyContinue; if ($h -and ($h.Path -like "$R\*" -or ($gov -and $q -eq $gov.Id))) { Stop-Process -Id $q -Force -ErrorAction SilentlyContinue } }
   if (Test-Path "HKCU:\Software\PacelineProbe-s38-$id") { Remove-Item "HKCU:\Software\PacelineProbe-s38-$id" -Recurse -Force }
   Start-Sleep 1; if (-not $fail.Count) { Remove-Item $R -Recurse -Force -ErrorAction SilentlyContinue }
 }

@@ -242,7 +242,7 @@ fn plain_line(l: &str) -> String {
 }
 
 /// "What's new": the whole release text without markdown marks, one line per line, an empty one before a heading. The app
-/// shows its first lines and the rest under "Show all" (ui/MainWindow.Updates.cs).
+/// shows its first lines and the rest under "Show all" (src/app/window/pages/settings.rs).
 pub fn plain_notes(body: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut code = false;

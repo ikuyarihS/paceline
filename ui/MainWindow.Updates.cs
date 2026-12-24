@@ -177,7 +177,7 @@ namespace PacelineApp
         void RefreshUpdates()
         {
             var u = Updates.Read(Now);
-            DrawUpdates(u);
+            if (OnScreen) DrawUpdates(u); else upNow = u;
             if (headless) return;
             if (TaskbarItemInfo != null)
             {

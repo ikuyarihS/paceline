@@ -246,6 +246,39 @@ namespace PacelineApp
                 }
                 finally { renderMemory = memFull; }
             }
+            // "Did your PC choke today?" in each of its states (ui/fixtures/choke.json, laid over the day's status)
+            string chokeFile = fdir != null ? Path.Combine(fdir, "choke.json") : "";
+            if (data != null && stem == "status-day" && File.Exists(chokeFile))
+                foreach (var st in JsonNode.Parse(File.ReadAllText(chokeFile)) as JsonObject)
+                {
+                    var d = data.DeepClone(); double t = d["status"]?["ts"]?.GetValue<double>() ?? 0;
+                    foreach (var kv in st.Value as JsonObject) d["status"][kv.Key] = kv.Value?.DeepClone();
+                    // times in that file count back from the status's own
+                    void Shift(JsonNode e) { if (e is JsonObject o) foreach (var k in new[] { "ts", "end" }) if (Num(o[k]) is double v) o[k] = t + v; }
+                    var ck = d["status"]["choke"] as JsonObject; Shift(ck?["now"]); foreach (var e in ck?["past"] as JsonArray ?? new JsonArray()) Shift(e);
+                    foreach (var theme in new[] { "light", "dark" })
+                        foreach (var (w, dpi) in variants)
+                        { if (theme == "dark" && st.Key != "now") continue; RenderOne(d, theme == "dark", w, dpi, 0, Path.Combine(dir, $"{stem}-choke-{st.Key}-{theme}-{w}{(dpi > 96 ? "@150" : "")}.png")); n++; }
+                    if (st.Key == "now" && Path.Combine(fdir, "ram-close", "memory.json") is var mf && File.Exists(mf)) { var was = renderMemory; renderMemory = JsonNode.Parse(File.ReadAllText(mf)) as JsonObject; renderMemory["ts"] = t; RenderOne(d, false, Tokens.WindowW, 96, Array.IndexOf(PageNames, "Plugins"), Path.Combine(dir, $"{stem}-choke-cleaner-plugins-light-{Tokens.WindowW}.png")); renderMemory = was; n++; }
+                }
+            // the end labels when the newest stored sample is 1, 3 and 10 minutes old, on every stored range; and with no live
+            // reading at all
+            if (data != null && stem == "status-day")
+                foreach (int age in new[] { 60, 180, 600 })
+                    foreach (var live in new[] { true, false })
+                    {
+                        var d = data.DeepClone(); double t = (d["status"]?["ts"]?.GetValue<double>() ?? 0) + age; var s = d["status"] as JsonObject;
+                        s["ts"] = t;
+                        if (live)
+                        {
+                            s["gpu"] = 7; s["ram"]["pct"] = 85.4; s["cpu_total"] = 40.2;
+                            var steps = new JsonArray(); for (int i = 44; i >= 0; i--) { double t0 = Math.Floor(t / 20) * 20 - i * 20; steps.Add(new JsonArray(t0, 40 + i % 5, 30, 55, 85, 7, 10, 0)); }
+                            s["steps"] = steps;
+                        }
+                        else { s.Remove("cpu_total"); s.Remove("ram"); }
+                        d = JsonNode.Parse(d.ToJsonString()); // numbers as the engine's reply has them
+                        foreach (var range in live ? new[] { 1, 2, 3 } : new[] { 1 }) { RenderOne(d, false, Tokens.WindowW, 96, 0, Path.Combine(dir, $"{stem}-labels-{age}s-old-{(live ? "live" : "none")}-{Ranges[range].Word}.png"), false, range); n++; }
+                    }
             // the busy card's other ranges (Live 6m, 24h, 7d; 1h is the default above), light and dark at both widths
             if (data != null && (stem == "status-day" || stem == "live"))
                 foreach (var range in new[] { 0, 2, 3 })

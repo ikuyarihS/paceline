@@ -33,7 +33,7 @@ namespace PacelineApp
 
         JsonNode ovStatus; string ovDataDir; bool? ovSwitch; OverviewData ovData;
         DateTime ovReadAt = DateTime.MinValue; bool ovReading, switchBusy;
-        string ovActKey = "", ovAttKey = "", ovImpKey = "";
+        string ovActKey = "", ovAttKey = "", ovImpKey = "", ovKey = "";
         WF.ToolStripMenuItem trayOn;
         readonly ToggleButton onSw = Switch("Paceline on or off");
         readonly TextBlock onWord = Txt("Paceline on", Tokens.FsMd, "t1", true);
@@ -121,6 +121,7 @@ namespace PacelineApp
             heroSub.Margin = new Thickness(0, 0, 0, Tokens.Sp2); ovSay.Margin = new Thickness(0, 0, 0, Tokens.Sp2); ovSay.Visibility = Visibility.Collapsed;
             kpis.Margin = new Thickness(0, Tokens.Sp3, 0, 0);
             page.Children.Add(Gap(Card(null, head, heroSub, ovSay, kpis)));
+            page.Children.Add(BuildChokeCard());
             pausedCard = Gap(Card("Paused right now", pausedList)); pausedCard.Visibility = Visibility.Collapsed;
             page.Children.Add(pausedCard);
 
@@ -175,6 +176,7 @@ namespace PacelineApp
             {
                 string part = Str(g["part"]) ?? "hold", when = Since(Num(g["since"]) ?? now, now);
                 string again = part == "hold-disk" ? "They run again after 30 seconds at the latest, sooner when the disk has caught up."
+                    : part == "hold-choke" ? "They run again a few at a time once the PC has room, and after a minute at the latest."
                     : part == "hold-memory" ? "They run again one by one once 3 GB of RAM is free."
                     : (Str(g["why"]) ?? "").Contains("pause file", StringComparison.Ordinal) ? "They run again a minute or more after that file is gone, a few at a time." : "They run again a minute or more after the game or recording ends, a few at a time.";
                 var sp = new StackPanel { Margin = new Thickness(0, 0, 0, g == groups[^1] ? 0 : Tokens.Sp4) };
@@ -196,18 +198,39 @@ namespace PacelineApp
             string dir = ovDataDir ?? System.IO.Path.Combine(Engine.Root, "data"), root = headless ? null : Engine.Root;
             double now = Now;
             if (headless) ovData = OverviewData.Read(dir, root, now);
-            else if (!ovReading && (DateTime.UtcNow - ovReadAt).TotalSeconds >= 5)
+            else if (!OnScreen) return; // hidden: nothing is read or drawn, the tray needs only the status
+            // the engine's files are read again when one of them changed (the meter reaches the disk once a minute), not on
+            // every look: parsing an hour of them every 5 s was half of the hidden app's CPU time
+            else if (!ovReading && (DateTime.UtcNow - ovReadAt).TotalSeconds >= 5 && (StoreStamp(dir) != ovStamp || (DateTime.UtcNow - ovReadAt).TotalSeconds >= 60))
             {
-                ovReading = true;
+                ovReading = true; ovStamp = StoreStamp(dir);
                 try { ovData = await Task.Run(() => OverviewData.Read(dir, root, now)); }
                 catch { }
                 finally { ovReading = false; ovReadAt = DateTime.UtcNow; }
             }
-            await BusyLoad(dir, now);
+            // only the page in front is drawn, and only when something it shows changed
+            bool here = headless || pageIdx == PageOf("Overview");
+            if (here) await BusyLoad(dir, now);
             await RulesTick();
             await GamesTick();
-            DrawOverview(on, up);
+            if (!here) return;
+            string key = OverviewKey(on, up, now);
+            // a click blanks its list's key (Dismiss, a button that acted): drawn at once then
+            if (key != ovKey || ovActKey == "" || ovAttKey == "") { ovKey = key; DrawOverview(on, up); }
+            else DrawChoke(up ? ovStatus?["status"] as JsonObject : null, on, up, now);
             DrawBusy(now, on, up);
+        }
+        string ovStamp = "";
+        static string StoreStamp(string dir)
+        {
+            try { return string.Join("|", new System.IO.DirectoryInfo(System.IO.Path.Combine(dir, "store")).EnumerateFiles().Where(f => !f.Name.StartsWith("samples-", StringComparison.Ordinal) && !f.Name.StartsWith("events-", StringComparison.Ordinal)).OrderByDescending(f => f.LastWriteTimeUtc).Take(4).Select(f => f.Name + f.Length)); }
+            catch { return ""; }
+        }
+        string OverviewKey(bool on, bool up, double now)
+        {
+            var s = up ? ovStatus?["status"] as JsonObject : null; var d = ovData;
+            return string.Join("|", on, up, Narrow, Math.Floor(now / 15), otherFolder, bootOn, rulesStamp, Str(s?["game"]), Str(s?["foreground"]), s?["modes"]?.ToJsonString(), Bool(s?["over_budget"]), Bool(s?["learning_off"]),
+                (s?["could_not_undo"] as JsonArray)?.Count, s?["hold_state"]?["paused"]?.ToJsonString(), d?.Rows.Count, d?.Rows.Count > 0 ? d.Rows[^1].Id : 0, d?.Open.Count, d?.Meter.Count, upNow?.State, upNow?.Version);
         }
         static string Since(double ts, double now) =>
             now - ts < 86400 ? $"since {Format.Local(ts).ToString("HH:mm", CultureInfo.CurrentCulture)} ({Format.Dur(now - ts)})" : $"since {Format.Local(ts).ToString("MMM d, HH:mm", CultureInfo.CurrentCulture)}";
@@ -233,6 +256,7 @@ namespace PacelineApp
             var day = d.Rows.Where(r => r.Ts > now - 86400 && DayKinds.Contains(r.Kind)).ToList();
             var acts = new List<OvItem>(); var notes = new List<OvItem>();
             DrawPaused(s, now);
+            DrawChoke(s, on, up, now);
             var adapters = Plugins.All.Where(p => p.Kind != "engine").ToList();
             bool PlugLive(PluginInfo p) => plugs?[p.Name] is JsonObject me && (Num(me["age_s"]) ?? double.MaxValue) < 15;
 
@@ -330,7 +354,8 @@ namespace PacelineApp
                 : !up ? "No live data: what shows below comes from what Paceline saved on disk." : "The first sample arrives within a few seconds.";
             kpis.Children.Clear();
             int undone = day.Count(r => r.Kind == "undo");
-            int apps = d.Open.GroupBy(r => (r.Exe, r.Pid)).Count();
+            // calmed apps are changed as a whole, all their processes together
+            int apps = d.Open.GroupBy(r => (r.Exe, r.Feature == "calm" ? 0 : r.Pid)).Count();
             kpis.Children.Add(Kpi(d.Open.Count, "Changes in place now", d.Open.Count > 0 ? "acc" : "t1", d.Open.Count == 0 ? "nothing changed right now" : $"on {Format.Count(apps, "app")}"));
             kpis.Children.Add(Kpi(acts.Count, "Need your action", acts.Count > 0 ? "warn" : "t1", acts.Count == 0 ? "nothing to do" : acts[0].Title));
             kpis.Children.Add(Kpi(notes.Count, "Need your attention", "t1", notes.Count == 0 ? "all clear" : notes[0].Title));
@@ -376,7 +401,7 @@ namespace PacelineApp
             }
 
             // what's impacted now
-            var groups = d.Open.GroupBy(r => (r.Exe, r.Pid)).OrderByDescending(g => g.Max(r => r.Ts)).ToList();
+            var groups = d.Open.GroupBy(r => (r.Exe, Pid: r.Feature == "calm" ? 0 : r.Pid)).OrderByDescending(g => g.Max(r => r.Ts)).ToList();
             string ik = string.Join("|", groups.Select(g => g.Key.Exe + g.Key.Pid + g.Count())) + on + up + Narrow + Math.Floor(now / 60) + "r" + rulesStamp;
             if (ik != ovImpKey)
             {

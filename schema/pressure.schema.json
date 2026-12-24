@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paceline data/pressure.json",
+  "type": "object",
+  "additionalProperties": false,
+  "description": "keeps the app in front responsive when the CPU, the disk or the memory chokes the PC; needs restraint.enabled",
+  "properties": {
+    "enabled": { "type": "boolean", "description": "default true" },
+    "disk_wait_ms": { "type": "number", "minimum": 5, "maximum": 5000, "description": "the disk is stuck when a request waits this long with at least disk_queue waiting (default 25)" },
+    "disk_queue": { "type": "number", "minimum": 1, "maximum": 1000, "description": "default 4" },
+    "free_ram_pct": { "type": "number", "minimum": 1, "maximum": 50, "description": "memory runs out when less than this share of RAM is free and pageins_per_sec pages a second are read back from disk; both are needed (default 15)" },
+    "pageins_per_sec": { "type": "number", "minimum": 50, "maximum": 1000000, "description": "default 1000 (4 MB a second)" },
+    "group_cpu_pct": { "type": "number", "minimum": 1, "maximum": 100, "description": "an app counts as a cause from this share of the CPU on, all its processes together (default 10)" },
+    "pause": { "type": "boolean", "description": "when calming did not help within pause_after_secs, pause your own jobs (hold.job_roots; needs hold.enabled; none named = none paused; default true)" },
+    "pause_after_secs": { "type": "integer", "minimum": 5, "maximum": 600, "description": "default 20" },
+    "steer": { "type": "string", "enum": ["auto", "on", "off"], "description": "keep calmed apps off a few whole cores so the app in front always has free ones; auto = only on a CPU where it was measured to help (default auto)" },
+    "reserve_cores": { "type": "integer", "minimum": 1, "maximum": 16, "description": "whole cores kept free of calmed apps, at most a quarter of them (default 2)" },
+    "games": { "type": "boolean", "description": "calm the background apps for as long as a game runs, before the PC chokes (default true)" },
+    "low_ram_note": { "type": "boolean", "description": "one note when a game starts with little free RAM: which apps hold the most (default true)" },
+    "measure_cleaner": { "type": "boolean", "description": "while RAM is nearly full, leave out one memory clean in ten at random to measure what a clean does (default true)" }
+  }
+}

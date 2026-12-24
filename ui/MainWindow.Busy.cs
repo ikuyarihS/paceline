@@ -51,7 +51,7 @@ namespace PacelineApp
         readonly HashSet<string> openProcs = new(StringComparer.OrdinalIgnoreCase);
         ProcResult procNow; DateTime procAt = DateTime.MinValue; bool procBusy;
         List<LoadStep> busySteps = new(); List<LoadDay> busyDays = new(); double busyFirst = double.NaN; bool busyBefore;
-        string busyKey = ""; DateTime busyAt = DateTime.MinValue; bool busyLoading;
+        string procKey = "", busyKey = ""; DateTime busyAt = DateTime.MinValue; bool busyLoading;
 
         internal void SetRange(int i) { busyRange = i; for (int k = 0; k < rangeTbs.Count; k++) rangeTbs[k].IsChecked = k == i; busyKey = ""; }
         FrameworkElement BuildBusyCard()
@@ -148,10 +148,10 @@ namespace PacelineApp
             if (busyRange > 0 && (key != busyKey || (DateTime.UtcNow - busyAt).TotalSeconds >= every) && !busyLoading)
             {
                 busyLoading = true;
-                int rg = busyRange; double from = now - r.Secs;
+                int rg = busyRange; double from = now - r.Secs; var live = ovStatus?["status"]?["steps"]?.DeepClone() as JsonArray;
                 (List<LoadStep> S, List<LoadDay> D, double F, bool B) Load()
                 {
-                    var s = LoadHistory.Range(dir, from, now, r.Step);
+                    var s = LoadHistory.Range(dir, from, now, r.Step, live);
                     var d = rg == 3 ? LoadHistory.Days(dir, now, 7) : new List<LoadDay>();
                     bool before = s.Count > 0 && s[0].T0 > from + r.Step * 1.5 && LoadHistory.AnyBefore(dir, from);
                     return (s, d, s.Count > 0 ? s[0].T0 : double.NaN, before);
@@ -165,7 +165,7 @@ namespace PacelineApp
                 finally { busyLoading = false; }
             }
             if (headless) { procNow = renderProcs; return; }
-            if (!procBusy && IsVisible && pageIdx == 0 && (DateTime.UtcNow - procAt).TotalSeconds >= 4)
+            if (!procBusy && IsVisible && pageIdx == 0 && (DateTime.UtcNow - procAt).TotalSeconds >= 8)
             {
                 procBusy = true;
                 var games = GameNames();
@@ -213,6 +213,8 @@ namespace PacelineApp
             busyChart.Games = games; busyChart.Changes = inRange.Where(x => x.Kind == "live").Select(x => x.Ts).ToList(); busyChart.Undos = inRange.Where(x => x.Kind == "undo").Select(x => x.Ts).ToList();
             busyChart.Empty = busyRange == 0 ? (up ? "Collecting: the chart fills in as Paceline takes samples, one every 1 to 2 seconds." : "No live samples: Paceline's engine is not running. Pick 1h, 24h or 7d to see what it stored.")
                 : "No samples stored for this range yet. Paceline stores one about every 2 seconds while it runs.";
+            var st = up ? ovStatus?["status"] as JsonObject : null;
+            busyChart.NowCpu = Num(st?["cpu_total"]) ?? double.NaN; busyChart.NowRam = Num(st?["ram"]?["pct"]) ?? double.NaN; busyChart.NowGpu = Num(st?["gpu"]) ?? double.NaN;
             busyChart.ChartHeight = Narrow ? 190 : 230;
             busyChart.InvalidateMeasure(); busyChart.InvalidateVisual();
             busySub.Text = r.Sub;
@@ -233,6 +235,11 @@ namespace PacelineApp
                 Act(rangeRead, $"Average {Math.Round(avg)}% ({Load.Word(avg)}),", $"maxed out (over 85%) {Math.Round(sat)}% of the time. {gw} {paceline}{busyChart.GapWords()}");
             }
             AutomationProperties.SetName(busyChart, $"Whole PC CPU load and RAM in use over {r.Name}. {rangeRead.Text}");
+            // the lists below change only with a new look at the processes (every 5 s), the owner's rules or the layout:
+            // rebuilding them at every tick was most of this window's CPU time
+            string pk = $"{procAt.Ticks}|{up}|{on}|{Narrow}|{busyRange}|{busyAt.Ticks}|{d.Open.Count}|{rulesStamp}|{procNow == null}";
+            if (pk == procKey && !headless) return;
+            procKey = pk;
             DrawDays(now, d);
 
             // what uses the CPU now
@@ -281,8 +288,8 @@ namespace PacelineApp
         List<LoadStep> LiveSteps()
         {
             var h = ovStatus?["history"] as JsonArray ?? new JsonArray();
-            return h.Select(x => (t: Num(x?["ts"]), v: Num(x?["cpu"]), m: Num(x?["mem"]), a: Num(x?["awake"]))).Where(p => p.t != null && p.v != null)
-                .Select(p => new LoadStep { T0 = p.t.Value, Avg = p.v.Value, Min = p.v.Value, Max = p.v.Value, N = 1, SatFrac = p.v.Value > Load.Maxed ? 1 : 0, Ram = p.m ?? double.NaN, Awake = p.a ?? double.NaN }).ToList();
+            return h.Select(x => (t: Num(x?["ts"]), v: Num(x?["cpu"]), m: Num(x?["mem"]), a: Num(x?["awake"]), g: Num(x?["gpu"]))).Where(p => p.t != null && p.v != null)
+                .Select(p => new LoadStep { T0 = p.t.Value, Avg = p.v.Value, Min = p.v.Value, Max = p.v.Value, N = 1, SatFrac = p.v.Value > Load.Maxed ? 1 : 0, Ram = p.m ?? double.NaN, Gpu = p.g ?? double.NaN, Awake = p.a ?? double.NaN }).ToList();
         }
         // runs of the live samples marked "game": true (gaps over 15 s break a run)
         List<(double A, double B)> LiveGames()

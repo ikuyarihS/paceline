@@ -1,4 +1,4 @@
-//! Client of the hub's signal bus (ui/Bus.cs serves it on 127.0.0.1:<bus.port>). Plugins only
+//! Client of the tray program's signal bus (src/app/bus.rs serves it on 127.0.0.1:<bus.port>). Plugins only
 //! publish their signals and read everyone's; they never call each other. Plain HTTP/1.1 over a
 //! TcpStream with short timeouts: a bus that is down costs a plugin one failed connect, and every
 //! plugin keeps working alone.
@@ -13,10 +13,14 @@ pub fn port(cfg_port: u16) -> u16 {
 }
 
 fn request(port: u16, method: &str, path: &str, body: &str) -> Result<String, String> {
+    http(port, method, path, body, 1)
+}
+/// One request to a Paceline server on this PC: the reply's body, or why there is none. `secs`: how long it may take.
+pub fn http(port: u16, method: &str, path: &str, body: &str, secs: u64) -> Result<String, String> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).map_err(|e| e.to_string())?;
-    s.set_read_timeout(Some(Duration::from_secs(1))).ok();
-    s.set_write_timeout(Some(Duration::from_secs(1))).ok();
+    s.set_read_timeout(Some(Duration::from_secs(secs))).ok();
+    s.set_write_timeout(Some(Duration::from_secs(secs))).ok();
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Paceline: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()

@@ -14,7 +14,17 @@ fn main() {
         let code = match std::env::current_exe() {
             // the session starts with this starter: the launcher reads its creation time (as its parent,
             // util::launcher_session_t0), so a stop asked while the chain starts is a stop of this session
-            Ok(me) => match paceline::util::hidden(&me.with_file_name("paceline.exe").to_string_lossy()).arg("run").status() {
+            Ok(me) => match paceline::util::hidden(&me.with_file_name("paceline.exe").to_string_lossy()).arg("run").spawn().and_then(|mut c| {
+                #[cfg(windows)]
+                std::thread::spawn(|| {
+                    let mut r = paceline::kin::Rest::default();
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(30));
+                        r.look();
+                    }
+                });
+                c.wait()
+            }) {
                 Ok(s) => s.code().unwrap_or(1),
                 Err(e) => {
                     let _ = std::fs::create_dir_all(root.join("data"));

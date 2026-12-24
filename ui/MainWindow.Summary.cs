@@ -62,6 +62,7 @@ namespace PacelineApp
             for (int k = 0; k < pages.Count; k++) pages[k].Visibility = k == i ? Visibility.Visible : Visibility.Collapsed;
             for (int k = 0; k < navs.Count; k++) navs[k].IsChecked = k == i;
             OffBanner();
+            if (!headless && everOk) _ = Tick(); // a page is drawn only while it is in front (MainWindow.Data.cs Apply)
             // the page fades in (150 ms); static when Windows turns client-area animations off, never in a render
             if (!headless && i < pages.Count && SystemParameters.ClientAreaAnimation)
                 pages[i].BeginAnimation(OpacityProperty, new System.Windows.Media.Animation.DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150)) { EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut } });

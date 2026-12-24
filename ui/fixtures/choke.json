@@ -1,0 +1,294 @@
+{
+ "now": {
+  "choke": {
+   "on": true,
+   "active": [],
+   "now": {
+    "ts": -21,
+    "end": 0,
+    "kinds": [
+     "disk"
+    ],
+    "words": "the disk is stuck (109 requests waiting)",
+    "calmed": [
+     "msedge.exe (24 processes): 6.0 MB/s disk",
+     "powershell.exe (26 processes): 4.1 MB/s disk",
+     "node.exe (12 processes): 1.2 MB/s disk"
+    ],
+    "paused": 14,
+    "nothing": "",
+    "late_before": 1240,
+    "late_after": null,
+    "front": "claude.exe"
+   },
+   "for_game": [],
+   "today": {
+    "times": 4,
+    "secs": 280,
+    "acted": 3,
+    "nothing": 1,
+    "paused": 0,
+    "measured": 2,
+    "late_before": 662,
+    "late_after": 54
+   },
+   "past": [
+    {
+     "ts": -900,
+     "end": -868,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (99%)",
+     "calmed": [],
+     "paused": 0,
+     "nothing": "no background app was behind it: it came from claude.exe in front, or from Windows itself",
+     "late_before": 40,
+     "late_after": null,
+     "front": "claude.exe"
+    },
+    {
+     "ts": -4800,
+     "end": -4752,
+     "kinds": [
+      "disk",
+      "memory"
+     ],
+     "words": "the disk is stuck (109 requests waiting), memory ran out (3.9 GB free, 2400 pages a second read back from disk)",
+     "calmed": [
+      "powershell.exe (26 processes): 4.1 MB/s disk"
+     ],
+     "paused": 14,
+     "nothing": "",
+     "late_before": 1240,
+     "late_after": 96,
+     "front": "claude.exe"
+    },
+    {
+     "ts": -6200,
+     "end": -6010,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (100%)",
+     "calmed": [
+      "msedge.exe (24 processes): 31% CPU",
+      "brave.exe (19 processes): 22% CPU",
+      "powershell.exe (26 processes): 18% CPU"
+     ],
+     "paused": 0,
+     "nothing": "",
+     "late_before": 84,
+     "late_after": 12,
+     "front": "claude.exe"
+    }
+   ]
+  },
+  "cleaner": {
+   "on": true,
+   "measuring": true,
+   "result": {
+    "text": "Cleaning makes the disk work more here. In the 30 seconds after a clean, pages read back from disk went up by 34% (between +12% and +61%), and no clear change in disk reads (between -8% and +29%), compared with 46 moments when one was left out. 9 in 10 sure."
+   }
+  }
+ },
+ "helped": {
+  "choke": {
+   "on": true,
+   "active": [],
+   "now": null,
+   "for_game": [],
+   "today": {
+    "times": 3,
+    "secs": 270,
+    "acted": 2,
+    "nothing": 1,
+    "paused": 0,
+    "measured": 2,
+    "late_before": 662,
+    "late_after": 54
+   },
+   "past": [
+    {
+     "ts": -900,
+     "end": -868,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (99%)",
+     "calmed": [],
+     "paused": 0,
+     "nothing": "no background app was behind it: it came from claude.exe in front, or from Windows itself",
+     "late_before": 40,
+     "late_after": null,
+     "front": "claude.exe"
+    },
+    {
+     "ts": -4800,
+     "end": -4752,
+     "kinds": [
+      "disk",
+      "memory"
+     ],
+     "words": "the disk is stuck (109 requests waiting), memory ran out (3.9 GB free, 2400 pages a second read back from disk)",
+     "calmed": [
+      "powershell.exe (26 processes): 4.1 MB/s disk"
+     ],
+     "paused": 14,
+     "nothing": "",
+     "late_before": 1240,
+     "late_after": 96,
+     "front": "claude.exe"
+    },
+    {
+     "ts": -6200,
+     "end": -6010,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (100%)",
+     "calmed": [
+      "msedge.exe (24 processes): 31% CPU",
+      "brave.exe (19 processes): 22% CPU",
+      "powershell.exe (26 processes): 18% CPU"
+     ],
+     "paused": 0,
+     "nothing": "",
+     "late_before": 84,
+     "late_after": 12,
+     "front": "claude.exe"
+    }
+   ]
+  }
+ },
+ "no-help": {
+  "choke": {
+   "on": true,
+   "active": [],
+   "now": null,
+   "for_game": [],
+   "today": {
+    "times": 1,
+    "secs": 190,
+    "acted": 1,
+    "nothing": 0,
+    "paused": 0,
+    "measured": 1,
+    "late_before": 84,
+    "late_after": 90
+   },
+   "past": [
+    {
+     "ts": -6200,
+     "end": -6010,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (100%)",
+     "calmed": [
+      "msedge.exe (24 processes): 31% CPU",
+      "brave.exe (19 processes): 22% CPU",
+      "powershell.exe (26 processes): 18% CPU"
+     ],
+     "paused": 0,
+     "nothing": "",
+     "late_before": 84,
+     "late_after": 90,
+     "front": "claude.exe"
+    }
+   ]
+  }
+ },
+ "nothing-done": {
+  "choke": {
+   "on": true,
+   "active": [],
+   "now": null,
+   "for_game": [],
+   "today": {
+    "times": 1,
+    "secs": 32,
+    "acted": 0,
+    "nothing": 1,
+    "paused": 0,
+    "measured": 0,
+    "late_before": null,
+    "late_after": null
+   },
+   "past": [
+    {
+     "ts": -900,
+     "end": -868,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (99%)",
+     "calmed": [],
+     "paused": 0,
+     "nothing": "no background app was behind it: it came from claude.exe in front, or from Windows itself",
+     "late_before": 40,
+     "late_after": null,
+     "front": "claude.exe"
+    }
+   ]
+  }
+ },
+ "none-game": {
+  "game": "PathOfExile.exe",
+  "choke": {
+   "on": true,
+   "active": [],
+   "now": null,
+   "for_game": [
+    "brave.exe (19 processes): 3% CPU, 3.4 GB RAM",
+    "claude.exe (11 processes): 2% CPU, 2.7 GB RAM",
+    "node.exe (12 processes): 1% CPU, 1.7 GB RAM"
+   ],
+   "today": {
+    "times": 0,
+    "secs": 0,
+    "acted": 0,
+    "nothing": 0,
+    "paused": 0,
+    "measured": 0,
+    "late_before": null,
+    "late_after": null
+   },
+   "past": []
+  }
+ },
+ "off": {
+  "choke": {
+   "on": false,
+   "active": [],
+   "now": null,
+   "for_game": [],
+   "today": {
+    "times": 1,
+    "secs": 32,
+    "acted": 0,
+    "nothing": 1,
+    "paused": 0,
+    "measured": 0,
+    "late_before": null,
+    "late_after": null
+   },
+   "past": [
+    {
+     "ts": -900,
+     "end": -868,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (99%)",
+     "calmed": [],
+     "paused": 0,
+     "nothing": "background calming is switched off",
+     "late_before": 40,
+     "late_after": null,
+     "front": "claude.exe"
+    }
+   ]
+  }
+ }
+}

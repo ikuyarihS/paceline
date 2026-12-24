@@ -1,6 +1,6 @@
 # Probe: Paceline auto update, hub side.
 # The app renders Settings > Updates offscreen from each fixture in ui/fixtures/update/ (a saved
-# state\update-status.json + state\update.json pair, read through the same UpdateInfo.From the window uses), plus the
+# state\update-status.json + state\update.json pair, read through the same code the window uses), plus the
 # tray in that state (its menu items and icon). Each state must say its own words, show its own buttons, and cut no text:
 #   checking, up to date, downloading 42% (bar + percent), ready (Restart to update, What's new; tray dot and
 #   "Update ready: restart"), waiting until your game closes (tray item disabled), could not reach the update server,
@@ -12,10 +12,10 @@
 param([string]$App = '', [string]$Scratch = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }))
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
-if (-not $App) { $App = Join-Path $repo 'ui\bin\Release\net11.0-windows' }
+if (-not $App) { $App = $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }) }
 $fail = New-Object System.Collections.Generic.List[string]
 function Test-Row([bool]$ok, [string]$what) { if ($ok) { "ok   $what" } else { "FAIL $what"; $fail.Add($what) } }
-if (-not (Test-Path "$App\PacelineApp.exe")) { "unmeasured: no built app at $App (dotnet build ui -c Release)"; exit 2 }
+if (-not (Test-Path "$App\PacelineApp.exe")) { "unmeasured: no built app at $App (cargo build --release)"; exit 2 }
 $D = Join-Path $Scratch ("s18-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 try {
   New-Item -ItemType Directory -Force $D | Out-Null

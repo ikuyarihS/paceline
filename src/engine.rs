@@ -166,6 +166,52 @@ pub fn games_list(st: &EngineState, games: &crate::config::GamesCfg, running: &[
     json!({"games": out, "always": games.always, "never": games.never})
 }
 
+/// Set for an engine that only undoes what a crashed one left, and ends (undo_left).
+pub const UNDO_ENV: &str = "PACELINE_UNDO";
+/// How long that may take: a changed program younger than safety::AC_GRACE_SECS is waited for.
+const UNDO_SECS: u64 = 150;
+/// The changes no later row closes.
+fn left_open(rows: &[crate::shadow::Entry]) -> bool {
+    let closed: std::collections::HashSet<u64> = rows.iter().filter_map(|e| e.undo_of).collect();
+    rows.iter().any(|e| e.kind == "live" && !closed.contains(&e.id))
+}
+/// Before an older version takes over: an engine that crashed may have left changes in place, and the older version cannot
+/// read every row of the newer one's journal. So the engine of `from`, the version that is left, undoes them first (its
+/// usual start and stop, with the same anti-cheat waits). Nothing happens while an engine runs or when no change is open.
+/// `alive` is called while it waits.
+pub fn undo_left(root: &Path, from: &str, mut alive: impl FnMut()) -> Result<(), String> {
+    use crate::updater::{app_dir, Version};
+    if crate::util::mutex_exists(crate::util::ENGINE_MUTEX) {
+        return Ok(());
+    }
+    let store = crate::storage::Store::new(&root.join("data").join("store"), 90, u64::MAX);
+    let rows: Vec<crate::shadow::Entry> = store.read_all("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    if !left_open(&rows) {
+        return Ok(());
+    }
+    // the kept copy of that version, unless it is older than this program (it would not know what it is asked)
+    let kept = app_dir(root, from).join("paceline-engine.exe");
+    let newer = matches!((Version::parse(from), Version::parse(env!("CARGO_PKG_VERSION"))), (Ok(a), Ok(b)) if a >= b);
+    let exe = if newer && kept.exists() { kept } else { std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("paceline-engine.exe") };
+    let mut c = crate::util::hidden(&exe.to_string_lossy()).env("PACELINE_ROOT", root).env(UNDO_ENV, "1").spawn().map_err(|e| e.to_string())?;
+    let t = std::time::Instant::now();
+    loop {
+        match c.try_wait() {
+            Ok(Some(s)) if matches!(s.code(), Some(0 | EXIT_ALREADY_RUNNING | EXIT_STOPPED)) => return Ok(()),
+            Ok(Some(s)) => return Err(format!("the engine ended with {}", s.code().unwrap_or(-1))),
+            Ok(None) if t.elapsed().as_secs() < UNDO_SECS => {
+                alive();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            _ => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return Err(format!("the engine was not done in {UNDO_SECS} s"));
+            }
+        }
+    }
+}
+
 /// An update (or a rollback) waits while a game is in front, while the hold holds, and while the
 /// hold's staged release still has jobs queued (applying restarts the engine, and its
 /// undo_all would resume the whole queue in one tick, the freeze the staged release prevents).
@@ -302,7 +348,7 @@ pub fn promotion_evidence(store: &crate::storage::Store, st: &EngineState, now: 
         let names: Vec<&str> = ["ours", "governor2"].iter().filter_map(|k| v[*k].as_array()).flatten().filter_map(|n| n.as_str()).collect();
         !names.is_empty() && names.iter().all(|n| crate::collectors::not_game(n))
     };
-    let sessions: Vec<_> = rows_of("sessions").into_iter().filter(|v| crate::collectors::is_game_session(v) && !refused_only(v)).collect();
+    let sessions: Vec<_> = rows_of("sessions").into_iter().filter(|v| crate::collectors::is_game_session(v) && !refused_only(v)).map(|v| ((), crate::collectors::session_agrees(&v))).filter(|v| v.1.is_some()).collect();
     let pm = rows_of("presentmon");
     let presentmon_detail = match pm.last() {
         None => "not measured yet (needs a game in front with PresentMon installed)".to_string(),
@@ -313,7 +359,7 @@ pub fn promotion_evidence(store: &crate::storage::Store, st: &EngineState, now: 
         within_budget,
         budget_detail,
         sessions: sessions.len() as u32,
-        sessions_disagree: sessions.iter().filter(|v| v["agree"].as_bool() != Some(true)).count() as u32,
+        sessions_disagree: sessions.iter().filter(|v| v.1 == Some(false)).count() as u32,
         presentmon_rows: pm.len() as u32,
         presentmon_detail,
         rules_live_days: since(st.rules_live_since),
@@ -499,6 +545,29 @@ fn probe_readings(_root: &Path) -> Option<(crate::jobs::DiskReading, f64)> {
     None
 }
 
+/// The choke's readings from the same file, and the only programs it may touch then (names starting with `only`), so a
+/// probe's engine never slows a program of this PC: {"cpu": 9, "disk_ms": 180, "queue": 109, "per_sec": 600,
+/// "free_mb": 3900, "total_mb": 32768, "pageins": 2400, "late": 5, "game": "plgame.exe", "only": "pl"}.
+/// None in a shipped build.
+#[cfg(feature = "probe-faults")]
+pub fn probe_choke(root: &Path) -> Option<(crate::pressure::Reading, serde_json::Value)> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("state").join("probe-readings.json")).ok()?).unwrap_or_default();
+    let n = |k: &str| v[k].as_f64();
+    let r = crate::pressure::Reading {
+        cpu: n("cpu").unwrap_or(5.0),
+        read_mb: Some(0.0),
+        disk: Some(crate::pressure::DiskNow { name: "0 C:".into(), ms: n("disk_ms").unwrap_or(0.0), queue: n("queue").unwrap_or(0.0), per_sec: n("per_sec").unwrap_or(1000.0) }),
+        free_mb: n("free_mb"),
+        total_mb: n("total_mb").unwrap_or(32_768.0),
+        pageins: Some(n("pageins").unwrap_or(0.0)),
+    };
+    Some((r, v))
+}
+#[cfg(not(feature = "probe-faults"))]
+pub fn probe_choke(_root: &Path) -> Option<(crate::pressure::Reading, serde_json::Value)> {
+    None
+}
+
 /// A game hold's suspend (the rows the staged release lets go).
 pub fn is_hold_suspend(e: &crate::shadow::Entry) -> bool {
     e.feature == "hold" && matches!(e.action, crate::safety::Action::Suspend)
@@ -528,6 +597,8 @@ pub fn undo_ready_at(open: &[crate::shadow::Entry], g: &crate::safety::AcGuard, 
 pub fn wait_until_undo_ready(open: &[crate::shadow::Entry], g: &crate::safety::AcGuard, now: u64) -> u64 {
     let until = undo_ready_at(open, g, now);
     while crate::util::now_secs() < until {
+        #[cfg(windows)]
+        crate::kin::engine_beat();
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     crate::util::now_secs().max(now)
@@ -590,6 +661,7 @@ mod win {
     use crate::jobs::{self, JobProc, MemStep};
     use crate::learner::{self, arms_for, judge, Learner, Session, Step, Trial, Verdict};
     use crate::pack::{self, Pack, StatsRecord};
+    use crate::pressure;
     use crate::safety::{Action, Priority, Restraint, Target};
     use crate::selfmeter::{interval_secs, SelfMeter};
     use crate::shadow::{mode_for, Enforcer, Entry, Feature, Mode};
@@ -754,6 +826,85 @@ mod win {
         out
     }
 
+    /// The samples of 20 s put together: [start, average, low, high, RAM %, GPU %, samples, samples over 85%].
+    struct Step20 {
+        k: u64,
+        cpu: (f64, f64, f64),
+        ram: (f64, u32),
+        gpu: f64,
+        n: u32,
+        full: u32,
+    }
+    impl Step20 {
+        fn add(v: &mut VecDeque<Step20>, now: u64, cpu: f64, ram: Option<f64>, gpu: f64) {
+            let k = now / 20;
+            if v.back().is_none_or(|s| s.k != k) {
+                v.push_back(Step20 { k, cpu: (0.0, f64::MAX, 0.0), ram: (0.0, 0), gpu: 0.0, n: 0, full: 0 });
+                v.retain(|s| s.k + 45 > k && s.k <= k);
+            }
+            let Some(s) = v.back_mut() else { return };
+            s.cpu = (s.cpu.0 + cpu, s.cpu.1.min(cpu), s.cpu.2.max(cpu));
+            s.ram = (s.ram.0 + ram.unwrap_or(0.0), s.ram.1 + ram.is_some() as u32);
+            (s.gpu, s.n, s.full) = (s.gpu + gpu, s.n + 1, s.full + (cpu > 85.0) as u32);
+        }
+        fn json(&self) -> Value {
+            let r = |x: f64| (x * 10.0).round() / 10.0;
+            let n = self.n.max(1) as f64;
+            json!([self.k * 20, r(self.cpu.0 / n), r(self.cpu.1), r(self.cpu.2), if self.ram.1 > 0 { Some(r(self.ram.0 / self.ram.1 as f64)) } else { None }, r(self.gpu / n), self.n, self.full])
+        }
+    }
+    /// One look at what chokes a PC; two looks closer than this say nothing new.
+    fn look(root: &Path, g: &mut live::ChokeGauge, at: &mut u64, choke: &mut pressure::Choke, study: &mut crate::memory::CleanStudy, cfg: &crate::config::Config, ms: u64) {
+        if ms.saturating_sub(*at) < 600 {
+            return;
+        }
+        *at = ms;
+        let r = crate::engine::probe_choke(root).map(|p| p.0).unwrap_or_else(|| g.read());
+        study.note(ms, r.pageins.unwrap_or(0.0), r.read_mb.unwrap_or(0.0));
+        choke.det.note(&cfg.pressure, cfg.restraint.total_cpu_pct, &r, ms);
+    }
+    /// The engine ends or restarts: every calming undone, and what calmed programs started meanwhile too, looked for
+    /// until two looks in a row find none (as put_back_late does for the jobs).
+    fn calm_off(choke: &mut pressure::Choke, enf: &mut Enforcer<WinActuator>, cfg: &crate::config::Config, now: u64, why: &str) -> Vec<Entry> {
+        let mut out = vec![];
+        let mut clean = 0;
+        let guard = enf.act.ac.clone();
+        let until = now_secs() + crate::safety::AC_GRACE_SECS + 5;
+        // one that is too new to be opened beside an anti-cheat is waited for, as wait_until_undo_ready does for a row
+        while (choke.slows() || choke.waits()) && (clean < 2 || choke.waits() && now_secs() < until) {
+            let procs = live::Rates::default().next(&live::snapshot(), 1);
+            let me = live::user_sid(std::process::id());
+            let by: HashMap<u32, &pressure::P> = procs.iter().map(|p| (p.pid, p)).collect();
+            let target = |pid: u32| {
+                let p = by.get(&pid);
+                let (exe, created) = p.map(|p| (p.exe.clone(), p.created)).unwrap_or_default();
+                let writable = crate::safety::may_open_for_write(&exe, &cfg.readonly) && live::query_check(pid).is_ok();
+                let refused = guard.refuse(pid, &live::exe_path(pid).unwrap_or_else(|| exe.clone()), created, now_secs());
+                Target { pid, created, same_user: me.is_some() && live::user_sid(pid) == me, writable, refused, exe, ..Default::default() }
+            };
+            let h = pressure::Hands { now, procs: &procs, full: cfg.restraint.level == "full", target: &target, prio: &live::priorities, readonly: &cfg.readonly, steer: None };
+            choke.put_back(enf, &h);
+            let undone = choke.let_go(enf, &h, why);
+            clean = if undone.is_empty() { clean + 1 } else { 0 };
+            out.extend(undone);
+            std::thread::sleep(std::time::Duration::from_millis(if choke.waits() { 1_000 } else { 100 }));
+        }
+        out
+    }
+    /// Jobs no pressure pause may touch: named in hold.exempt or on the Never touch list, with everything they start.
+    fn exempt_jobs<'a>(jobs: &HashSet<u32>, pairs: &[(u32, u32)], exe_of: &HashMap<u32, String>, names: &JobNames, never: &[String], cmd: &dyn Fn(&u32) -> Option<&'a str>) -> HashSet<u32> {
+        collectors::descendants(pairs, &jobs.iter().copied().filter(|p| exe_of.get(p).is_some_and(|e| names.exempt.has(e, cmd(p)) || never.iter().any(|x| name_matches(x, e)))).collect())
+    }
+    /// What the window and `paceline status` tell about choking.
+    fn choke_json(c: &pressure::Choke, past: &[pressure::Episode], cfg: &crate::config::Config, late: Option<f64>, now: u64) -> Value {
+        let all: Vec<pressure::Episode> = past.iter().cloned().chain(c.now_ep.clone()).collect();
+        let l = &c.det.last;
+        json!({"on": cfg.pressure.enabled && cfg.restraint.enabled, "active": c.det.active(), "now": c.now_ep, "for_game": c.for_game,
+            "today": pressure::today(&all, &crate::util::local_day_string(now)), "past": past.iter().rev().take(8).collect::<Vec<_>>(),
+            "late_ms": late.map(f64::round), "disk_queue": l.disk.as_ref().map(|d| d.queue.round()), "disk_wait_ms": l.disk.as_ref().map(|d| d.wait_ms().round()),
+            "free_mb": l.free_mb.map(f64::round), "pageins": l.pageins.map(f64::round)})
+    }
+
     fn mtime(p: &Path) -> Option<std::time::SystemTime> {
         std::fs::metadata(p).and_then(|m| m.modified()).ok()
     }
@@ -768,6 +919,13 @@ mod win {
         // the app's goal switches (data/goals.json, never config.json keys), reloaded on change
         let goals_path = crate::config::GoalsCfg::path(&cfgs.dir);
         let (mut goals, mut goals_warning) = crate::config::GoalsCfg::load_checked(&cfgs.dir, None);
+        let (q, mut pressure_warning) = crate::config::load_pressure(&cfgs.dir, None);
+        cfg.pressure = q;
+        let mut pressure_mtime = if pressure_warning.is_some() { None } else { mtime(&cfgs.path().with_file_name("pressure.json")) };
+        let mut pressure_said = None;
+        if pressure_warning.is_none() {
+            crate::config::keep_good_pressure(&cfgs.dir, &cfg.pressure);
+        }
         let mut goals_mtime = if goals_warning.is_some() { None } else { mtime(&goals_path) };
         let state_path = data.join("state.json");
         let mut st: EngineState = load_json(&state_path);
@@ -796,9 +954,11 @@ mod win {
         let hw = topo.class_name();
         let journal: Vec<Entry> = store.read_all("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
         let mut enf = Enforcer::new(WinActuator { hybrid: topo.hybrid(), ..Default::default() }, journal.iter().map(|e| e.id).max().unwrap_or(0) + 1);
-        // every journal row is written and synced as it is made (a live one before its change)
+        // every journal row is written as it is made (a live one before its change), and synced behind it (offload)
         let jdir = store.dir().to_path_buf();
-        enf.j.sink = Some(Box::new(move |e: &Entry| crate::storage::append_durable(&jdir, "journal", e.ts, e).map_err(|x| x.to_string())));
+        let mut writer = crate::offload::Writer::start();
+        let mut jfile = writer.journal(&jdir);
+        enf.j.sink = Some(Box::new(move |e: &Entry| jfile.append(e.ts, e).map_err(|x| x.to_string())));
         // the replay undoes through the same anti-cheat guard as the loop. Services
         // and known games are read first; while a kernel anti-cheat runs (or a row's process is
         // still young), the replay waits inside the loop so detected games and own jobs are in
@@ -817,6 +977,15 @@ mod win {
         let journal_window = store.window_secs("journal");
         let mut low = jobs::Low::default();
         low.seed(&journal);
+        // what a calmed program started just before a crash runs slowed and has no row: put back in the loop
+        let mut choke = pressure::Choke::default();
+        {
+            let undone: HashSet<u64> = journal.iter().filter_map(|e| e.undo_of).collect();
+            let open: Vec<Entry> = journal.iter().filter(|e| e.kind == "live" && e.feature == pressure::CALM && !undone.contains(&e.id)).cloned().collect();
+            if !open.is_empty() {
+                choke.orphans = pressure::left_slowed(&live::Rates::default().next(&live::snapshot(), 1), &open, &live::priorities);
+            }
+        }
         drop(journal);
         // replayed entries come back through drain() below; listed once there
         let mut learner = Learner::new(cfg.learner.clone(), models, now0 ^ 0x5eed_5eed);
@@ -838,7 +1007,7 @@ mod win {
         let (mut hold_ident, mut hold_cause): (HashMap<u32, u64>, String) = (HashMap::new(), String::new());
         let view: crate::web::Shared = Default::default();
         view.lock().unwrap().root = Some(root.to_path_buf());
-        // no tray here: the desktop app (ui/, PacelineApp.exe) owns the one tray icon. A Start with
+        // no tray here: the desktop app (src/app, PacelineApp.exe) owns the one tray icon. A Start with
         // Windows value from before the app is pointed at the app (startup::refresh).
         if let Err(e) = crate::startup::refresh(root) {
             store.push("events", &json!({"ts": now0, "event": "startup refresh failed", "error": e}));
@@ -856,10 +1025,10 @@ mod win {
         let mut tally = crate::engine::MeterTally::default();
         let mut ev = crate::engine::promotion_evidence(&store, &st, now0, cfg.enforce.baseline_days, &mut tally);
         let mut cmp = collectors::SessionCompare::default();
-        // the hub's bus (src/bus.rs, ui/Bus.cs): this engine is the Process plugin. Every 5 s it
+        // the hub's bus (src/bus.rs, src/app/bus.rs): this engine is the Process plugin. Every 5 s it
         // publishes game.active and load and reads everyone's signals (temps, recording.active),
         // with governor2's real log; with no hub it works alone
-        let (mut bus_at, mut bus_all, mut gov2_log, mut last_total, mut bus_cost) = (0u64, Value::Null, None::<Option<String>>, 0.0f64, crate::bus::Cost::default());
+        let (mut bus_at, mut gov2_log, mut last_total, mut bus_cost) = (0u64, None::<Option<String>>, 0.0f64, crate::bus::Cost::default());
         let mut gov2 = collectors::Gov2Seen::default();
         // governor2 runs as a PowerShell script: alive when a PowerShell command line names it
         let gov2_running = |procs: &[live::Proc]| procs.iter().filter(|p| p.exe.eq_ignore_ascii_case("powershell.exe") || p.exe.eq_ignore_ascii_case("pwsh.exe")).any(|p| live::command_line(p.pid).is_some_and(|c| c.to_ascii_lowercase().contains("governor2")));
@@ -873,6 +1042,15 @@ mod win {
         let (mut cmd_cache, mut sid_cache) = (HashMap::<u32, Option<String>>::new(), HashMap::<u32, Option<Vec<u8>>>::new());
         let mut sessions: HashMap<u32, Session> = HashMap::new();
         let mut game_judge = collectors::GameJudge::default();
+        // what chokes the PC (src/pressure.rs), what the owner feels of it, and what a memory clean does
+        let (mut gauge_now, mut gauge_ms, mut rates, feel) = (live::ChokeGauge::new(), 0u64, live::Rates::default(), crate::feel::Feel::start());
+        let mut chokes: Vec<pressure::Episode> = store.read_stored_since("chokes", (now0 / 86400) as i64 - 2).iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let mut study = crate::memory::CleanStudy::from_rows(store.read_stored("cleans").iter().filter_map(|l| serde_json::from_str(l).ok()).collect());
+        // the last quarter of an hour in the window's own 20 s steps: what has not reached the disk yet
+        let mut steps: VecDeque<Step20> = VecDeque::new();
+        let (mut low_ram, mut notice) = (crate::memory::LowRam::default(), Value::Null);
+        let (mut mem_worker, mut mem_asked) = (crate::offload::Helper::start(), None::<(crate::memory::MemReading, f64, bool)>);
+        let bus = crate::offload::Bus::start();
         let mut mem_counters = crate::memory::MemCounters::new();
         let mut mem_backoff = crate::memory::Backoff::new(&cfg.memory);
         let (mut mem_next, mut mem_saved, mut mem_last_purge, mut mem_helper, mut mem_view) = (0u64, 0u64, 0u64, false, Value::Null);
@@ -913,7 +1091,10 @@ mod win {
         // EXIT_STOPPED only to a launcher that knows it (it sets SESSION_ENV); an older launcher
         // reads any code but 0 as a crash and restarts the engine, so it gets 0
         let stopped_code = if session_env.is_some() { crate::engine::EXIT_STOPPED } else { 0 };
+        // (one that only undoes leaves a stop file to the engine after it)
+        let undo_only = std::env::var_os(crate::engine::UNDO_ENV).is_some();
         let stale_dropped = match session_env.as_deref() {
+            _ if undo_only => false,
             Some(v) => v == crate::util::SESSION_STALE_DROPPED,
             None => match launcher {
                 Some((pid, created)) => {
@@ -934,41 +1115,64 @@ mod win {
         if stale_dropped {
             store.push("events", &json!({"ts": now0, "event": "stale stop file ignored at start"}));
         }
+        let mut watch = crate::offload::Watch::start(cfgs.path(), goals_path.clone(), stop_file.clone());
+        // what this engine starts (PresentMon, curl, reg) ends with it; it ends itself when its launcher is gone
+        crate::kin::children_end_with_me();
+        let owner = launcher.and_then(|(pid, _)| crate::kin::Owner::of(pid));
+        let mut orphaned = undo_only;
+        // on trial after an update: when this version fails, an older launcher goes back to one that cannot read the rows of
+        // a calming. None is made until the version is proven (seconds after the first sample)
+        let mut unproven = updater::load_state(root).pending.is_some();
+        live::stay_awake();
         loop {
             let now = now_secs();
             // the next sample is due one interval after this one STARTED
             let sample_start = std::time::Instant::now();
-            if stop_file.exists() {
+            let mut laps = crate::offload::Laps::start();
+            let seen_files = watch.now();
+            crate::kin::engine_beat();
+            if !orphaned && owner.as_ref().is_some_and(|o| o.gone()) {
+                orphaned = true;
+                store.push("events", &json!({"ts": now, "event": "the launcher ended: everything is undone and the engine ends too"}));
+            }
+            if seen_files.stop || orphaned {
                 // the stop file stays until the undo is done and saved: a crash on the way leaves
                 // it for the engine the launcher restarts, which obeys it
                 let now = crate::engine::wait_until_undo_ready(enf.open(), &enf.act.ac, now);
                 #[cfg(feature = "probe-faults")]
                 crate::engine::probe_fault(root, "mid-undo");
                 take_young(&mut enf, &mut low, &names, &cfg.readonly, now);
-                let mut out = enf.undo_all(now, "engine stopped");
+                let mut out = calm_off(&mut choke, &mut enf, &cfg, now, "engine stopped");
+                out.extend(enf.undo_all(now, "engine stopped"));
                 out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "engine stopped"));
                 crate::engine::report_stranded(&mut store, &out, now);
                 close_frames(&mut frames, &mut store, ncpu);
                 if let Some(row) = cmp.finish(now) {
                     store.push("sessions", &row);
                 }
-                // journal rows were written durably as they were made (Enforcer::sink)
+                choke.finish(now).iter().for_each(|e| store.push("chokes", e));
+                // journal rows were written as they were made (Enforcer::sink); synced before the stop is confirmed
                 let _ = enf.drain();
+                enf.j.sink = None;
+                writer.finish();
                 let _ = store.flush(now);
                 save_json(&state_path, &st);
-                let _ = std::fs::remove_file(&stop_file);
+                if !undo_only {
+                    let _ = std::fs::remove_file(&stop_file);
+                }
                 return Ok(stopped_code);
             }
             // config hot reload (hand edits, MCP); only a backup newer than the last load = an
             // applied change on probation; any other reload ends a running probation unjudged
-            let m = mtime(&cfgs.path());
+            let m = seen_files.config;
             let mut reloaded = false;
             if m != cfg_mtime {
                 let prev = cfg_mtime;
                 cfg_mtime = m;
                 match cfgs.load() {
                     Ok(c) => {
-                        cfg = c;
+                        // (its own file, read below)
+                        cfg = crate::config::Config { pressure: cfg.pressure.clone(), ..c };
                         reloaded = true;
                         names = JobNames::new(&cfg.hold);
                         denied.clear();
@@ -985,7 +1189,25 @@ mod win {
                     Err(e) => store.push("events", &json!({"ts": now, "event": "config rejected", "errors": e})),
                 }
             }
-            let gm = mtime(&goals_path);
+            if seen_files.pressure != pressure_mtime || pressure_warning.is_some() {
+                // a bad one keeps the settings in use and is tried again next sample, like goals.json
+                let (q, w) = crate::config::load_pressure(&cfgs.dir, Some(&cfg.pressure));
+                if w.is_none() {
+                    pressure_mtime = seen_files.pressure;
+                    crate::config::keep_good_pressure(&cfgs.dir, &q);
+                    store.push("events", &json!({"ts": now, "event": "pressure settings reloaded"}));
+                    reloaded = true;
+                }
+                pressure_warning = w;
+                cfg.pressure = q;
+            }
+            if pressure_warning != pressure_said {
+                if let Some(w) = &pressure_warning {
+                    store.push("events", &json!({"ts": now, "event": "pressure settings rejected", "warning": w}));
+                }
+                pressure_said = pressure_warning.clone();
+            }
+            let gm = seen_files.goals;
             if gm != goals_mtime || goals_warning.is_some() {
                 // an unreadable goals.json keeps the goals in use and is tried again next sample
                 // (its mtime is not taken), never read as "both on"
@@ -1009,11 +1231,25 @@ mod win {
             if cfg.hold.enabled && !names.roots.is_empty() {
                 crate::actuate::not_lowered(std::process::id());
             }
-            let procs = live::processes();
+            laps.lap("settings");
+            let mono = (crate::util::awake_secs() * 1000.0) as u64;
+            look(root, &mut gauge_now, &mut gauge_ms, &mut choke, &mut study, &cfg, mono);
+            writer.slow.store(choke.det.disk_slow(&cfg.pressure), std::sync::atomic::Ordering::Relaxed);
+            let snap = live::snapshot();
+            let rated = rates.next(&snap, ncpu);
+            watch.programs(snap.iter().filter(|s| s.pid > 4).map(|s| (s.pid, s.created)));
+            let procs: Vec<live::Proc> = if snap.is_empty() { live::processes() } else { snap.iter().map(|s| live::Proc { pid: s.pid, ppid: s.ppid, exe: s.exe.clone() }).collect() };
             let exe_of: HashMap<u32, String> = procs.iter().map(|p| (p.pid, p.exe.clone())).collect();
             let pairs: Vec<(u32, u32)> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
             let wall = now_ms();
-            let use_of: HashMap<u32, live::Usage> = procs.iter().filter(|p| p.pid > 4).filter_map(|p| live::usage(p.pid).map(|u| (p.pid, u))).collect();
+            // from the same one call; a process of its own is opened only when that call failed
+            let use_of: HashMap<u32, live::Usage> = if snap.is_empty() {
+                procs.iter().filter(|p| p.pid > 4).filter_map(|p| live::usage(p.pid).map(|u| (p.pid, u))).collect()
+            } else {
+                snap.iter().filter(|s| s.pid > 4).map(|s| (s.pid, s.usage())).collect()
+            };
+            // services and protected processes are listed too now; calming and the top list keep to what may be changed
+            let hidden: HashSet<u32> = snap.iter().filter(|s| s.session == 0 || crate::safety::readonly_reason(&s.exe, &[]).is_some()).map(|s| s.pid).collect();
             // a pid Windows gave to another process since the last sample: what was known of the old one is not true of it
             for (p, u) in &use_of {
                 if born.insert(*p, u.created).is_some_and(|c| c != u.created) {
@@ -1045,7 +1281,10 @@ mod win {
                 tree.retain(|p| my_sid.is_some() && sid_cache.get(p).cloned().flatten() == my_sid);
                 tree
             };
+            laps.lap("programs");
             let per3d = collectors::sum_3d(&gpu.sample());
+            laps.lap("graphics load");
+            let gpu_pct = per3d.values().sum::<f64>().clamp(0.0, 100.0);
             // game detection with real evidence and the owner's games list (collectors::GameJudge)
             let overrides = collectors::GameOverrides { always: cfg.games.always.clone(), never: cfg.games.never.clone() };
             let running: Vec<u32> = procs.iter().map(|p| p.pid).collect();
@@ -1079,14 +1318,14 @@ mod win {
                 bus_at = now;
                 let game = game_fg.or(games.first().copied()).and_then(|g| exe_of.get(&g).cloned());
                 let (c, r) = bus_cost.sample();
-                let port = crate::bus::port(cfg.bus.port);
-                let _ = crate::bus::publish(port, "process", &json!({"game.active": game, "load": (last_total * 10.0).round() / 10.0}), c, r);
-                bus_all = crate::bus::read(port).unwrap_or(Value::Null);
+                bus.tick(crate::bus::port(cfg.bus.port), json!({"game.active": game, "load": (last_total * 10.0).round() / 10.0}), c, r);
                 // decision 2026-12-21: governor2's real log when there is one, else the copy of its rule
-                let tail = collectors::governor2_log_tail();
+                let tail = seen_files.gov2_tail.clone();
+                cmp.by_flag = tail.as_deref().is_some_and(collectors::governor2_by_flag);
                 gov2_log = tail.as_ref().and_then(|t| collectors::governor2_log_state(t));
                 gov2 = collectors::Gov2Seen::read(now, tail.as_deref(), || gov2_running(&procs));
             }
+            let bus_all = bus.all();
             // the disk and memory holds pause single jobs, so governor2 is asked at every sample while one may act
             // (on = a job pattern is set, also while no job runs: what a rule knows from then decides on the first job)
             let part_on = |on: bool| on && cfg.hold.enabled && !names.roots.is_empty();
@@ -1156,6 +1395,7 @@ mod win {
                     _ => {}
                 }
             }
+            laps.lap("games and governor2");
             let on_ac = live::on_ac();
             let sys = live::system_times();
             let total = match (sys, prev_sys) {
@@ -1169,7 +1409,7 @@ mod win {
             let mut per = Vec::new();
             let mut seen = HashMap::new();
             for p in &procs {
-                if p.pid <= 4 {
+                if p.pid <= 4 || hidden.contains(&p.pid) {
                     continue;
                 }
                 if let Some(u) = use_of.get(&p.pid) {
@@ -1200,11 +1440,15 @@ mod win {
                 ram_now = mem_counters.as_mut().and_then(|c| c.read());
                 ram_at = now;
             }
+            let late = feel.p95(10);
             let ram_pct = ram_now.filter(|m| m.total_mb > 0.0).map(|m| crate::memory::ram_pct(&m));
             store.push("samples", &json!({"ts": now, "total": total, "ac": on_ac, "fg": exe_of.get(&fg),
                 "games": games.iter().map(|g| exe_of.get(g)).collect::<Vec<_>>(),
                 "ram": ram_pct, "ram_mb": ram_now.filter(|m| m.total_mb > 0.0).map(|m| m.used_mb.round()),
+                "gpu": gpu_pct.round(), "late": late.map(f64::round), "disk_q": choke.det.last.disk.as_ref().map(|d| d.queue.round()), "wait_ms": choke.det.last.disk.as_ref().map(|d| d.wait_ms().round()),
+                "pagein": choke.det.last.pageins.map(f64::round),
                 "top": top.iter().map(|(p, c)| json!([exe_of.get(p), c])).collect::<Vec<_>>()}));
+            Step20::add(&mut steps, now, total, ram_pct, gpu_pct);
             // never claude.exe or a Claude session tree (hold_targets)
             let hold_jobs = crate::engine::hold_targets_with(cfg.hold.claude_jobs, &jobs, &job_pairs, &exe_of);
             let own_jobs = &hold_jobs;
@@ -1309,7 +1553,11 @@ mod win {
                     }
                 }
             }
-            let low_now: HashSet<u32> = enf.open().iter().filter(|e| e.feature == jobs::LOW).map(|e| e.pid).chain(low.waiting()).collect();
+            let lows: HashSet<u32> = enf.open().iter().filter(|e| e.feature == jobs::LOW).map(|e| e.pid).chain(low.waiting()).collect();
+            // slowed already, as a job or with its app (pressure::Choke): the parts below leave it alone
+            let low_now: HashSet<u32> = lows.iter().copied().chain(enf.open().iter().filter(|e| e.feature == pressure::CALM).map(|e| e.pid)).collect();
+            restr.restrained.retain(|p, _| !low_now.contains(p));
+            laps.lap("rules");
             // restraint bundle (foreground tree, games, exclusions never)
             if cfg.restraint.enabled {
                 let level = if cfg.restraint.level == "full" { Restraint::Full } else { Restraint::Light };
@@ -1370,14 +1618,13 @@ mod win {
                 enf.undo_where(now, "on battery or power switching off", |e| e.feature == "power");
             }
             // the memory rule and the busy-disk hold (src/jobs.rs) read every job process once
-            let mono = (crate::util::awake_secs() * 1000.0) as u64;
             let job_parent: HashMap<u32, u32> = job_pairs.iter().copied().collect();
             let mut job_procs: Vec<JobProc> = Vec::new();
             let mut pausable: HashSet<u32> = HashSet::new();
             if disk_on || mem_on {
                 let paused: HashSet<u32> = enf.open().iter().filter(|e| e.action == Action::Suspend).map(|e| e.pid).collect();
                 let cmd = |p: &u32| cmd_cache.get(p).and_then(|c| c.as_deref());
-                let exempt = collectors::descendants(&job_pairs, &jobs.iter().copied().filter(|p| exe_of.get(p).is_some_and(|e| names.exempt.has(e, cmd(p)) || cfg.exclusions.iter().any(|x| name_matches(x, e)))).collect());
+                let exempt = exempt_jobs(&jobs, &job_pairs, &exe_of, &names, &cfg.exclusions, &cmd);
                 for p in &jobs {
                     let (Some(u), Some(exe)) = (use_of.get(p), exe_of.get(p)) else { continue };
                     if own_jobs.contains(p) && !exempt.contains(p) {
@@ -1473,7 +1720,7 @@ mod win {
                 disk_hold.let_go();
             }
             // paused for memory already: the game hold takes such a job when that pause ends
-            let mem_paused: HashSet<u32> = enf.open().iter().filter(|e| e.feature == jobs::MEMORY).map(|e| e.pid).collect();
+            let mem_paused: HashSet<u32> = enf.open().iter().filter(|e| e.feature == jobs::MEMORY || e.feature == pressure::PAUSE).map(|e| e.pid).collect();
             // about to suspend a job, governor2's state is read at this moment (not
             // up to 5 s old), so Paceline never holds what governor2 already holds at a game start
             let about_to_suspend = hold.holding && own_jobs.iter().any(|p| !applied.contains(&(*p, "hold".to_string())));
@@ -1566,6 +1813,73 @@ mod win {
             // once, not when the game ends (the one switch-off rule, Enforcer::part_switched_off)
             if !cfg.hold.enabled && !enf.part_switched_off(now, &["hold"], "game hold switched off: jobs released").is_empty() {
                 applied.retain(|k| k.1 != "hold");
+            }
+            // the PC chokes, or a game runs (src/pressure.rs): background apps are slowed, then our own jobs wait
+            {
+                laps.lap("holds");
+                let waiting = enf.open().iter().any(|e| e.feature == pressure::PAUSE);
+                let due = choke.pause_due(&cfg.pressure, mono);
+                if (waiting || due) && !(disk_on || mem_on) {
+                    // governor2 is asked at the moment a job may be paused, never from a read some seconds old
+                    let (tail, mut alive) = (collectors::governor2_log_tail(), None);
+                    let mut runs = || *alive.get_or_insert_with(|| gov2_running(&procs));
+                    gov2 = collectors::Gov2Seen::read(now, tail.as_deref(), &mut runs);
+                    g2 = collectors::Gov2Light::read(tail.or_else(collectors::governor2_log_any_age).as_deref(), &mut runs);
+                }
+                let may_wait: HashSet<u32> = if (waiting || due) && cfg.hold.enabled && !names.roots.is_empty() && !hold.holding && !release.active() {
+                    let cmd = |p: &u32| cmd_cache.get(p).and_then(|c| c.as_deref());
+                    let exempt = exempt_jobs(&jobs, &job_pairs, &exe_of, &names, &cfg.exclusions, &cmd);
+                    own_jobs.iter().copied().filter(|p| !exempt.contains(p) && !g2.may_hold(*p)).collect()
+                } else {
+                    HashSet::new()
+                };
+                // a game that is known, in front and still loading draws nothing yet: covered from its first second
+                let mut playing = games.clone();
+                let known = |e: &str| !overrides.not_game(e) && (overrides.verdict(e) == Some(true) || crate::engine::known_game(&st.games_seen, e));
+                playing.extend(Some(fg).filter(|p| !games.contains(p) && exe_of.get(p).is_some_and(|e| known(e))));
+                let ruled = |e: &str| cfg.exclusions.iter().any(|x| name_matches(x, e)) || governor::match_rule(&cfg.rules, e).is_some_and(|r| r.exclude_restraint || r.priority.is_some() || r.io_priority.is_some() || r.cpu_set.is_some());
+                let probed = crate::engine::probe_choke(root).map(|p| p.1);
+                let only = probed.as_ref().map(|v| v["only"].as_str().unwrap_or("-").to_string());
+                if let Some(v) = &probed {
+                    playing = procs.iter().filter(|p| v["game"].as_str().is_some_and(|g| g.eq_ignore_ascii_case(&p.exe))).map(|p| p.pid).collect();
+                }
+                let late = probed.as_ref().map_or(late, |v| v["late"].as_f64());
+                let front = pressure::front_tree(fg, &rated, &fg_tree);
+                let cores = if pressure::steers(&cfg.pressure, goals.efficient_cores, &topo) { pressure::background_cores(&topo, cfg.pressure.reserve_cores) } else { None };
+                unproven = unproven && updater::load_state(root).pending.is_some();
+                let ctx = pressure::Ctx {
+                    h: pressure::Hands {
+                        now,
+                        procs: &rated,
+                        full: cfg.restraint.level == "full",
+                        target: &|p| Target { foreground_tree: front.contains(&p), ..target(p) },
+                        prio: &live::priorities,
+                        readonly: &cfg.readonly,
+                        steer: cores.as_deref(),
+                    },
+                    ms: mono,
+                    cfg: &cfg.pressure,
+                    calm_on: mode(Feature::Restraint) == Mode::Live && !unproven,
+                    front: fg,
+                    games: &playing,
+                    sound: &bus.sound(),
+                    skip: &|p| only.as_ref().is_some_and(|o| !p.exe.starts_with(o.as_str())) || recording == Some(p.pid) || lows.contains(&p.pid) || ruled(&p.exe) || cfg.readonly.iter().any(|x| name_matches(x, &p.exe)),
+                    jobs: &may_wait,
+                    gov2: gov2.holds() || g2.releasing,
+                    late_ms: late,
+                };
+                choke.tick(&mut enf, &ctx);
+                for e in choke.ended.drain(..) {
+                    store.push("chokes", &e);
+                    chokes.push(e);
+                }
+                chokes.retain(|e| e.ts + 2 * 86_400 >= now);
+                let game = playing.first().and_then(|g| exe_of.get(g)).map(String::as_str);
+                if let Some(n) = low_ram.tick(cfg.pressure.low_ram_note, game, choke.det.last.free_mb, choke.det.last.total_mb, now, || pressure::memory_holders(&rated, 3)) {
+                    store.push("events", &json!({"ts": now, "event": "little free RAM at a game's start", "note": n}));
+                    notice = n;
+                }
+                laps.lap("calming");
             }
             // while RecBox records it goes first (above normal); undone when the recording stops
             match recording {
@@ -1859,7 +2173,9 @@ mod win {
                 if restart_into_update {
                     let now = crate::engine::wait_until_undo_ready(enf.open(), &enf.act.ac, now);
                     take_young(&mut enf, &mut low, &names, &cfg.readonly, now);
-                    let mut out = enf.undo_all(now, "restarting into the new version");
+                    let mut out = calm_off(&mut choke, &mut enf, &cfg, now, "restarting into the new version");
+                    out.extend(enf.undo_all(now, "restarting into the new version"));
+                    choke.finish(now).iter().for_each(|e| store.push("chokes", e));
                     out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "restarting into the new version"));
                     crate::engine::report_stranded(&mut store, &out, now);
                     close_frames(&mut frames, &mut store, ncpu);
@@ -1867,6 +2183,8 @@ mod win {
                         store.push("sessions", &row);
                     }
                     let _ = enf.drain();
+                    enf.j.sink = None;
+                    writer.finish();
                     let _ = store.flush(now);
                     save_json(&state_path, &st);
                     save_json(&learner_path, &learner.state);
@@ -1922,7 +2240,7 @@ mod win {
                         (n.to_string(), json!(if off { "off" } else if mode(*f) == Mode::Live { "live" } else { "shadow" }))
                     })
                     // the jobs' parts, off without a job pattern
-                    .chain([(jobs::LOW, low_on), (jobs::DISK, disk_on), (jobs::MEMORY, mem_on)].map(|(n, on)| (n.to_string(), json!(if on { "live" } else { "off" }))))
+                    .chain([(pressure::CALM, cfg.pressure.enabled && cfg.restraint.enabled), (jobs::LOW, low_on), (jobs::DISK, disk_on), (jobs::MEMORY, mem_on), (pressure::PAUSE, part_on(cfg.pressure.enabled && cfg.pressure.pause))].map(|(n, on)| (n.to_string(), json!(if on { "live" } else { "off" }))))
                     .collect();
                 v.status = json!({"version": env!("CARGO_PKG_VERSION"), "modes": modes, "cpu_pct_1m": last_meter["cpu_pct_1m"], "ram_mb": last_meter["ram_mb"],
                     "over_budget": over_budget, "game": game_fg.and_then(|g| exe_of.get(&g)), "foreground": exe_of.get(&fg),
@@ -1930,40 +2248,54 @@ mod win {
                     "recording": recording.is_some(), "temp_cpu": temp_cpu, "bus": !bus_all.is_null(),
                     "promotion": crate::engine::promotion_json(&cfg, &ev), "could_not_undo": no_undo, "game_session": cmp.running(now),
                     "kernel_anti_cheat": ac_running, "games": ours, "memory": mem_view, "cpu_total": total, "on_ac": on_ac, "ts": now,
-                    "ram": ram_now.and_then(|m| crate::memory::ram_json(&m, ram_at)),
+                    "ram": ram_now.and_then(|m| crate::memory::ram_json(&m, ram_at)), "gpu": gpu_pct.round(), "notice": notice,
+                    "steps": steps.iter().map(Step20::json).collect::<Vec<_>>(),
+                    "choke": choke_json(&choke, &chokes, &cfg, late, now),
+                    "cleaner": if cfg.memory.enabled && mem_helper { json!({"on": cfg.pressure.measure_cleaner, "measuring": cfg.pressure.measure_cleaner && ram_now.is_some_and(|m| crate::memory::ram_pct(&m) >= crate::memory::CROWDED_PCT), "result": study.result()}) } else { Value::Null },
                     "goals_warning": goals_warning, "hold_state": {"holding": hold.holding, "governor2_holds": gov2.holds() || g2.releasing, "jobs": jobs.len(), "targets": own_jobs.len(), "cause": if hold.holding { Some(&hold_cause) } else { None },
-                        "paused": jobs::paused(enf.open()), "low_priority": low_now.len(), "governor2_runs": g2.running, "disk_ms": disk_now.map(|d| (d.ms * 10.0).round() / 10.0), "disk_queue": disk_now.map(|d| d.queue), "free_ram_mb": free_now.map(|f| f.round())},
+                        "paused": jobs::paused(enf.open()), "low_priority": lows.len(), "governor2_runs": g2.running, "disk_ms": disk_now.map(|d| (d.ms * 10.0).round() / 10.0), "disk_queue": disk_now.map(|d| d.queue), "free_ram_mb": free_now.map(|f| f.round())},
                     // whose engine this is: the app tells its own from one of another folder on the same port
                     "root": root.to_string_lossy(), "pid": std::process::id()});
+                v.status["pressure_warning"] = json!(pressure_warning);
                 v.recent = recent.iter().cloned().collect();
-                v.push_history(json!({"ts": now, "cpu": total, "self": last_meter["cpu_pct_1m"], "ram": last_meter["ram_mb"], "mem": ram_pct, "game": !games.is_empty(), "awake": crate::util::awake_secs()}));
+                v.push_history(json!({"ts": now, "cpu": total, "self": last_meter["cpu_pct_1m"], "ram": last_meter["ram_mb"], "mem": ram_pct, "gpu": gpu_pct.round(), "game": !games.is_empty(), "awake": crate::util::awake_secs()}));
             }
             // the Memory plugin (src/memory.rs): the standby list cleaner's rule, through the admin helper
-            if cfg.memory.enabled && now >= mem_next {
+            laps.lap("learning and updates");
+            if cfg.memory.enabled && now >= mem_next && !mem_worker.waiting {
                 let t0 = std::time::Instant::now();
                 let reading = mem_counters.as_mut().and_then(|c| c.read());
                 if reading.is_some() {
                     (ram_now, ram_at) = (reading, now);
                 }
-                let helper = crate::memory::helper_call("GET", "/status");
-                mem_helper = helper.is_some();
                 let want = reading.is_some_and(|m| crate::memory::should_purge(&cfg.memory, &m, mem_last_purge, now));
-                // the check's own time (the purge runs in the helper, not here)
-                let busy_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let mut status = helper;
-                if want && mem_helper && !purge_paused {
-                    status = crate::memory::helper_call("POST", "/purge?why=auto").or(status);
+                // the measurement: one in ten is left out while RAM is nearly full, and written down
+                let dice = crate::util::random_bytes::<1>()[0] as f64 / 256.0;
+                let out = want && mem_helper && !purge_paused && reading.is_some_and(|m| crate::memory::CleanStudy::leave_out(cfg.pressure.measure_cleaner, &m, dice));
+                if out {
                     mem_last_purge = now;
+                    study.begin(now, mono, true, &reading.unwrap_or_default());
+                    store.push("events", &json!({"ts": now, "event": "memory clean left out for the measurement"}));
                 }
-                mem_next = now + mem_backoff.note(&cfg.memory, busy_ms);
-                let m = reading.unwrap_or_default();
+                mem_worker.ask(want && !purge_paused && !out);
+                mem_asked = Some((reading.unwrap_or_default(), t0.elapsed().as_secs_f64() * 1000.0, want));
+            }
+            if let Some((a, (m, read_ms, want))) = mem_worker.answer().and_then(|a| mem_asked.take().map(|q| (a, q))) {
+                mem_helper = a.helper.is_some();
+                if a.cleaned {
+                    mem_last_purge = now;
+                    study.begin(now, mono, false, &m);
+                }
+                // as before: the check's own time and the helper's answer, not the clean
+                mem_next = now + mem_backoff.note(&cfg.memory, read_ms + a.asked_ms);
+                let status = a.helper;
                 mem_view = json!({"ts": now, "helper": mem_helper, "standby_mb": m.standby_mb.round(), "free_mb": m.free_mb.round(), "total_mb": m.total_mb.round(), "used_mb": m.used_mb.round(),
                     "threshold_mb": crate::memory::free_threshold(&cfg.memory, m.total_mb).round(), "standby_min_mb": cfg.memory.standby_min_mb,
                     "poll_secs": mem_backoff.poll_secs, "cost_pct": (mem_backoff.cost_pct * 1000.0).round() / 1000.0, "budget_pct": cfg.memory.cpu_budget_pct,
                     "paused_by_learner": purge_paused, "helper_status": status});
                 if want || now >= mem_saved + 60 {
                     mem_saved = now;
-                    let _ = write_atomic(&data.join("memory.json"), &mem_view.to_string());
+                    writer.replace(data.join("memory.json"), mem_view.to_string());
                 }
             } else if !cfg.memory.enabled && !mem_view["enabled_off"].as_bool().unwrap_or(false) {
                 mem_view = json!({"ts": now, "enabled_off": true});
@@ -1971,11 +2303,18 @@ mod win {
             }
             // samples reach the disk during a game too (every 120 s, the lighter
             // rate); the purge and the evidence re-read wait for the game to end
+            for r in study.fresh.drain(..) {
+                store.push("cleans", &r);
+            }
+            for (step, ms) in std::mem::take(&mut laps.slow) {
+                store.push("events", &json!({"ts": now, "event": "a slow step held up the samples", "step": step, "ms": ms}));
+            }
             let plan = store.flush_plan(now, !games.is_empty());
-            if plan == crate::storage::FlushPlan::FlushOnly {
-                let _ = store.flush(now);
+            // the bulk store goes to the writer thread; what must read the disk here waits until it answers again
+            if plan == crate::storage::FlushPlan::FlushOnly || plan == crate::storage::FlushPlan::FlushAndPurge && (choke.busy() || choke.det.disk_slow(&cfg.pressure)) {
+                writer.append(store.take(now));
             } else if plan == crate::storage::FlushPlan::FlushAndPurge {
-                let _ = store.flush(now);
+                writer.append(store.take(now));
                 store.purge(now);
                 // the could-not-undo list follows the journal's window too
                 no_undo.retain(|r| r["ts"].as_f64().map_or(true, |t| t >= now.saturating_sub(journal_window) as f64));
@@ -1987,7 +2326,25 @@ mod win {
                 healthy = true;
                 let _ = write_atomic(&updater::health_path(root, env!("CARGO_PKG_VERSION")), &now.to_string());
             }
-            std::thread::sleep(crate::selfmeter::sleep_after(interval_secs(over_budget, game_fg.is_some()), sample_start.elapsed()));
+            laps.lap("store");
+            for (step, ms) in laps.slow.drain(..) {
+                store.push("events", &json!({"ts": now, "event": "a slow step held up the samples", "step": step, "ms": ms}));
+            }
+            // between two samples the choke readings are taken every second, and one that starts pressure ends the wait
+            let secs = interval_secs(over_budget, game_fg.is_some()).min(if choke.busy() { 2 } else { u64::MAX });
+            loop {
+                let rest = crate::selfmeter::sleep_after(secs, sample_start.elapsed());
+                crate::kin::engine_beat();
+                std::thread::sleep(rest.min(std::time::Duration::from_secs(1)));
+                if rest <= std::time::Duration::from_secs(1) {
+                    break;
+                }
+                let before = choke.det.active();
+                look(root, &mut gauge_now, &mut gauge_ms, &mut choke, &mut study, &cfg, (crate::util::awake_secs() * 1000.0) as u64);
+                if choke.det.active() != before {
+                    break;
+                }
+            }
         }
     }
 }
@@ -2611,6 +2968,14 @@ mod tests {
     }
     /// replay of a journal row with no `created` logs it LOUDLY: a durable event
     /// (on disk before any flush) naming the exe and the manual fix.
+    /// Going back undoes first only when a change is still in place: a closed one asks for nothing.
+    #[test]
+    fn a_change_is_left_open_until_a_row_closes_it() {
+        let row = |id: u64, kind: &str, of: Option<u64>| -> crate::shadow::Entry { serde_json::from_value(serde_json::json!({"id": id, "ts": 1, "kind": kind, "feature": "calm", "pid": 5, "exe": "a.exe", "action": {"restrain": "calm"}, "reason": "r", "before": "0x20,2", "undo_of": of})).unwrap() };
+        assert!(!left_open(&[]) && !left_open(&[row(1, "shadow", None)]));
+        assert!(left_open(&[row(1, "live", None)]) && left_open(&[row(1, "live", None), row(2, "live", None), row(3, "undo", Some(1))]));
+        assert!(!left_open(&[row(1, "live", None), row(2, "undo", Some(1))]));
+    }
     #[test]
     fn unrestorable_row_is_logged_loudly_on_disk() {
         use crate::actuate::FakeActuator;

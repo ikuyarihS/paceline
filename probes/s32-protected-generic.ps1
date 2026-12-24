@@ -1,5 +1,5 @@
 # Probe: a protected process is told as protected because Windows says so, not because its name is on a
-# list. Was: a name list only (ui/ProcSampler.cs ProtectedNames), so lsass.exe running as a protected process (LSA
+# list. Was: a name list only (src/app/window/procs.rs PROTECTED), so lsass.exe running as a protected process (LSA
 # protection: RunAsPPL=2, Wininit event 12 "started as a protected process with level: 4") and SecurityHealthService.exe
 # (a protected service) were told "the program runs as administrator or as another user".
 # Runs PacelineApp.exe --sample-procs (the CPU list's own sampler) on this PC and checks each row Windows denied a look at
@@ -10,18 +10,10 @@
 # row 3: every exe running once that hosts only services `sc.exe qprotection` calls NONE (and is not lsass.exe or on the
 #        fallback list) keeps "administrator or as another user": the generic answer adds no false protected row.
 # Exit 0 = pass, 1 = fail, 2 = unmeasured (the app did not build or run, or this PC gives no case for a row).
-# -Exe: a built PacelineApp.exe; else the app in -Src (default: this repo's ui) is built with its output under -Out
-# (keep it off E: and D:). Fails on 4f349ff (rows 1 and 2), passes after.
-param([string]$Exe = '', [string]$Src = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }))
+# -Exe: a built PacelineApp.exe; else the one in PACELINE_BIN (cargo build --release).
+param([string]$Exe = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }))
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $Src) { $Src = Join-Path $repo 'ui' }
-if (-not $Exe) {
-    if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) { "unmeasured: dotnet missing"; exit 2 }
-    $art = Join-Path $Out 's32-app'
-    & dotnet build $Src -c Release -v q -nologo --artifacts-path $art | Out-Null
-    if ($LASTEXITCODE -ne 0) { "unmeasured: the app did not build"; exit 2 }
-    $Exe = Join-Path $art 'bin\PacelineApp\release\PacelineApp.exe'
-}
+if (-not $Exe) { $Exe = Join-Path $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }) 'PacelineApp.exe' }
 if (-not (Test-Path $Exe)) { "unmeasured: no $Exe"; exit 2 }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $json = Join-Path $Out 's32-procs.json'
@@ -31,8 +23,8 @@ if ($p.ExitCode -ne 0 -or -not (Test-Path $json)) { "unmeasured: --sample-procs 
 $groups = @((Get-Content $json -Raw | ConvertFrom-Json).groups)
 $prot = 'a protected Windows process'; $admin = 'administrator or as another user'
 # the fallback name list as the app source has it (row 2 needs a case off it, row 3 skips it)
-$srcText = Get-Content (Join-Path $Src 'ProcSampler.cs') -Raw
-$m = [regex]::Match($srcText, 'ProtectedNames\s*=\s*new\([^)]*\)\s*\{([^}]*)\}')
+$srcText = Get-Content (Join-Path $repo 'src\app\window\procs.rs') -Raw
+$m = [regex]::Match($srcText, 'PROTECTED: \[&str; \d+\] = \[([^\]]*)\]')
 $listed = @([regex]::Matches($m.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
 $fail = New-Object System.Collections.Generic.List[string]
 function Test-Row([bool]$ok, [string]$what) { if ($ok) { "ok   $what" } else { "FAIL $what"; $fail.Add($what) } }

@@ -35,9 +35,9 @@ namespace PacelineApp
         async Task GamesTick(bool force = false)
         {
             if (headless) gamesData = renderGames;
-            else if (force || !gamesReading && IsVisible && WindowState != WindowState.Minimized && (DateTime.UtcNow - gamesReadAt).TotalSeconds >= 5)
+            else if (force || !gamesReading && IsVisible && WindowState != WindowState.Minimized && (DateTime.UtcNow - gamesReadAt).TotalSeconds >= (SettingsStamp() != gamesOf ? 1 : 30))
             {
-                gamesReading = true;
+                gamesReading = true; gamesOf = SettingsStamp();
                 try { var r = await Task.Run(() => Rules.Run("games", "--json")); if (r.Ok) gamesData = JsonNode.Parse(r.Out) as JsonObject; }
                 catch { }
                 finally { gamesReading = false; gamesReadAt = DateTime.UtcNow; }

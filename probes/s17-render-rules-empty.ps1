@@ -5,8 +5,8 @@
 # Renders headless (the app's --render mode never shows a window). Exit 0 pass, 1 fail, 2 unmeasured (no app build).
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
-$app = Join-Path $repo 'ui\bin\Release\net11.0-windows\PacelineApp.exe'
-if (-not (Test-Path $app)) { "unmeasured: build the app first (dotnet build ui -c Release)"; exit 2 }
+$app = Join-Path $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }) 'PacelineApp.exe'
+if (-not (Test-Path $app)) { "unmeasured: build the app first (cargo build --release)"; exit 2 }
 $work = if ($env:PROBE_WORK) { $env:PROBE_WORK } else { [IO.Path]::GetTempPath() }
 $out = Join-Path $work ("s17-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force $out | Out-Null

@@ -2,7 +2,7 @@
 //! (samples, meter, events) are batched in RAM and flushed every 60 s, every 120 s while a game
 //! runs (samples keep flowing during a game, at a lighter rate; the chart shows
 //! the game session); RAM buffer capped (oldest bulk samples dropped first). The undo journal is NOT
-//! batched: `append_durable` writes and syncs each row at once, game or not, before the change
+//! batched: `offload::JournalFile` writes each row at once, game or not, before the change
 //! it records is applied. Purge (`purge`, also run as `rotate`) keeps each kind for its own
 //! window (`WINDOWS`, never longer than `keep_days`), record by record, in RAM and on disk, plus
 //! a total size cap. Every write and the purge take one lock (`STORE_LOCK`), so a record appended
@@ -31,7 +31,7 @@ pub const TRIM_SECS: u64 = 8 * 3600;
 /// How long each kind of record is kept, in days (capped by the store's `keep_days`). The app
 /// reads 7 days of charts and timelines; the learner's health report reads 7 days of meter rows;
 /// the Games view reads when a game was last seen.
-pub const WINDOWS: &[(&str, u32)] = &[("samples", 30), ("meter", 14), ("presentmon", 7), ("events", 30), ("journal", 30), ("sessions", 90), ("stats-outbox", 30)];
+pub const WINDOWS: &[(&str, u32)] = &[("samples", 30), ("meter", 14), ("presentmon", 7), ("events", 30), ("journal", 30), ("sessions", 90), ("stats-outbox", 30), ("chokes", 90), ("cleans", 30)];
 
 /// One lock for every store write and the purge (gate note: "journal kept fully in memory";
 /// a purge rewrites the boundary day's file, and an append in between must not be lost).
@@ -112,7 +112,7 @@ impl Store {
     /// Bulk data only: every 60 s, every 120 s while a game runs (an earlier
     /// "no flush while a game holds the GPU" kept a whole 79-minute session off disk, so the
     /// chart and every reader saw samples stop at the game's start). Journal rows never wait
-    /// for this: see `append_durable`.
+    /// for this: see `offload::JournalFile`.
     pub fn due(&self, now: u64, gaming: bool) -> bool {
         self.buf_bytes > 0 && now >= self.last_flush + if gaming { FLUSH_GAME_SECS } else { FLUSH_SECS }
     }
@@ -125,11 +125,10 @@ impl Store {
             (true, false) => FlushPlan::FlushAndPurge,
         }
     }
-    pub fn flush(&mut self, now: u64) -> std::io::Result<usize> {
-        let _g = store_lock();
-        fs::create_dir_all(&self.dir)?;
+    /// Everything buffered as (file, text), for a thread that may wait for the disk (offload::Writer).
+    pub fn take(&mut self, now: u64) -> Vec<(PathBuf, String)> {
         let day = crate::util::day_string(now);
-        let mut written = 0;
+        let mut out = vec![];
         for (kind, lines) in self.buf.iter_mut() {
             if lines.is_empty() {
                 continue;
@@ -139,14 +138,15 @@ impl Store {
                 s.push_str(&l);
                 s.push('\n');
             }
-            let p = self.dir.join(format!("{kind}-{day}.jsonl"));
-            let mut f = fs::OpenOptions::new().create(true).append(true).open(p)?;
-            f.write_all(s.as_bytes())?;
-            written += s.len();
+            out.push((self.dir.join(format!("{kind}-{day}.jsonl")), s));
         }
         self.buf_bytes = 0;
         self.last_flush = now;
-        Ok(written)
+        out
+    }
+    pub fn flush(&mut self, now: u64) -> std::io::Result<usize> {
+        fs::create_dir_all(&self.dir)?;
+        append_all(&self.take(now))
     }
     /// (day number, path, size) of every store file.
     pub fn files(&self) -> Vec<(i64, PathBuf, u64)> {
@@ -347,8 +347,23 @@ impl Store {
     }
 }
 
+/// Appends each text to its file.
+pub fn append_all(files: &[(PathBuf, String)]) -> std::io::Result<usize> {
+    let _g = store_lock();
+    let mut written = 0;
+    for (p, s) in files {
+        if let Some(d) = p.parent() {
+            fs::create_dir_all(d)?;
+        }
+        fs::OpenOptions::new().create(true).append(true).open(p)?.write_all(s.as_bytes())?;
+        written += s.len();
+    }
+    Ok(written)
+}
+
 /// One record appended to `<kind>-<day of ts>.jsonl` and synced to disk before this returns.
-/// The engine's undo journal goes through here, never through the batched buffer.
+/// For a row that must outlast a power cut and may wait for the disk; the undo journal has its own way
+/// (offload::JournalFile), never the batched buffer.
 pub fn append_durable<T: Serialize>(dir: &Path, kind: &str, ts: u64, rec: &T) -> std::io::Result<()> {
     let _g = store_lock();
     fs::create_dir_all(dir)?;

@@ -1,5 +1,5 @@
 # Probe: the Paceline on/off switch. PacelineApp.exe --switch
-# on|off runs the same code as the header switch and the tray item (PacelineSwitch.cs).
+# on|off runs the same code as the header switch and the tray item (src/app/switch.rs).
 # A scratch install (the release engine and the built app in their own root, own view and bus ports, own mutex names via
 # PACELINE_INSTANCE): every acting part is off except one app rule, on the probe's own copy of ping.exe (lower priority).
 # No real HKCU edit (Start with Windows off in app.json, PACELINE_RUN_KEY points at a scratch key), no suspend.
@@ -17,15 +17,15 @@ param(
   [int]$Port = 47652
 )
 $ErrorActionPreference = 'Stop'
-if (-not $App) { $App = Join-Path (Split-Path $PSScriptRoot -Parent) 'ui\bin\Release\net11.0-windows' }
+if (-not $App) { $App = $Bin }
 $fail = New-Object System.Collections.Generic.List[string]
 function Test-Row([bool]$ok, [string]$what) { if ($ok) { "ok   $what" } else { "FAIL $what"; $fail.Add($what) } }
 if (-not (Test-Path "$Bin\paceline-engine.exe")) { "unmeasured: no engine at $Bin"; exit 2 }
-if (-not (Test-Path "$App\PacelineApp.exe")) { "unmeasured: no built app at $App (dotnet build ui -c Release)"; exit 2 }
+if (-not (Test-Path "$App\PacelineApp.exe")) { "unmeasured: no built app at $App (cargo build --release)"; exit 2 }
 $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $R = Join-Path $Scratch "s11-$id"; $P = Join-Path $Scratch "s11-$id-proc"
 New-Item -ItemType Directory -Force "$R\data\store", $P | Out-Null
-Copy-Item "$App\*" $R -Recurse
+Copy-Item "$App\PacelineApp*" $R
 Copy-Item "$Bin\paceline.exe", "$Bin\paceline-engine.exe" $R
 Copy-Item "$env:SystemRoot\System32\PING.EXE" "$P\plswprobe.exe"
 "{`"view`":{`"port`":$Port},`"bus`":{`"port`":$($Port + 50)},`"rules`":[{`"name`":`"plswprobe.exe`",`"priority`":`"below_normal`"}],`"restraint`":{`"enabled`":false},`"power`":{`"enabled`":false},`"hold`":{`"enabled`":false},`"learner`":{`"enabled`":false},`"update`":{`"auto`":false},`"collective`":{`"download_packs`":false}}" | Set-Content -Encoding ascii "$R\data\config.json"

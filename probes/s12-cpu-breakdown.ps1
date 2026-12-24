@@ -1,6 +1,6 @@
 # Probe: what uses the CPU (the top processes, where they come from, their priority and cores).
 # PacelineApp.exe --sample-procs <file> --secs N writes the busy card's numbers as
-# JSON (ProcSampler.cs); this probe checks them against Windows' own counters, Task Manager's math.
+# JSON (src/app/window/procs.rs); this probe checks them against Windows' own counters, Task Manager's math.
 #   total     the machine's busy share agrees with 100 - \Processor(_Total)\% Idle Time over the same window
 #             (within 10 points, best of 3: the two windows are not the same instant)
 #   adds-up   the exe groups plus the "short-lived and ended" share add up to the total, in cores
@@ -15,10 +15,10 @@ param(
   [string]$Scratch = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' })
 )
 $ErrorActionPreference = 'Stop'
-if (-not $App) { $App = Join-Path (Split-Path $PSScriptRoot -Parent) 'ui\bin\Release\net11.0-windows' }
+if (-not $App) { $App = $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }) }
 $fail = New-Object System.Collections.Generic.List[string]
 function Test-Row([bool]$ok, [string]$what) { if ($ok) { "ok   $what" } else { "FAIL $what"; $fail.Add($what) } }
-if (-not (Test-Path "$App\PacelineApp.exe")) { "unmeasured: no built app at $App (dotnet build ui -c Release)"; exit 2 }
+if (-not (Test-Path "$App\PacelineApp.exe")) { "unmeasured: no built app at $App (cargo build --release)"; exit 2 }
 $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $D = Join-Path $Scratch "s12-$id"
 New-Item -ItemType Directory -Force $D | Out-Null

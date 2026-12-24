@@ -100,6 +100,8 @@ pub enum Restraint {
     Light,
     /// Idle + very low I/O + low memory priority + EcoQoS on hybrid CPUs.
     Full,
+    /// Light, and low memory priority too (EcoQoS on hybrid CPUs): what a choke calms (pressure::Choke).
+    Calm,
 }
 
 /// Every change the engine can make. No rule and no hold ends a process; `End` is the memory rule's one case
@@ -273,6 +275,28 @@ pub fn ac_guard(path: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// `ac_guard` answers read ahead by the engine's reader thread. The check lists two folders per program, and on a stuck
+/// disk each of those reads can take seconds, just when many programs are to be slowed.
+static AHEAD: std::sync::Mutex<Option<std::collections::HashMap<String, (Option<String>, std::time::Instant)>>> = std::sync::Mutex::new(None);
+/// An answer read ahead is used this long; the reader renews it well before (engine, REREAD_SECS).
+const AHEAD_SECS: u64 = 900;
+/// Reads the answer for `path` now and keeps it. A program in a game folder is never kept: it is checked at every write.
+pub fn ac_guard_ahead(path: &str) {
+    if game_library(path).is_some() {
+        return;
+    }
+    let v = (ac_guard(path), std::time::Instant::now());
+    let mut g = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    m.retain(|_, x| x.1.elapsed().as_secs() < AHEAD_SECS);
+    m.insert(path.to_ascii_lowercase(), v);
+}
+/// `ac_guard`, from the answer read ahead when there is a fresh one.
+pub fn ac_guard_now(path: &str) -> Option<String> {
+    let known = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&path.to_ascii_lowercase()).filter(|x| x.1.elapsed().as_secs() < AHEAD_SECS).map(|x| x.0.clone()));
+    known.unwrap_or_else(|| ac_guard(path))
 }
 
 pub fn readonly_reason(exe: &str, extra: &[String]) -> Option<String> {

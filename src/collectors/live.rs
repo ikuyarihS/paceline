@@ -1,7 +1,7 @@
 //! Live Windows readers. Query-only rights (PROCESS_QUERY_LIMITED_INFORMATION) everywhere here.
 use super::{filetime, parse_cpu_sets, wide_to_string, CpuSet};
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -119,10 +119,31 @@ pub fn system_times() -> Option<(u64, u64)> {
 
 pub fn foreground_pid() -> u32 {
     unsafe {
-        let w = GetForegroundWindow();
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(w, &mut pid);
-        pid
+        window_app(GetForegroundWindow())
+    }
+}
+
+/// The process of the app a window shows. The frame of a Microsoft Store app belongs to ApplicationFrameHost.exe; the app
+/// itself owns the core window inside it.
+fn window_app(w: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(app_window(w), &mut pid) };
+    pid
+}
+/// The app's own window in the frame of a Store app; any other window, and a frame that is still empty, is itself.
+fn app_window(w: HWND) -> HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW};
+    let class: Vec<u16> = "Windows.UI.Core.CoreWindow".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(w, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&buf[..n]) == "ApplicationFrameWindow" {
+            let core = FindWindowExW(w, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
+            if !core.is_null() {
+                return core;
+            }
+        }
+        w
     }
 }
 
@@ -229,7 +250,7 @@ pub fn query_check(pid: u32) -> Result<String, String> {
         CloseHandle(h);
         id.ok_or_else(|| format!("pid {pid}: identity unreadable"))?.0
     };
-    match crate::safety::ac_guard(&path) {
+    match crate::safety::ac_guard_now(&path) {
         Some(why) => Err(why),
         None => Ok(path),
     }
@@ -417,6 +438,343 @@ pub fn logical_cpus() -> u32 {
     std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1)
 }
 
+/// One process as the kernel lists it.
+#[derive(Clone, Debug, Default)]
+pub struct Snap {
+    pub pid: u32,
+    pub ppid: u32,
+    pub created: u64,
+    pub session: u32,
+    pub exe: String,
+    pub cpu_100ns: u64,
+    pub bytes: u64,
+    pub ops: u64,
+    /// pages read back from disk (hard faults), in no I/O counter of the process
+    pub faults: u32,
+    /// RAM only this process uses, now
+    pub private_ws: u64,
+    pub working_set: u64,
+    pub write_bytes: u64,
+    /// read, write and other operations so far
+    pub all_ops: u64,
+    /// its commit charge
+    pub private: u64,
+}
+impl Snap {
+    /// The same figures `usage` reads by opening the process.
+    pub fn usage(&self) -> Usage {
+        Usage { cpu_100ns: self.cpu_100ns, working_set: self.working_set, write_bytes: self.write_bytes, created: self.created, io_ops: self.all_ops, private: self.private }
+    }
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+}
+
+/// Every process with its CPU, disk, page-in and memory counters in ONE call (SystemProcessInformation): nothing is
+/// opened, so it costs little with hundreds of processes and never waits for a disk. Empty when Windows refuses.
+pub fn snapshot() -> Vec<Snap> {
+    let mut out = Vec::new();
+    let mut buf: Vec<u64> = vec![0; 96 * 1024];
+    let mut need = 0u32;
+    let mut st = -1;
+    for _ in 0..4 {
+        st = unsafe { NtQuerySystemInformation(5, buf.as_mut_ptr() as *mut c_void, (buf.len() * 8) as u32, &mut need) };
+        if st as u32 != 0xC000_0004 {
+            break;
+        }
+        buf = vec![0; (need as usize + 65_536) / 8];
+    }
+    if st < 0 {
+        return out;
+    }
+    let base = buf.as_ptr() as *const u8;
+    let end = buf.len() * 8;
+    let mut off = 0usize;
+    while off + 256 <= end {
+        // offsets of SYSTEM_PROCESS_INFORMATION, 64 bit
+        let u64_at = |o: usize| unsafe { (base.add(off + o) as *const u64).read_unaligned() };
+        let u32_at = |o: usize| unsafe { (base.add(off + o) as *const u32).read_unaligned() };
+        let (len, name) = (u32_at(56) as usize & 0xFFFF, u64_at(64) as usize);
+        let inside = name >= base as usize && name + len <= base as usize + end;
+        let exe = if inside && len > 0 { unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(name as *const u16, len / 2)) } } else { String::new() };
+        out.push(Snap {
+            pid: u64_at(80) as u32,
+            ppid: u64_at(88) as u32,
+            created: u64_at(32),
+            session: u32_at(100),
+            exe,
+            cpu_100ns: u64_at(40) + u64_at(48),
+            bytes: u64_at(232) + u64_at(240),
+            ops: u64_at(208) + u64_at(216),
+            faults: u32_at(16),
+            private_ws: u64_at(8),
+            working_set: u64_at(144),
+            write_bytes: u64_at(240),
+            all_ops: u64_at(208) + u64_at(216) + u64_at(224),
+            private: u64_at(184),
+        });
+        match u32_at(0) as usize {
+            0 => break,
+            n => off += n,
+        }
+    }
+    out
+}
+
+/// Turns two snapshots into what each process used per second in between.
+#[derive(Default)]
+pub struct Rates {
+    prev: std::collections::HashMap<(u32, u64), (u64, u64, u64, u32)>,
+    at: Option<std::time::Instant>,
+}
+impl Rates {
+    pub fn next(&mut self, snap: &[Snap], ncpu: u32) -> Vec<crate::pressure::P> {
+        let secs = self.at.replace(std::time::Instant::now()).map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let per = |d: f64| if secs > 0.05 { d / secs } else { 0.0 };
+        let v = snap
+            .iter()
+            .map(|s| {
+                // a process first seen now used all of it since the last look; at the first look nothing is known
+                let new = if secs > 0.0 { (0, 0, 0, 0) } else { (s.cpu_100ns, s.bytes, s.ops, s.faults) };
+                let o = self.prev.get(&(s.pid, s.created)).copied().unwrap_or(new);
+                crate::pressure::P {
+                    pid: s.pid,
+                    ppid: s.ppid,
+                    created: s.created,
+                    session: s.session,
+                    exe: s.exe.clone(),
+                    cpu: if s.pid == 0 { 0.0 } else { (per(s.cpu_100ns.saturating_sub(o.0) as f64) / 1e7 / ncpu.max(1) as f64 * 100.0).min(100.0) },
+                    bytes: per(s.bytes.saturating_sub(o.1) as f64),
+                    ops: per(s.ops.saturating_sub(o.2) as f64),
+                    faults: per(s.faults.saturating_sub(o.3) as f64),
+                    mem_mb: s.private_ws as f64 / 1_048_576.0,
+                }
+            })
+            .collect();
+        self.prev = snap.iter().map(|s| ((s.pid, s.created), (s.cpu_100ns, s.bytes, s.ops, s.faults))).collect();
+        v
+    }
+}
+
+/// The readings the choke triggers use, cheap enough for every second: CPU, the busiest fixed disk, free RAM and
+/// pages read back from disk. Counters live in the kernel, so reading them never waits for the disk.
+pub struct ChokeGauge {
+    q: *mut c_void,
+    c: [*mut c_void; 5],
+    ok: bool,
+    prev: Option<(u64, u64)>,
+    last: Option<std::time::Instant>,
+}
+impl ChokeGauge {
+    pub fn new() -> ChokeGauge {
+        let paths = ["\\PhysicalDisk(*)\\Avg. Disk sec/Transfer", "\\PhysicalDisk(*)\\Current Disk Queue Length", "\\PhysicalDisk(*)\\Disk Transfers/sec", "\\Memory\\Pages Input/sec", "\\PhysicalDisk(_Total)\\Disk Read Bytes/sec"];
+        unsafe {
+            let mut q = std::mem::zeroed();
+            let mut ok = PdhOpenQueryW(std::ptr::null(), 0, &mut q) == 0;
+            let mut c = [std::ptr::null_mut(); 5];
+            for (i, p) in paths.iter().enumerate().filter(|_| ok) {
+                let w: Vec<u16> = p.encode_utf16().chain(Some(0)).collect();
+                let mut h = std::mem::zeroed();
+                // one counter that is missing (a disk object switched off) leaves the others
+                if PdhAddEnglishCounterW(q, w.as_ptr(), 0, &mut h) == 0 {
+                    c[i] = h as *mut c_void;
+                }
+            }
+            ok = ok && c.iter().any(|x| !x.is_null()) && PdhCollectQueryData(q) == 0;
+            ChokeGauge { q: q as *mut c_void, c, ok, prev: system_times(), last: None }
+        }
+    }
+    pub fn read(&mut self) -> crate::pressure::Reading {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut r = crate::pressure::Reading::default();
+        let now = system_times();
+        if let (Some((i, t)), Some((pi, pt))) = (now, self.prev) {
+            if t > pt {
+                r.cpu = (100.0 * (1.0 - i.saturating_sub(pi) as f64 / (t - pt) as f64)).clamp(0.0, 100.0);
+            }
+        }
+        self.prev = now;
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+            r.free_mb = Some(m.ullAvailPhys as f64 / 1_048_576.0);
+            r.total_mb = m.ullTotalPhys as f64 / 1_048_576.0;
+        }
+        // an average over a long pause (sleep) says nothing about now
+        let fresh = self.last.replace(std::time::Instant::now()).is_some_and(|t| t.elapsed().as_millis() as u64 <= crate::pressure::GAP_MS * 2);
+        if !self.ok || unsafe { PdhCollectQueryData(self.q as _) } != 0 || !fresh {
+            return r;
+        }
+        let v = |i: usize| if self.c[i].is_null() { vec![] } else { unsafe { counter_array(self.c[i]) } };
+        let (ms, queue, per) = (v(0), v(1), v(2));
+        let of = |l: &[(String, f64)], n: &str| l.iter().find(|x| x.0 == n).map(|x| x.1).filter(|x| x.is_finite()).unwrap_or(0.0);
+        // "0 C: D:": a disk with no letter (a card reader, a hidden one) holds nothing you wait for
+        r.disk = queue
+            .iter()
+            .filter(|(n, _)| n.contains(':'))
+            .map(|(n, q)| crate::pressure::DiskNow { name: n.clone(), ms: of(&ms, n) * 1000.0, queue: *q, per_sec: of(&per, n) })
+            .max_by(|a, b| (a.wait_ms() * a.queue.min(8.0)).total_cmp(&(b.wait_ms() * b.queue.min(8.0))));
+        r.pageins = v(3).first().map(|x| x.1).filter(|x| x.is_finite());
+        r.read_mb = v(4).first().map(|x| x.1 / 1_048_576.0).filter(|x| x.is_finite());
+        r
+    }
+}
+impl Default for ChokeGauge {
+    fn default() -> Self {
+        ChokeGauge::new()
+    }
+}
+impl Drop for ChokeGauge {
+    fn drop(&mut self) {
+        if self.ok {
+            unsafe { PdhCloseQuery(self.q as _) };
+        }
+    }
+}
+
+/// Every instance of one PDH counter: (instance name, value).
+///
+/// # Safety
+/// `c` must be a counter of a query that is open and collected.
+unsafe fn counter_array(c: *mut c_void) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    let (mut size, mut count) = (0u32, 0u32);
+    PdhGetFormattedCounterArrayW(c as _, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut());
+    if size == 0 {
+        return out;
+    }
+    let mut buf = vec![0u64; (size as usize).div_ceil(8) + 1];
+    let p = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+    if PdhGetFormattedCounterArrayW(c as _, PDH_FMT_DOUBLE, &mut size, &mut count, p) != 0 {
+        return out;
+    }
+    for i in 0..count as usize {
+        let it = &*p.add(i);
+        let mut n = 0usize;
+        while *it.szName.add(n) != 0 {
+            n += 1;
+        }
+        out.push((String::from_utf16_lossy(std::slice::from_raw_parts(it.szName, n)), it.FmtValue.Anonymous.doubleValue));
+    }
+    out
+}
+
+/// Processes that play sound right now (the active audio sessions of every output: a call may be on a headset that is
+/// not the default). Asks the audio service, so it runs on the reader thread, never on the sampling one. Empty when there is no output or the service does not answer.
+pub fn playing_sound() -> Vec<u32> {
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    const ENUMERATOR: Guid = Guid(0xBCDE0395, 0xE52F, 0x467C, [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E]);
+    const I_ENUMERATOR: Guid = Guid(0xA95664D2, 0x9614, 0x4F35, [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6]);
+    const I_MANAGER: Guid = Guid(0x77AA99A0, 0x1BD6, 0x484F, [0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F]);
+    const I_CONTROL2: Guid = Guid(0xBFB7FF88, 0x7239, 0x4FC9, [0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D]);
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(r: *const c_void, m: u32) -> i32;
+        fn CoCreateInstance(c: *const Guid, o: *const c_void, x: u32, i: *const Guid, p: *mut *mut c_void) -> i32;
+    }
+    /// A COM object, released when dropped; `call!` picks a method by its place in the interface.
+    struct Com(*mut c_void);
+    impl Com {
+        unsafe fn at(&self, slot: usize) -> *const c_void {
+            *(*(self.0 as *const *const *const c_void)).add(slot)
+        }
+    }
+    impl Drop for Com {
+        fn drop(&mut self) {
+            unsafe {
+                let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(self.at(2));
+                f(self.0);
+            }
+        }
+    }
+    macro_rules! call {
+        ($o:expr, $slot:expr, $($t:ty),* ; $($a:expr),*) => {{
+            let f: unsafe extern "system" fn(*mut c_void, $($t),*) -> i32 = std::mem::transmute($o.at($slot));
+            f($o.0, $($a),*)
+        }};
+    }
+    unsafe fn sessions() -> Option<Vec<u32>> {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let mut out = vec![];
+        if CoCreateInstance(&ENUMERATOR, std::ptr::null(), 1, &I_ENUMERATOR, &mut p) < 0 {
+            return None;
+        }
+        let en = Com(p);
+        // IMMDeviceEnumerator::EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+        if call!(en, 3, i32, u32, *mut *mut c_void; 0, 1, &mut p) < 0 {
+            return None;
+        }
+        let devs = Com(p);
+        let mut n = 0u32;
+        // IMMDeviceCollection::GetCount
+        call!(devs, 3, *mut u32; &mut n);
+        for i in 0..n {
+            // IMMDeviceCollection::Item; an output that goes away meanwhile is left out
+            if call!(devs, 4, u32, *mut *mut c_void; i, &mut p) >= 0 {
+                device(Com(p), &mut out);
+            }
+        }
+        Some(out)
+    }
+    /// The processes with an active session on this output.
+    unsafe fn device(dev: Com, out: &mut Vec<u32>) -> Option<()> {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        // IMMDevice::Activate(IAudioSessionManager2)
+        if call!(dev, 3, *const Guid, u32, *const c_void, *mut *mut c_void; &I_MANAGER, 1, std::ptr::null(), &mut p) < 0 {
+            return None;
+        }
+        let man = Com(p);
+        // IAudioSessionManager2::GetSessionEnumerator
+        if call!(man, 5, *mut *mut c_void; &mut p) < 0 {
+            return None;
+        }
+        let list = Com(p);
+        let mut n = 0i32;
+        call!(list, 3, *mut i32; &mut n);
+        for i in 0..n {
+            if call!(list, 4, i32, *mut *mut c_void; i, &mut p) < 0 {
+                continue;
+            }
+            let s = Com(p);
+            let mut state = 0i32;
+            // IAudioSessionControl::GetState, 1 = active
+            if call!(s, 3, *mut i32; &mut state) < 0 || state != 1 || call!(s, 0, *const Guid, *mut *mut c_void; &I_CONTROL2, &mut p) < 0 {
+                continue;
+            }
+            let (s2, mut pid) = (Com(p), 0u32);
+            // IAudioSessionControl2::GetProcessId
+            if call!(s2, 14, *mut u32; &mut pid) >= 0 && pid > 4 {
+                out.push(pid);
+            }
+        }
+        Some(())
+    }
+    unsafe {
+        // opened once for this thread and left open: closed and opened at every call, Windows' audio part keeps 1.6 KB each time
+        thread_local!(static COM: i32 = unsafe { CoInitializeEx(std::ptr::null(), 0) });
+        COM.with(|_| ());
+        sessions().unwrap_or_default()
+    }
+}
+
+/// The sampling thread goes before normal programs' threads (its work is a few ms every second or two), and the pages
+/// it needs stay in RAM: both so that Paceline still runs when nothing else does.
+pub fn stay_awake() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetProcessWorkingSetSizeEx(h: HANDLE, min: usize, max: usize, flags: u32) -> i32;
+    }
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        // the minimum is kept (QUOTA_LIMITS_HARDWS_MIN_ENABLE), the maximum is not a limit (.._MAX_DISABLE)
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), 16 << 20, 96 << 20, 0x1 | 0x8);
+    }
+}
+
 /// GPU Engine performance counters (engtype_3D), the method governor2 uses daily.
 pub struct Gpu {
     q: *mut c_void,
@@ -449,35 +807,15 @@ impl Gpu {
     }
     /// (instance name, 3D utilisation %) since the previous call.
     pub fn sample(&mut self) -> Vec<(String, f64)> {
-        let mut out = Vec::new();
         if !self.ok {
-            return out;
+            return vec![];
         }
         unsafe {
             if PdhCollectQueryData(self.q as _) != 0 {
-                return out;
+                return vec![];
             }
-            let (mut size, mut count) = (0u32, 0u32);
-            PdhGetFormattedCounterArrayW(self.c as _, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut());
-            if size == 0 {
-                return out;
-            }
-            let mut buf = vec![0u64; (size as usize).div_ceil(8) + 1];
-            let p = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            if PdhGetFormattedCounterArrayW(self.c as _, PDH_FMT_DOUBLE, &mut size, &mut count, p) != 0 {
-                return out;
-            }
-            for i in 0..count as usize {
-                let it = &*p.add(i);
-                let mut n = 0usize;
-                while *it.szName.add(n) != 0 {
-                    n += 1;
-                }
-                let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.szName, n));
-                out.push((name, it.FmtValue.Anonymous.doubleValue));
-            }
+            counter_array(self.c)
         }
-        out
     }
 }
 
@@ -525,5 +863,52 @@ impl Drop for Gpu {
                 PdhCloseQuery(self.q as _);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod front_tests {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    unsafe extern "system" fn window(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+
+    /// It is asked every 5 s for weeks: 3000 calls (over 4 hours) keep no memory. It was 1.6 KB a call, 5 MB here.
+    #[test]
+    fn asking_who_plays_sound_keeps_no_memory() {
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+        let private = || unsafe {
+            let mut m: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, std::mem::size_of_val(&m) as u32);
+            m.PrivateUsage as i64
+        };
+        (0..200).for_each(|_| drop(super::playing_sound()));
+        let a = private();
+        (0..3000).for_each(|_| drop(super::playing_sound()));
+        let kb = (private() - a) / 1024;
+        assert!(kb < 2500, "{kb} KB more");
+    }
+
+    /// The frame of a Store app stands for the app's window inside it. Never shown.
+    #[test]
+    fn a_store_app_in_front_is_the_app_not_its_frame() {
+        let none = std::ptr::null_mut();
+        let make = |class: &str, parent: HWND, style: u32| unsafe {
+            let c: Vec<u16> = class.encode_utf16().chain(Some(0)).collect();
+            let mut k: WNDCLASSW = std::mem::zeroed();
+            k.lpfnWndProc = Some(window);
+            k.lpszClassName = c.as_ptr();
+            RegisterClassW(&k);
+            CreateWindowExW(0, c.as_ptr(), c.as_ptr(), style, 0, 0, 10, 10, parent, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null())
+        };
+        let (frame, plain) = (make("ApplicationFrameWindow", none, WS_POPUP), make("PacelineTestPlain", none, WS_POPUP));
+        assert!(!frame.is_null() && !plain.is_null());
+        assert_eq!((super::app_window(frame), super::app_window(plain), super::window_app(none)), (frame, plain, 0));
+        let (core, other) = (make("Windows.UI.Core.CoreWindow", frame, WS_CHILD), make("Windows.UI.Core.CoreWindow", plain, WS_CHILD));
+        assert!(!core.is_null() && !other.is_null());
+        assert_eq!((super::app_window(frame), super::app_window(plain)), (core, plain));
+        unsafe { (DestroyWindow(frame), DestroyWindow(plain)) };
     }
 }

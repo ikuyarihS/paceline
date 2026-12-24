@@ -5,17 +5,15 @@
 # it opens (Overview), SettleSecs after start; then the window closed to the tray, TraySecs later.
 # Prints private bytes and working set for both, as one line "MEM window_private=.. window_ws=.. tray_private=.. tray_ws=.." (MB).
 # -MaxTrayPrivateMb: pass when the tray private bytes are at most this (0 = measure only). Exit 0 = pass, 1 = fail,
-# 2 = unmeasured. Build outputs stay off E: and D: (-Out).
+# 2 = unmeasured. The app is two processes while its window is open (the window is a child of the tray program): both count.
 # -Live: the live fixture is this PC's running engine instead (its /api/status at -LivePort, read only, GET; nothing is
 # posted) with a copy of its data folder (-LiveData); the app's own ports stay apart from the live app's.
-param([string]$Exe = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }), [int]$SettleSecs = 45, [int]$TraySecs = 30, [double]$MaxTrayPrivateMb = 0, [int]$Port = 47691, [switch]$Live, [int]$LivePort = 47610, [string]$LiveData = $env:PACELINE_LIVE_DATA)
+# -EngineBin: a real engine of that build folder on the scratch root instead (own ports, every part that acts switched off),
+# with -LiveData copied in: live data that changes, as the owner's does. Then CPU is measured too: the app's own CPU time over
+# -CpuSecs with the window open and again in the tray, in % of one core ("window_cpu=.. tray_cpu=..").
+param([string]$EngineBin = '', [int]$CpuSecs = 60, [string]$Exe = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }), [int]$SettleSecs = 45, [int]$TraySecs = 30, [double]$MaxTrayPrivateMb = 0, [int]$Port = 47691, [switch]$Live, [int]$LivePort = 47610, [string]$LiveData = $env:PACELINE_LIVE_DATA)
 $repo = Split-Path -Parent $PSScriptRoot
-if (-not $Exe) {
-    $art = Join-Path $Out 's30-app'
-    & dotnet build (Join-Path $repo 'ui') -c Release -v q -nologo --artifacts-path $art | Out-Null
-    if ($LASTEXITCODE -ne 0) { "unmeasured: the app did not build"; exit 2 }
-    $Exe = Join-Path $art 'bin\PacelineApp\release\PacelineApp.exe'
-}
+if (-not $Exe) { $Exe = Join-Path $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }) 'PacelineApp.exe' }
 if (-not (Test-Path $Exe)) { "unmeasured: no $Exe"; exit 2 }
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) { "unmeasured: node missing (the fixture server)"; exit 2 }
 Add-Type -TypeDefinition @"
@@ -41,9 +39,9 @@ public static class S30Desk {
     CloseHandle(pi.ht); CloseHandle(pi.hp); return pi.pid;
   }
   // the visible titled top-level windows of pid on the desktop
-  public static List<IntPtr> Windows(IntPtr desk, int pid) {
+  public static List<IntPtr> Windows(IntPtr desk, int[] pids) {
     var r = new List<IntPtr>();
-    EnumDesktopWindows(desk, (h, l) => { int p; GetWindowThreadProcessId(h, out p); var sb = new StringBuilder(256); GetWindowText(h, sb, 256); if (p == pid && IsWindowVisible(h) && sb.Length > 0) r.Add(h); return true; }, IntPtr.Zero);
+    EnumDesktopWindows(desk, (h, l) => { int p; GetWindowThreadProcessId(h, out p); var sb = new StringBuilder(256); GetWindowText(h, sb, 256); if (Array.IndexOf(pids, p) >= 0 && IsWindowVisible(h) && sb.Length > 0) r.Add(h); return true; }, IntPtr.Zero);
     return r;
   }
   public static void Close(IntPtr h) { PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); }
@@ -61,7 +59,18 @@ if ($Live) {
     Copy-Item -Recurse (Join-Path $repo 'ui\fixtures\data\*') "$root\data"
     $viewPort = $Port
 }
-[IO.File]::WriteAllText("$root\data\config.json", "{`"view`":{`"port`":$viewPort},`"bus`":{`"port`":$($Port + 1)}}")
+[IO.File]::WriteAllText("$root\data\config.json", "{`"view`":{`"port`":$viewPort},`"bus`":{`"port`":$($Port + 1)}$(if ($EngineBin) { ',"restraint":{"enabled":false},"power":{"enabled":false},"hold":{"enabled":false},"learner":{"enabled":false},"memory":{"enabled":false},"update":{"auto":false},"collective":{"download_packs":false}' })}")
+$engine = $null
+if ($EngineBin) {
+    if ($LiveData) { New-Item -ItemType Directory -Force "$root\data\store" | Out-Null; Get-ChildItem "$LiveData\store" | Sort-Object LastWriteTime | Select-Object -Last 24 | Copy-Item -Destination "$root\data\store" }
+    Copy-Item "$EngineBin\paceline.exe", "$EngineBin\paceline-engine.exe" $root
+    $si = New-Object Diagnostics.ProcessStartInfo "$root\paceline-engine.exe"; $si.UseShellExecute = $false; $si.CreateNoWindow = $true
+    $si.EnvironmentVariables['PACELINE_ROOT'] = $root; $si.EnvironmentVariables['PACELINE_INSTANCE'] = 's30-' + (Split-Path $root -Leaf); $si.EnvironmentVariables['PACELINE_GOV2_LOG'] = "$root\none.log"; $si.EnvironmentVariables['PACELINE_RUN_KEY'] = 'HKCU\Software\PacelineProbeS30\Run'
+    $engine = [Diagnostics.Process]::Start($si)
+}
+function Get-Parts { @($appPid) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$appPid and Name='PacelineApp.exe'" | ForEach-Object { [int]$_.ProcessId }) }
+function Get-Sum([string]$what) { (Get-Process -Id (Get-Parts) -ErrorAction SilentlyContinue | Measure-Object -Property $what -Sum).Sum }
+function Get-CpuPct([int]$secs) { $ids = Get-Parts; function Get-Used { (Get-Process -Id $ids -ErrorAction SilentlyContinue | ForEach-Object { $_.TotalProcessorTime.TotalSeconds } | Measure-Object -Sum).Sum }; $a = Get-Used; $t = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Seconds $secs; ((Get-Used) - $a) / $t.Elapsed.TotalSeconds * 100 }
 [IO.File]::WriteAllText("$root\data\app.json", '{"pacelineOn":true,"startWithWindows":false}')
 $srv = Join-Path $root 'serve.js'
 $hits = Join-Path $root 'hits.txt'
@@ -75,7 +84,7 @@ http.createServer((q, r) => {
   r.writeHead(404); r.end();
 }).listen(+process.argv[4], '127.0.0.1');
 "@)
-$server = if ($Live) { $null } else { Start-Process node -ArgumentList "`"$srv`"", "`"$(Join-Path $repo 'ui\fixtures\status.json')`"", "`"$hits`"", $Port -WindowStyle Hidden -PassThru }
+$server = if ($Live -or $EngineBin) { $null } else { Start-Process node -ArgumentList "`"$srv`"", "`"$(Join-Path $repo 'ui\fixtures\status.json')`"", "`"$hits`"", $Port -WindowStyle Hidden -PassThru }
 $deskName = 'PacelineS30-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 $desk = [S30Desk]::CreateDesktop($deskName, [IntPtr]::Zero, [IntPtr]::Zero, 0, 0x10000000, [IntPtr]::Zero)
 if ($desk -eq [IntPtr]::Zero) { if ($server) { Stop-Process -Id $server.Id -Force }; "unmeasured: no desktop of its own"; exit 2 }
@@ -89,22 +98,25 @@ try {
     Start-Sleep -Seconds $SettleSecs
     $p = Get-Process -Id $appPid -ErrorAction SilentlyContinue
     if (-not $p) { "unmeasured: the app ended"; exit 2 }
-    $w = @([S30Desk]::Windows($desk, $appPid))
-    $n = if ($Live) { 1 } elseif (Test-Path $hits) { [int](Get-Content $hits) } else { 0 }
+    $w = @([S30Desk]::Windows($desk, [int[]](Get-Parts)))
+    $n = if ($Live -or $EngineBin) { 1 } elseif (Test-Path $hits) { [int](Get-Content $hits) } else { 0 }
     if ($w.Count -eq 0 -or $n -eq 0) { "unmeasured: window shown $($w.Count), status reads $n"; exit 2 }
-    $p.Refresh(); $winPriv = $p.PrivateMemorySize64 / 1MB; $winWs = $p.WorkingSet64 / 1MB
+    $winPriv = (Get-Sum PrivateMemorySize64) / 1MB; $winWs = (Get-Sum WorkingSet64) / 1MB
+    $winCpu = if ($EngineBin) { Get-CpuPct $CpuSecs } else { 0 }
     foreach ($h in $w) { [S30Desk]::Close($h) }
     Start-Sleep -Seconds $TraySecs
     $p.Refresh()
     if ($p.HasExited) { "unmeasured: the app ended when closed"; exit 2 }
-    if (@([S30Desk]::Windows($desk, $appPid)).Count -ne 0) { "unmeasured: the window did not go to the tray"; exit 2 }
-    $trayPriv = $p.PrivateMemorySize64 / 1MB; $trayWs = $p.WorkingSet64 / 1MB
-    $res = "MEM window_private={0:N1} window_ws={1:N1} tray_private={2:N1} tray_ws={3:N1} status_reads={4}" -f $winPriv, $winWs, $trayPriv, $trayWs, $(if ($Live) { 'live' } else { [int](Get-Content $hits) })
+    if (@([S30Desk]::Windows($desk, [int[]](Get-Parts))).Count -ne 0) { "unmeasured: the window did not go to the tray"; exit 2 }
+    $trayPriv = (Get-Sum PrivateMemorySize64) / 1MB; $trayWs = (Get-Sum WorkingSet64) / 1MB
+    if ($EngineBin) { $trayCpu = Get-CpuPct $CpuSecs; "CPU window_cpu={0:N2} tray_cpu={1:N2} (% of one core over {2} s each)" -f $winCpu, $trayCpu, $CpuSecs }
+    $res = "MEM window_private={0:N1} window_ws={1:N1} tray_private={2:N1} tray_ws={3:N1} status_reads={4}" -f $winPriv, $winWs, $trayPriv, $trayWs, $(if ($Live -or $EngineBin) { 'live' } else { [int](Get-Content $hits) })
     $res
 }
 finally {
     if ($appPid -gt 0) { Stop-Process -Id $appPid -Force -ErrorAction SilentlyContinue }
     if ($server) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+    if ($engine) { Stop-Process -Id $engine.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 500
     [void][S30Desk]::CloseDesktop($desk)
     foreach ($k in 'HKCU:\Software\PacelineProbeS30') { if (Test-Path $k) { Remove-Item -Recurse -Force $k } }

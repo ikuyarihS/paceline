@@ -62,8 +62,8 @@ pub const OWN_PREFIX: &str = "paceline";
 /// Explorer, Claude, chrome, msedge, firefox, brave, Windows Terminal, PowerShell and VS Code
 /// are there). Names without ".exe".
 pub const DESKTOP_APPS: &[&str] = &[
-    // the fan app
-    "FanCurveApp",
+    // the fan app, and the recorder (governor2 took its 3D for a game on 2026-12-23)
+    "FanCurveApp", "RecBox",
     // browsers (and the WebView2 host desktop apps draw with)
     "opera", "opera_gx", "vivaldi", "arc", "iexplore", "msedgewebview2",
     // chat apps
@@ -420,6 +420,12 @@ pub fn governor2_log_state(text: &str) -> Option<Option<String>> {
     }
 }
 
+/// governor2 holds because of its pause flag (`flag=True`), not because it saw a game: that line may name no game, or
+/// one the owner left long ago, and it stays the newest line until the flag goes. It is no verdict on what runs.
+pub fn governor2_by_flag(text: &str) -> bool {
+    matches!(governor2_game_hold_line(text), Some(Some(l)) if l.contains("(flag=True "))
+}
+
 /// The one reader of governor2's game hold, shared by governor2_log_state and governor2_holding
 /// (rt gate blocker 3: a second copy counted the light disk hold `SUSPEND disk0 idle ...` as the
 /// game hold; the `GAME again during staged release` line was missed). Newest game
@@ -608,7 +614,7 @@ pub fn session_secs(row: &serde_json::Value) -> u64 {
 
 /// True when a stored session row is a game session: it lasted MIN_GAME_SESSION_SECS or more
 /// (rows an older engine stored for a few seconds of 3D are not). The health report's reader
-/// (engine::promotion_evidence); the app's Overview reads the same way (ui/OverviewData.cs).
+/// (engine::promotion_evidence); the app's Overview reads the same way (src/app/window/data.rs).
 pub fn is_game_session(row: &serde_json::Value) -> bool {
     session_secs(row) >= MIN_GAME_SESSION_SECS
 }
@@ -621,11 +627,13 @@ pub fn is_game_session(row: &serde_json::Value) -> bool {
 pub struct SessionCompare {
     cur: Option<CmpSession>,
     min_secs: u64,
+    /// governor2 holds by its pause flag now (governor2_by_flag): its log says nothing about games
+    pub by_flag: bool,
 }
 
 impl Default for SessionCompare {
     fn default() -> Self {
-        SessionCompare { cur: None, min_secs: MIN_GAME_SESSION_SECS }
+        SessionCompare { cur: None, min_secs: MIN_GAME_SESSION_SECS, by_flag: false }
     }
 }
 
@@ -640,12 +648,14 @@ struct CmpSession {
     /// governor2's log as the source: one-sided samples are edges (see `sample_log`)
     edges_ok: bool,
     edges: u32,
+    /// samples while governor2 held by its flag: not compared
+    flag: u32,
 }
 
 impl SessionCompare {
     /// A comparison with another minimum session length (tests: 0 replays the old rule).
     pub fn with_min_secs(min_secs: u64) -> Self {
-        SessionCompare { cur: None, min_secs }
+        SessionCompare { cur: None, min_secs, by_flag: false }
     }
     /// One sample (our game names, governor2's game name). Returns the finished session row
     /// when a session ends (neither side sees a game any more) and lasted `min_secs` or more.
@@ -661,15 +671,22 @@ impl SessionCompare {
         self.sample_as(now, ours, gov2, true)
     }
     fn sample_as(&mut self, now: u64, ours: &[String], gov2: Option<&str>, edges_ok: bool) -> Option<serde_json::Value> {
+        let flag = edges_ok && self.by_flag;
+        // the flag alone starts and keeps no session: only a game Paceline sees does
+        let gov2 = if flag { None } else { gov2 };
         if ours.is_empty() && gov2.is_none() {
             return self.finish(now);
         }
         let both = !ours.is_empty() && gov2.is_some();
         let agree = both && gov2.is_some_and(|g| ours.iter().any(|o| same_exe(o, g)));
-        let s = self.cur.get_or_insert_with(|| CmpSession { start: now, last: now, ours: Default::default(), gov2: Default::default(), samples: 0, disagree: 0, edges_ok, edges: 0 });
+        let s = self.cur.get_or_insert_with(|| CmpSession { start: now, last: now, ours: Default::default(), gov2: Default::default(), samples: 0, disagree: 0, edges_ok, edges: 0, flag: 0 });
         s.last = now;
         s.samples += 1;
-        if edges_ok && !both {
+        // the log names a game only when a hold starts, so a name that matched earlier in this session is just old
+        let old_name = edges_ok && gov2.is_some_and(|g| s.ours.iter().any(|o| same_exe(o, g)));
+        if flag {
+            s.flag += 1;
+        } else if edges_ok && !both || !agree && old_name {
             s.edges += 1;
         } else if !agree {
             s.disagree += 1;
@@ -690,11 +707,13 @@ impl SessionCompare {
         if secs < self.min_secs {
             return None;
         }
-        if s.edges_ok && (s.ours.is_empty() || s.gov2.is_empty()) {
+        // compared: governor2 gave a verdict for at least the shortest session's share of it
+        let compared = s.flag == 0 || (s.samples - s.flag) as u64 * secs >= self.min_secs.max(1) * s.samples as u64 && !s.gov2.is_empty();
+        if s.edges_ok && compared && (s.ours.is_empty() || s.gov2.is_empty()) {
             s.disagree += 1; // only one side ever saw a game in this session
         }
         Some(serde_json::json!({"start": s.start, "end": s.start + secs, "secs": secs, "ours": s.ours, "governor2": s.gov2,
-            "samples": s.samples, "disagree": s.disagree, "edges": s.edges, "agree": s.disagree == 0, "judged": true}))
+            "samples": s.samples, "disagree": s.disagree, "edges": s.edges, "flag": s.flag, "compared": compared, "agree": s.disagree == 0, "judged": true}))
     }
     /// The running session's length at `now`: up to `now` (the sample that ends it), or its last
     /// sample when that is later.
@@ -706,6 +725,25 @@ impl SessionCompare {
     pub fn running(&self, now: u64) -> bool {
         self.secs_at(now).is_some_and(|secs| secs >= self.min_secs)
     }
+}
+
+/// Did both sides agree on a stored session? None: it cannot be compared (governor2 held by its flag). Rows from before
+/// the flag was told apart are read again: no name in governor2's log is no verdict, and a name that was one of
+/// Paceline's in that session agreed (all three sessions of the evening of 2026-12-23 were judged wrong this way).
+pub fn session_agrees(row: &serde_json::Value) -> Option<bool> {
+    let agree = row["agree"].as_bool() == Some(true);
+    if row["compared"].is_boolean() {
+        return row["compared"].as_bool().filter(|c| *c).map(|_| agree);
+    }
+    if agree || row["source"].as_str() != Some("governor2 log") {
+        return Some(agree);
+    }
+    let names = |k: &str| row[k].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(String::from).collect::<Vec<_>>();
+    let (ours, theirs) = (names("ours"), names("governor2"));
+    if theirs.is_empty() {
+        return None;
+    }
+    Some(theirs.iter().any(|t| ours.iter().any(|o| same_exe(o, t))))
 }
 
 /// One engine sample of the session comparison: governor2's verdict (its real log's game when
@@ -956,6 +994,55 @@ mod undo_tests {
     /// governor2's real log lags Paceline (its hold ends a quiet window plus a
     /// staged release after the game exits: 116 s and 131 s in a real log), so with the log as
     /// the source a one-sided sample is an edge, never a disagreement; a different game is.
+    /// The evening of 2026-12-23, by its own log lines: governor2 held by the owner's pause flag the whole time.
+    #[test]
+    fn time_held_by_governor2s_flag_is_no_disagreement() {
+        let by_flag = "20:36:15 SUSPEND 2 procs GAME (flag=True game= gpu3d=0% disk0idle=95%) quiet=60s\n";
+        let named = "23:02:06 SUSPEND 2 procs GAME (flag=True game=HeroesOfTheStorm_x64 gpu3d=4.8% disk0idle=0%) quiet=60s\n";
+        assert!(governor2_by_flag(by_flag) && governor2_by_flag(named));
+        assert!(!governor2_by_flag("21:31:12 SUSPEND 71 procs GAME (flag=False game=PathOfExile gpu3d=8.3% disk0idle=7%) quiet=60s\n"));
+        assert!(!governor2_by_flag(&format!("{named}00:44:57 RESUME 18 procs GAME over, staged 14s (disk0 idle 91%, held 6,157s)\n")));
+        let (poe, hots) = (vec!["PathOfExile.exe".to_string()], vec!["HeroesOfTheStorm_x64.exe".to_string()]);
+        for log in [by_flag, named] {
+            let mut c = SessionCompare { by_flag: governor2_by_flag(log), ..Default::default() };
+            let g = governor2_log_state(log).unwrap();
+            for t in 0..6_000 {
+                assert!(c.sample_log(t, if t < 3_000 { &hots } else { &poe }, g.as_deref()).is_none());
+            }
+            let row = c.sample_log(6_000, &[], g.as_deref()).expect("Paceline's own game ended, so the session did, flag or not");
+            assert_eq!((row["disagree"].as_u64(), row["compared"].as_bool(), session_agrees(&row)), (Some(0), Some(false), None), "{row}");
+            for t in 0..600 {
+                assert!(c.sample_log(7_000 + t, &[], g.as_deref()).is_none(), "the flag alone is no session");
+            }
+            assert!(!c.running(7_600));
+        }
+        // no flag, two games one after the other: the log still names the first
+        let mut c = SessionCompare::default();
+        (0..300).for_each(|t| { c.sample_log(t, &hots, Some("HeroesOfTheStorm_x64.exe")); });
+        (300..600).for_each(|t| { c.sample_log(t, &poe, Some("HeroesOfTheStorm_x64.exe")); });
+        assert_eq!(session_agrees(&c.finish(600).unwrap()), Some(true));
+        // and a real disagreement stays one
+        let mut c = SessionCompare::default();
+        (0..300).for_each(|t| { c.sample_log(t, &poe, Some("Other.exe")); });
+        assert_eq!(session_agrees(&c.finish(300).unwrap()), Some(false));
+        let mut c = SessionCompare::default();
+        (0..300).for_each(|t| { c.sample_log(t, &poe, None); });
+        assert_eq!(session_agrees(&c.finish(300).unwrap()), Some(false), "governor2 ran, held nothing and saw no game");
+        // part of a session by the flag: the rest is compared
+        let mut c = SessionCompare::default();
+        (0..300).for_each(|t| { c.sample_log(t, &poe, Some("PathOfExile.exe")); });
+        c.by_flag = true;
+        (300..600).for_each(|t| { c.sample_log(t, &poe, Some("HeroesOfTheStorm_x64.exe")); });
+        assert_eq!(session_agrees(&c.finish(600).unwrap()), Some(true));
+        // the rows of that evening, as 0.3.0 stored them
+        let old = |ours: &[&str], theirs: &[&str], n: u32| session_agrees(&serde_json::json!({"ours": ours, "governor2": theirs, "disagree": n, "agree": n == 0, "judged": true, "source": "governor2 log"}));
+        assert_eq!(old(&["pathofexile.exe"], &[], 1), None);
+        assert_eq!(old(&["heroesofthestorm_x64.exe", "pathofexile.exe"], &["heroesofthestorm_x64.exe"], 4120), Some(true));
+        assert_eq!(old(&["a.exe"], &["b.exe"], 9), Some(false));
+        assert_eq!(session_agrees(&serde_json::json!({"ours": ["a.exe"], "governor2": [], "agree": false})), Some(false), "a row of the rule copy is judged as before");
+        assert!(not_game("RecBox.exe"), "the recorder draws 3D and is no game");
+    }
+
     #[test]
     fn governor2_log_lag_is_not_a_disagreement() {
         let g = || vec!["PathOfExile.exe".to_string()];

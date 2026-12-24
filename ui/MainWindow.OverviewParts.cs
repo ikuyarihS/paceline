@@ -130,9 +130,10 @@ namespace PacelineApp
             top.Children.Add(app);
             sp.Children.Add(top);
             var chips = new WrapPanel { Margin = new Thickness(0, Tokens.Sp1, 0, 0) };
-            foreach (var r in rows.OrderBy(r => r.Ts))
+            // an app calmed as a whole has one row per process: one chip for all of them
+            foreach (var r in rows.OrderBy(r => r.Ts).GroupBy(r => Format.What(r.Action) + ", by " + PartName(r.Feature)))
             {
-                var t = Txt(Format.What(r.Action) + ", by " + PartName(r.Feature), Tokens.FsXs, "t1"); t.TextWrapping = TextWrapping.NoWrap;
+                var t = Txt(r.Key + (r.Count() > 1 ? $" ({r.Count()} processes)" : ""), Tokens.FsXs, "t1"); t.TextWrapping = TextWrapping.NoWrap;
                 var c = new Border { CornerRadius = new CornerRadius(Tokens.RSm), Padding = new Thickness(Tokens.Sp2, 2, Tokens.Sp2, 2), Child = t, Margin = new Thickness(0, 0, Tokens.Sp2, Tokens.Sp1), BorderThickness = new Thickness(1) };
                 c.SetResourceReference(Border.BackgroundProperty, "c.s2"); c.SetResourceReference(Border.BorderBrushProperty, "c.line");
                 chips.Children.Add(c);

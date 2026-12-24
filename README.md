@@ -6,6 +6,7 @@ Process control for Windows. Keeps the app in front fast, puts the right work on
 
 - **Your rules**: mark any app, game or service "Always prioritize" (high priority, never slowed, best cores) or "Never touch", right in the app.
 - **Background calming**: busy background processes are slowed down only while they hurt what you are using.
+- **When the PC chokes** (CPU full, disk stuck, memory run out): within seconds the background apps behind it are slowed, all processes of an app together, and put back when it is over. While a game runs they are slowed from the start. The app in front, games, sound and recording are never touched. The first page says how often it happened today, what Paceline did, and the measured delay before and after. Settings: `data\pressure.json`, a file you make yourself, for example `{"enabled": false}` (all keys: `schema/pressure.schema.json`). A mistake in that file never stops Paceline: the settings from before stay on, and the Rules page says what is wrong.
 - **Core placement**: performance cores, efficiency cores or the cache-heavy CCD per rule.
 - **Power plans** that follow the load.
 - **Games**: while a game runs, the game gets the best cores and the background jobs you name are paused (`hold.job_roots` in `data\config.json`: command-line patterns with a path in them; none are set at first, so nothing is paused). A program counts as a game only on real evidence (fullscreen in front while drawing 3D, or 3D for a minute or more). The Games page lists every program treated as a game and why; mark any of them "Always a game" or "Never a game" and that choice wins.
@@ -19,10 +20,11 @@ Process control for Windows. Keeps the app in front fast, puts the right work on
 
 ## Install
 
-1. Install the .NET 11 Desktop Runtime (x64) from Microsoft: https://dotnet.microsoft.com/download/dotnet/11.0
-2. Download `Paceline-<version>.zip` from the [Releases page](https://github.com/ikuyarihS/paceline/releases) and unzip it to a folder, e.g. `C:\Apps\Paceline`.
-3. Run `paceline.exe install` (starts at sign-in, no admin needed). To update by hand, close Paceline and do steps 2 and 3 again in the same folder.
-4. Start `PacelineApp.exe`. The tray icon turns Paceline on or off.
+1. Download `Paceline-<version>.zip` from the [Releases page](https://github.com/ikuyarihS/paceline/releases) and unzip it to a folder, e.g. `C:\Apps\Paceline`.
+2. Run `paceline.exe install` (starts at sign-in, no admin needed). To update by hand, close Paceline and do steps 1 and 2 again in the same folder.
+3. Start `PacelineApp.exe`. The tray icon turns Paceline on or off; closing the window leaves only the tray part and the engine running (about 26 MB of memory together).
+
+Nothing else to install: versions after 0.3.0 need no .NET.
 
 Existing rules from an ini file (UTF-8 or UTF-16): `paceline import <rules.ini>` (dry run), add `--apply` to write.
 
@@ -32,10 +34,11 @@ Remove the memory helper: `paceline-memsvc.exe uninstall` (as administrator).
 
 ## Build
 
-Rust (stable) and .NET for the desktop app:
+Rust (stable):
 
 ```
 cargo build --release
-dotnet publish ui -c Release
 cargo test
 ```
+
+`ui/` holds the window of 0.3.0 and before (.NET); it is no longer shipped.

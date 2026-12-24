@@ -30,7 +30,7 @@ namespace PacelineApp
         string otherFolder; // the folder of another Paceline that answers on our port ("" = not known), null = ours or none
         async Task Tick()
         {
-            if (busy) return; busy = true;
+            if (busy) { again = true; return; } busy = true;
             try
             {
                 var d = await Engine.Status();
@@ -38,7 +38,7 @@ namespace PacelineApp
                 otherFolder = Engine.OtherFolder(d);
                 if (otherFolder != null) throw new InvalidOperationException("another folder's engine");
                 lastOk = DateTime.UtcNow; everOk = true;
-                Apply(d); ovStatus = d;
+                ovStatus = d; Apply(d); SayNotice(d?["status"] as JsonObject);
             }
             catch (Exception ex)
             {
@@ -50,17 +50,23 @@ namespace PacelineApp
             ageText.Text = everOk ? "updated " + Format.Dur((DateTime.UtcNow - lastOk).TotalSeconds) + " ago" : "";
             // plugins: restart any switched-on plugin that ended, then show the hub's own bus (never the engine's view)
             Plugins.EnsureAll();
-            RefreshPlugins(Bus.Instance.Snapshot(), everOk && (DateTime.UtcNow - lastOk).TotalMilliseconds <= Tokens.LostMs);
+            if (OnScreen && pageIdx == PageOf("Plugins")) RefreshPlugins(Bus.Instance.Snapshot(), everOk && (DateTime.UtcNow - lastOk).TotalMilliseconds <= Tokens.LostMs);
             await OverviewTick(); // the Overview and the on/off switch (MainWindow.Overview.cs)
             RefreshUpdates(); // Settings > Updates, the tray dot and the taskbar progress (MainWindow.Updates.cs)
             // the garbage collector's young-generation budget grows with the CPU's cache (tens of MB on
             // this PC), so every tick's page rebuild piled up as committed memory until a collection came. Shown: a young
-            // collection after each tick keeps the heap at what the app holds (a few ms every 2 s). Hidden: a compacting
-            // one that also gives the freed memory back to Windows (the heap is about 14 MB then: ms every 10 s)
-            if (IsVisible) GC.Collect(1, GCCollectionMode.Forced, true, false);
-            else GC.Collect(2, GCCollectionMode.Aggressive, true, true);
+            // collection after each tick keeps the heap at what the app holds (a few ms). Hidden: a compacting
+            // one that also gives the freed memory back to Windows (the heap is about 14 MB then)
+            // (only once the ticks left something to collect: a tick that drew nothing new leaves little)
+            long made = GC.GetTotalAllocatedBytes(false);
+            if (made - lastMade > 8 << 20) { lastMade = made; if (IsVisible) GC.Collect(1, GCCollectionMode.Forced, true, false); else GC.Collect(2, GCCollectionMode.Aggressive, true, true); }
             if (!IsVisible && (DateTime.UtcNow - lastTrim).TotalMinutes >= 10) TrimMemory();
+            if (again) { again = false; await Tick(); }
         }
+        bool again; // a page was opened while a tick ran: that tick may have drawn the one before
+        long lastMade;
+        // the window is there to look at: hidden in the tray or minimised, nothing is drawn
+        bool OnScreen => headless || IsVisible && WindowState != WindowState.Minimized;
         void Controls(bool on, string why)
         {
             feltBtn.IsEnabled = on; learnSw.IsEnabled = on; bootSw.IsEnabled = true; // the app owns the Run value
@@ -126,6 +132,9 @@ namespace PacelineApp
             SetConn("ok", "Running");
             learningOff = Bool(s["learning_off"]);
             learnSw.IsChecked = !learningOff;
+            // only the page in front is drawn; the others when they are opened (ShowPage ticks)
+            bool details = headless || OnScreen && (pageIdx == PageOf("Details") || pageIdx == PageOf("Decisions log"));
+            if (!details) { if (OnScreen) Stuck(s["could_not_undo"] as JsonArray ?? new JsonArray()); UpdateTray(modes); return; }
             Lead(s, modes);
             Parts(modes);
             Facts(s);

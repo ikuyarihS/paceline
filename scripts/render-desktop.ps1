@@ -11,12 +11,15 @@
 param([Parameter(Mandatory = $true)][string]$Out)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $repo 'ui\bin\Release\net11.0-windows\PacelineApp.exe'
-$src = Get-ChildItem (Join-Path $repo 'ui') -Filter *.cs | Sort-Object LastWriteTime | Select-Object -Last 1
-if (-not (Test-Path $exe) -or (Get-Item $exe).LastWriteTime -lt $src.LastWriteTime) {
-  & dotnet build (Join-Path $repo 'ui') -c Release -v q -nologo | Out-Null
-  if ($LASTEXITCODE -ne 0) { "render-desktop: dotnet build failed"; exit 1 }
+$bin = $env:PACELINE_BIN
+if (-not $bin) {
+  Push-Location $repo
+  cargo build --release --bin PacelineApp -q
+  $ok = $LASTEXITCODE -eq 0; $bin = Join-Path (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory 'release'
+  Pop-Location
+  if (-not $ok) { "render-desktop: cargo build failed"; exit 1 }
 }
+$exe = Join-Path $bin 'PacelineApp.exe'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 $env:PACELINE_RENDER_TEXT = '1'

@@ -10,16 +10,20 @@ pub fn run_adapter(name: &str, every_secs: u64, mut signals: impl FnMut() -> Val
     let port = crate::bus::port(crate::config::BusCfg::default().port);
     let hub: Option<u32> = std::env::var("PACELINE_HUB_PID").ok().and_then(|s| s.parse().ok());
     let mut cost = crate::bus::Cost::default();
+    crate::kin::children_end_with_me();
+    // (held open: another program that gets the hub's number later is not the hub)
+    #[cfg(windows)]
+    let (owner, mut rest) = (hub.map(crate::kin::Owner::of), crate::kin::Rest::default());
     loop {
         #[cfg(windows)]
-        if let Some(h) = hub {
-            if crate::collectors::live::created(h) == 0 {
-                return;
-            }
+        if owner.as_ref().is_some_and(|o| o.as_ref().is_none_or(|o| o.gone())) {
+            return;
         }
         let s = signals();
         let (cpu, ram) = cost.sample();
         let _ = crate::bus::publish(port, name, &s, cpu, ram);
+        #[cfg(windows)]
+        rest.look();
         std::thread::sleep(std::time::Duration::from_secs(every_secs));
     }
 }

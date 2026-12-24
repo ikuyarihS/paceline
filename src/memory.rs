@@ -374,6 +374,209 @@ pub fn purge_standby() -> Result<(), String> {
     Err("Windows only".into())
 }
 
+// ---------- does a clean help? ----------
+
+/// RAM is this full (share in use) before a clean is ever left out for the measurement.
+pub const CROWDED_PCT: f64 = 80.0;
+/// One clean in ten is left out while RAM is that full.
+pub const LEAVE_OUT: f64 = 0.1;
+/// What is counted after a clean, or after the moment one was left out.
+const AFTER_MS: u64 = 30_000;
+const BEFORE_MS: u64 = 10_000;
+/// Fewer left-out cleans than this say nothing.
+pub const ENOUGH: usize = 20;
+
+/// One clean, or one left out, with what the disk had to read around it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct CleanRow {
+    pub ts: u64,
+    pub left_out: bool,
+    pub used_pct: f64,
+    /// pages a second read back from disk, and MB a second read, in the 10 s before and the 30 s after
+    pub pages_before: f64,
+    pub pages_after: f64,
+    pub read_before: f64,
+    pub read_after: f64,
+}
+
+/// Measures what a clean does to the disk: a random few are left out, and the 30 s after those are compared with the
+/// 30 s after real ones under the same pressure. When a clean is due does not change.
+#[derive(Default, Debug)]
+pub struct CleanStudy {
+    seen: std::collections::VecDeque<(u64, f64, f64)>,
+    open: Option<(CleanRow, u64, Vec<(u64, f64, f64)>)>,
+    pub rows: Vec<CleanRow>,
+    /// finished rows not stored yet
+    pub fresh: Vec<CleanRow>,
+}
+impl CleanStudy {
+    pub fn from_rows(rows: Vec<CleanRow>) -> Self {
+        CleanStudy { rows, ..Default::default() }
+    }
+    /// A clean is due: leave this one out? `dice` is 0..1.
+    pub fn leave_out(on: bool, m: &MemReading, dice: f64) -> bool {
+        on && ram_pct(m) >= CROWDED_PCT && dice < LEAVE_OUT
+    }
+    /// Pages and MB a second read from disk, about once a second.
+    pub fn note(&mut self, ms: u64, pages: f64, read_mb: f64) {
+        self.seen.push_back((ms, pages, read_mb));
+        while self.seen.front().is_some_and(|x| ms.saturating_sub(x.0) > BEFORE_MS) {
+            self.seen.pop_front();
+        }
+        if let Some((_, t, v)) = &mut self.open {
+            // nobody looked for a while (sleep, a stuck engine): that stretch is not measured
+            if v.last().map_or(*t, |x| x.0) + 15_000 < ms {
+                self.open = None;
+                return;
+            }
+            v.push((ms, pages, read_mb));
+            if ms.saturating_sub(*t) >= AFTER_MS {
+                self.close(ms);
+            }
+        }
+    }
+    fn close(&mut self, ms: u64) {
+        let Some((mut r, t, v)) = self.open.take() else { return };
+        // the next clean came a little early: nearly all of the 30 s still counts
+        if v.len() < 5 || ms.saturating_sub(t) + 5_000 < AFTER_MS {
+            return;
+        }
+        (r.pages_after, r.read_after) = means(t, &v);
+        self.rows.push(r);
+        if self.rows.len() > 5_000 {
+            self.rows.remove(0);
+        }
+        self.fresh.push(r);
+    }
+    /// A clean was made now, or left out.
+    pub fn begin(&mut self, ts: u64, ms: u64, left_out: bool, m: &MemReading) {
+        self.close(ms);
+        // only moments that could have been left out are compared
+        if ram_pct(m) < CROWDED_PCT || self.seen.len() < 3 {
+            return;
+        }
+        let v: Vec<_> = self.seen.iter().copied().collect();
+        let (pages_before, read_before) = means(v[0].0.saturating_sub(1_000), &v);
+        self.open = Some((CleanRow { ts, left_out, used_pct: ram_pct(m), pages_before, read_before, ..Default::default() }, ms, vec![]));
+    }
+    pub fn result(&self) -> CleanResult {
+        let mut r = CleanResult { cleans: self.rows.iter().filter(|r| !r.left_out).count(), left_out: self.rows.iter().filter(|r| r.left_out).count(), ..Default::default() };
+        r.pages = compare(&self.rows, |r| r.pages_after);
+        r.reads = compare(&self.rows, |r| r.read_after * 256.0);
+        r.text = match (r.left_out >= ENOUGH, r.pages, r.reads) {
+            (true, Some(p), Some(d)) => {
+                let say = |c: Change, what: &str| {
+                    let span = format!("between {} and {}", pct(c.low), pct(c.high));
+                    if c.low > 0.0 {
+                        format!("{what} went up by {:.0}% ({span})", c.mid)
+                    } else if c.high < 0.0 {
+                        format!("{what} went down by {:.0}% ({span})", -c.mid)
+                    } else {
+                        format!("no clear change in {what} ({span})")
+                    }
+                };
+                let verdict = if p.low > 0.0 || d.low > 0.0 { "Cleaning makes the disk work more here." } else if p.high < 0.0 && d.high <= 0.0 { "Cleaning helps here." } else { "Cleaning makes no clear difference here." };
+                format!("{verdict} In the 30 seconds after a clean, {}, and {}, compared with {} moments when one was left out. 9 in 10 sure.", say(p, "pages read back from disk"), say(d, "disk reads"), r.left_out)
+            }
+            _ => format!("Not enough data yet: {} of {ENOUGH} moments without a clean measured.", r.left_out),
+        };
+        r
+    }
+}
+fn pct(v: f64) -> String {
+    format!("{}{:.0}%", if v > 0.0 { "+" } else { "" }, v)
+}
+/// Average over time, so uneven steps weigh what they lasted.
+fn means(from: u64, v: &[(u64, f64, f64)]) -> (f64, f64) {
+    let (mut t, mut p, mut r, mut all) = (from, 0.0, 0.0, 0.0);
+    for x in v {
+        let d = x.0.saturating_sub(t).max(1) as f64;
+        (p, r, all, t) = (p + x.1 * d, r + x.2 * d, all + d, x.0);
+    }
+    if all > 0.0 { (p / all, r / all) } else { (0.0, 0.0) }
+}
+
+/// A clean against none, %: the middle, and the range that holds it 9 times in 10.
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Change {
+    pub mid: f64,
+    pub low: f64,
+    pub high: f64,
+}
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct CleanResult {
+    pub cleans: usize,
+    pub left_out: usize,
+    pub pages: Option<Change>,
+    pub reads: Option<Change>,
+    pub text: String,
+}
+/// Compared on a log scale (a few moments read a hundred times more than the rest) inside groups that read about as
+/// much before, then put together by how many left-out moments each group has.
+fn compare(rows: &[CleanRow], f: impl Fn(&CleanRow) -> f64) -> Option<Change> {
+    let group = |r: &CleanRow| ((r.pages_before + 1.0).log10().floor() as i32).min(4) * 10 + ((r.read_before + 1.0).log10().floor() as i32).min(4);
+    let mut g: std::collections::BTreeMap<i32, [Vec<f64>; 2]> = Default::default();
+    for r in rows {
+        g.entry(group(r)).or_default()[r.left_out as usize].push((f(r).max(0.0) + 10.0).ln());
+    }
+    let stat = |v: &[f64]| {
+        let m = v.iter().sum::<f64>() / v.len() as f64;
+        (m, v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len() - 1) as f64 / v.len() as f64)
+    };
+    let (mut d, mut var, mut n) = (0.0, 0.0, 0.0);
+    for [with, without] in g.values().filter(|x| x[0].len() >= 3 && x[1].len() >= 3) {
+        let ((a, va), (b, vb), w) = (stat(with), stat(without), without.len() as f64);
+        (d, var, n) = (d + w * (a - b), var + w * w * (va + vb), n + w);
+    }
+    if n < ENOUGH as f64 / 2.0 {
+        return None;
+    }
+    let (d, se) = (d / n, var.sqrt() / n);
+    let p = |x: f64| ((x.exp() - 1.0) * 1000.0).round() / 10.0;
+    Some(Change { mid: p(d), low: p(d - 1.645 * se), high: p(d + 1.645 * se) })
+}
+
+/// The one note at the start of a game with little free RAM.
+#[derive(Default, Debug)]
+pub struct LowRam {
+    game: String,
+    last: u64,
+    start: u64,
+    told: bool,
+}
+/// The same game after a shorter break than this is the same session: nothing is said twice.
+const SESSION_BREAK_SECS: u64 = 600;
+impl LowRam {
+    /// The note to show now, if any. `game`: what runs.
+    pub fn tick(&mut self, on: bool, game: Option<&str>, free_mb: Option<f64>, total_mb: f64, now: u64, holders: impl FnOnce() -> Vec<(String, f64)>) -> Option<serde_json::Value> {
+        let game = game?;
+        if !self.game.eq_ignore_ascii_case(game) || now.saturating_sub(self.last) > SESSION_BREAK_SECS {
+            // a second game started beside the first is the same evening at the same PC
+            if self.last == 0 || now.saturating_sub(self.last) > SESSION_BREAK_SECS {
+                (self.told, self.start) = (false, now);
+            }
+            self.game = game.to_string();
+        }
+        self.last = now;
+        let free = free_mb?;
+        // only the start of a session counts (a game takes its RAM in its first minutes): RAM that runs out later is
+        // the choke's own case
+        if self.told || !on || now.saturating_sub(self.start) > 120 || free >= low_ram_mb(total_mb) {
+            return None;
+        }
+        self.told = true;
+        let top = holders();
+        let list: Vec<String> = top.iter().map(|(n, mb)| format!("{} {}", n, crate::jobs::gb(*mb))).collect();
+        Some(serde_json::json!({"id": now, "game": game, "free_mb": free.round(), "holders": top.iter().map(|(n, mb)| serde_json::json!({"name": n, "mb": mb.round()})).collect::<Vec<_>>(),
+            "title": format!("Only {} of RAM free for {game}", crate::jobs::gb(free)), "text": format!("Most RAM is held by {}. Closing one of them makes room.", list.join(", "))}))
+    }
+}
+/// Too little for a game: under a tenth of the RAM, and never under 2 GB.
+pub fn low_ram_mb(total_mb: f64) -> f64 {
+    (total_mb / 10.0).max(2048.0)
+}
+
 /// Memory now from PDH (no admin): the standby list (its three priority bands) and the free
 /// and zero page list; total from GlobalMemoryStatusEx.
 #[cfg(windows)]
@@ -581,6 +784,70 @@ mod tests {
         assert_eq!(s.released_days.len(), RELEASE_DAYS);
         assert_eq!(s.released_mb, 7400.0, "the total keeps what the trimmed days held");
     }    #[test]
+    fn the_clean_measurement_leaves_out_few_only_when_full_and_finds_what_is_there() {
+        let m = |used: f64| MemReading { standby_mb: 5_000.0, free_mb: 500.0, total_mb: 32_000.0, used_mb: used };
+        assert!(CleanStudy::leave_out(true, &m(28_000.0), 0.05));
+        assert!(!CleanStudy::leave_out(true, &m(28_000.0), 0.1) && !CleanStudy::leave_out(true, &m(20_000.0), 0.0) && !CleanStudy::leave_out(false, &m(28_000.0), 0.0));
+        // what a clean costs in this made-up PC: `extra` times the pages in the 30 s after
+        let run = |extra: f64, n: u64| {
+            let mut s = CleanStudy::default();
+            let (mut ms, mut seed) = (0u64, 7u64);
+            let mut noise = || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                0.5 + (seed >> 33) as f64 / (1u64 << 31) as f64
+            };
+            for i in 0..n {
+                let left_out = i % 10 == 0;
+                (0..12).for_each(|_| { ms += 1_000; s.note(ms, 200.0 * noise(), 5.0 * noise()) });
+                s.begin(ms / 1000, ms, left_out, &m(28_000.0));
+                (0..31).for_each(|_| { ms += 1_000; s.note(ms, 200.0 * noise() * if left_out { 1.0 } else { extra }, 5.0 * noise()) });
+            }
+            s
+        };
+        let few = run(3.0, 100);
+        assert!(few.result().text.starts_with("Not enough data yet: 10 of 20"), "{}", few.result().text);
+        let worse = run(3.0, 400).result();
+        let p = worse.pages.unwrap();
+        assert!(p.low > 150.0 && p.high < 250.0 && worse.text.starts_with("Cleaning makes the disk work more here."), "{}", worse.text);
+        assert!(run(1.0, 400).result().text.starts_with("Cleaning makes no clear difference here."), "{}", run(1.0, 400).result().text);
+        assert!(run(0.3, 400).result().text.starts_with("Cleaning "), "never claims more than it saw");
+        // stored rows are the whole state: a restart goes on
+        assert_eq!(CleanStudy::from_rows(run(3.0, 400).rows).result().text, worse.text);
+        // the PC slept, or the next clean came early: that stretch is not counted
+        let mut s = CleanStudy::default();
+        (1..12).for_each(|i| s.note(i * 1_000, 1.0, 1.0));
+        s.begin(11, 11_000, true, &m(28_000.0));
+        s.note(12_000, 1.0, 1.0);
+        s.note(3_000_000, 1.0, 1.0);
+        assert!(s.rows.is_empty());
+        s.begin(3_000, 3_000_000, true, &m(20_000.0));
+        (1..40).for_each(|i| s.note(3_000_000 + i * 1_000, 1.0, 1.0));
+        assert!(s.rows.is_empty(), "a moment with RAM to spare is not compared");
+    }
+
+    #[test]
+    fn little_ram_at_a_games_start_is_said_once() {
+        let who = || vec![("brave.exe".to_string(), 5_120.0), ("node.exe".to_string(), 2_048.0)];
+        let mut l = LowRam::default();
+        assert!(l.tick(true, None, Some(100.0), 32_000.0, 1_000, who).is_none(), "no game, no note");
+        let n = l.tick(true, Some("PathOfExile.exe"), Some(1_640.0), 32_000.0, 1_002, who).unwrap();
+        assert_eq!(n["title"], "Only 1.6 GB of RAM free for PathOfExile.exe");
+        assert!(n["text"].as_str().unwrap().contains("brave.exe 5.0 GB, node.exe 2.0 GB"));
+        for t in 0..4_000 {
+            assert!(l.tick(true, if t % 7 == 0 { None } else { Some("PathOfExile.exe") }, Some(900.0), 32_000.0, 1_004 + t, who).is_none(), "once a session");
+        }
+        assert!(l.tick(true, Some("HeroesOfTheStorm_x64.exe"), Some(900.0), 32_000.0, 5_010, who).is_none(), "a second game right after is the same evening");
+        assert!(l.tick(true, Some("PathOfExile.exe"), Some(900.0), 32_000.0, 9_000, who).is_some(), "a new session");
+        let mut l = LowRam::default();
+        assert!(l.tick(true, Some("a.exe"), Some(9_000.0), 32_000.0, 10, who).is_none());
+        assert!(l.tick(true, Some("a.exe"), Some(1_000.0), 32_000.0, 60, who).is_some(), "the game took the RAM in its first minutes");
+        let mut l = LowRam::default();
+        (0..200).for_each(|t| assert!(l.tick(true, Some("a.exe"), Some(9_000.0), 32_000.0, 10 + t, who).is_none()));
+        assert!(l.tick(true, Some("a.exe"), Some(1_000.0), 32_000.0, 211, who).is_none(), "not in the middle of a game");
+        assert!(LowRam::default().tick(false, Some("a.exe"), Some(100.0), 32_000.0, 10, who).is_none(), "switched off");
+    }
+
+    #[test]
     fn purges_only_when_both_conditions_hold() {
         let c = MemoryCfg::default();
         let m = |standby: f64, free: f64| MemReading { standby_mb: standby, free_mb: free, total_mb: 16384.0, used_mb: 8000.0 };

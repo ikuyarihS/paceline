@@ -41,6 +41,9 @@ namespace PacelineApp
         public double From, To; public int StepSecs = 20; public bool Live;
         public List<(double A, double B)> Games = new();
         public List<double> Changes = new(), Undos = new();
+        // the readings of this moment, from the engine's status (NaN: none): the end labels show these on every range,
+        // never a stored step, which reaches the disk a minute or more late
+        public double NowCpu = double.NaN, NowRam = double.NaN, NowGpu = double.NaN;
         public double FirstData = double.NaN;
         // samples exist before the range: the shade before the first sample reads "Paceline was not running"
         public bool DataBefore;
@@ -216,43 +219,29 @@ namespace PacelineApp
                         GapLabels.Add((word, box, ga, gb));
                         break;
                     }
-                // the values now, when the last step is at the end of the range: CPU
-                // (the solid line) and RAM (the dashed line) each get a dot and a label
-                // that names it; RAM only when the last step has a RAM reading (no reading: no dot, never 0)
-                var last = Steps[^1];
-                if (To - Mid(last) <= Math.Max(30, StepSecs * 2))
+            }
+            // the values now: CPU (the solid line), RAM (the dashed line) and the graphics load each get a dot and a label
+            // that names it, on every range and however old the last stored step is; with no live reading at all that is said
+            if (Steps.Count > 0 || !double.IsNaN(NowCpu))
+            {
+                var ends = new List<(string Dot, FormattedText Lab, double Y)>();
+                string N(double v) => Math.Round(v).ToString(CultureInfo.InvariantCulture) + "% now";
+                if (!double.IsNaN(NowCpu)) { string cr = Load.Role(NowCpu); ends.Add((cr, Text("CPU " + N(NowCpu), Tokens.FsXs, cr == "calm" ? "t1" : cr, true), Y(NowCpu))); }
+                if (!double.IsNaN(NowRam)) ends.Add(("cat.system", Text("RAM " + N(NowRam), Tokens.FsXs, "t1", true), Y(NowRam)));
+                if (!double.IsNaN(NowGpu)) ends.Add(("t2", Text("GPU " + N(NowGpu), Tokens.FsXs, "t1", true), Y(NowGpu)));
+                foreach (var en in ends) dc.DrawEllipse(B(en.Dot), new Pen(B("s1"), 1), new Point(x1, en.Y), 3.5, 3.5);
+                if (ends.Count == 0) ends.Add((null, Text("no live reading", Tokens.FsXs, "t2"), PadT + 8));
+                // from the highest value down, each label beside its dot, or 2 px under the one above when they would touch;
+                // what then runs out of the plot at the bottom moves the ones above it up as far as needed
+                ends = ends.OrderBy(en => en.Y).ToList();
+                var tops = new double[ends.Count];
+                for (int i = 0; i < ends.Count; i++) tops[i] = Math.Max(i == 0 ? 0 : tops[i - 1] + ends[i - 1].Lab.Height + 2, ends[i].Y - ends[i].Lab.Height / 2);
+                for (int i = ends.Count - 1; i >= 0; i--) tops[i] = Math.Min(tops[i], (i == ends.Count - 1 ? PlotB : tops[i + 1] - 2) - ends[i].Lab.Height);
+                for (int i = 0; i < ends.Count; i++)
                 {
-                    double ex = X(Mid(last));
-                    string cr = Load.Role(last.Avg);
-                    var ends = new List<(string Dot, FormattedText Lab, double Y)>
-                    {
-                        (cr, Text("CPU " + Math.Round(last.Avg).ToString(CultureInfo.InvariantCulture) + "% now", Tokens.FsXs, cr == "calm" ? "t1" : cr, true), Y(last.Avg)),
-                    };
-                    if (!double.IsNaN(last.Ram))
-                        ends.Add(("cat.system", Text("RAM " + Math.Round(last.Ram).ToString(CultureInfo.InvariantCulture) + "% now", Tokens.FsXs, "t1", true), Y(last.Ram)));
-                    foreach (var en in ends) dc.DrawEllipse(B(en.Dot), new Pen(B("s1"), 1), new Point(ex, en.Y), 3.5, 3.5);
-                    // each label first inside [0, PlotB - its height] on its own (gate: CPU near 0 and RAM near 100 ran one off
-                    // the chart), then, when the two would touch, pushed 2 px apart around the line between them (the higher
-                    // value above) and the pair moved as one back inside
-                    var tops = ends.Select(en => Math.Max(0, Math.Min(PlotB - en.Lab.Height, en.Y - en.Lab.Height / 2))).ToArray();
-                    if (ends.Count == 2)
-                    {
-                        int hi = ends[0].Y <= ends[1].Y ? 0 : 1, lo = 1 - hi;
-                        double hh = ends[hi].Lab.Height, lh = ends[lo].Lab.Height;
-                        if (tops[hi] + hh + 2 > tops[lo])
-                        {
-                            double mid = (tops[hi] + hh + tops[lo]) / 2;
-                            tops[hi] = mid - hh - 1; tops[lo] = mid + 1;
-                            double shift = tops[hi] < 0 ? -tops[hi] : tops[lo] + lh > PlotB ? PlotB - (tops[lo] + lh) : 0;
-                            tops[hi] += shift; tops[lo] += shift;
-                        }
-                    }
-                    for (int i = 0; i < ends.Count; i++)
-                    {
-                        var at = new Point(ex + Tokens.LabelGap, tops[i]);
-                        dc.DrawText(ends[i].Lab, at);
-                        EndLabels.Add((ends[i].Lab.Text, new Rect(at, new Size(ends[i].Lab.WidthIncludingTrailingWhitespace, ends[i].Lab.Height))));
-                    }
+                    var at = new Point(x1 + Tokens.LabelGap, tops[i]);
+                    dc.DrawText(ends[i].Lab, at);
+                    EndLabels.Add((ends[i].Lab.Text, new Rect(at, new Size(ends[i].Lab.WidthIncludingTrailingWhitespace, ends[i].Lab.Height))));
                 }
             }
             // Paceline's changes (up ticks) and undos (down ticks) under the axis
@@ -290,7 +279,7 @@ namespace PacelineApp
                 var cp = new Pen(B("t3"), 1); cp.Freeze();
                 dc.DrawLine(cp, new Point(x, PadT), new Point(x, PlotB));
                 string when = Format.Local(p.T0).ToString(To - From > 2 * 86400 ? "ddd HH:mm" : "HH:mm", CultureInfo.CurrentCulture);
-                string ram = double.IsNaN(p.Ram) ? "" : $", RAM {Math.Round(p.Ram)}% in use";
+                string ram = (double.IsNaN(p.Ram) ? "" : $", RAM {Math.Round(p.Ram)}% in use") + (double.IsNaN(p.Gpu) ? "" : $", GPU {Math.Round(p.Gpu)}%");
                 string txt = (Live ? $"{when}: CPU {Math.Round(p.Avg)}%" : $"{when}: CPU average {Math.Round(p.Avg)}%, low {Math.Round(p.Min)} to high {Math.Round(p.Max)}%") + ram;
                 var tt = Text(txt, Tokens.FsXs, "t1");
                 double bw = tt.Width + 2 * Tokens.Sp2, bh = tt.Height + Tokens.Sp1 * 2;

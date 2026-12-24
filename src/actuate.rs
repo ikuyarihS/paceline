@@ -244,7 +244,7 @@ mod win {
         if created != who.created || !exe.eq_ignore_ascii_case(who.exe) {
             return Err(ActError::NotSame(format!("pid {pid} is now {exe}, not {} (exe or creation time differ)", who.exe)));
         }
-        if let Some(why) = crate::safety::ac_guard(&path) {
+        if let Some(why) = crate::safety::ac_guard_now(&path) {
             return Err(ActError::Os(why));
         }
         if let Some(why) = ac.refuse(pid, &path, created, crate::util::now_secs()) {
@@ -478,12 +478,28 @@ mod win {
         Ok(())
     }
 
-    fn powercfg(args: &[&str]) -> Result<String, String> {
-        let o = crate::util::hidden("powercfg.exe").args(args).output().map_err(|e| e.to_string())?;
-        if !o.status.success() {
-            return Err(format!("powercfg {:?} failed", args));
+    /// The power plan through Windows' own calls: powercfg.exe, started twice per switch, is read from the disk on the
+    /// sampling thread (21 of 176 gaps in the samples of 21 to 23 Dec 2026 had a power plan row, the longest 35 s).
+    fn active_plan() -> Result<String, String> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::System::Power::PowerGetActiveScheme;
+        unsafe {
+            let mut g: *mut windows_sys::core::GUID = std::ptr::null_mut();
+            let e = PowerGetActiveScheme(std::ptr::null_mut(), &mut g);
+            if e != 0 || g.is_null() {
+                return Err(format!("no active scheme ({e})"));
+            }
+            let v = *g;
+            LocalFree(g as _);
+            let d = v.data4;
+            Ok(format!("{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", v.data1, v.data2, v.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]))
         }
-        Ok(String::from_utf8_lossy(&o.stdout).to_string())
+    }
+    fn set_plan(guid: &str) -> Result<(), String> {
+        let h: String = guid.trim().chars().filter(|c| *c != '-').collect();
+        let n = u128::from_str_radix(&h, 16).ok().filter(|_| h.len() == 32).ok_or_else(|| format!("'{guid}' is no power plan"))?;
+        let e = unsafe { windows_sys::Win32::System::Power::PowerSetActiveScheme(std::ptr::null_mut(), &windows_sys::core::GUID::from_u128(n)) };
+        if e == 0 { Ok(()) } else { Err(format!("the power plan was not switched ({e})")) }
     }
 
     impl WinActuator {
@@ -497,6 +513,14 @@ mod win {
                         Restraint::Light => {
                             set_class(h, 0x4000)?;
                             let _ = set_io(h, 1);
+                        }
+                        Restraint::Calm => {
+                            set_class(h, 0x4000)?;
+                            let _ = set_io(h, 1);
+                            let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[crate::jobs::LOW_MEMORY]);
+                            if self.hybrid {
+                                let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 1, 1]);
+                            }
                         }
                         Restraint::Full => {
                             set_class(h, 0x40)?;
@@ -529,7 +553,7 @@ mod win {
                     let (c, io) = decode_restraint_before(before).ok_or("bad before")?;
                     set_class(h, c)?;
                     let _ = set_io(h, io);
-                    if *level == Restraint::Full {
+                    if *level != Restraint::Light {
                         let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[restraint_memory(before)]);
                         if self.hybrid {
                             let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 0, 0]);
@@ -555,9 +579,9 @@ mod win {
         fn change(&mut self, pid: u32, who: Ident, a: &Action, journal: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<String, ActError> {
             if let Action::PowerPlan(p) = a {
                 let guid = plan_guid(p).ok_or_else(|| ActError::Os("unknown plan".into()))?;
-                let before = parse_active_scheme(&powercfg(&["/getactivescheme"]).map_err(ActError::Os)?).ok_or_else(|| ActError::Os("no active scheme".into()))?;
+                let before = active_plan().map_err(ActError::Os)?;
                 journal(&before).map_err(ActError::Journal)?;
-                powercfg(&["/setactive", guid]).map_err(ActError::Os)?;
+                set_plan(guid).map_err(ActError::Os)?;
                 return Ok(before);
             }
             // one handle: identity verified on it, the before read on it, the change written through it
@@ -576,7 +600,7 @@ mod win {
 
         fn undo(&mut self, pid: u32, who: Ident, a: &Action, before: &str) -> Result<(), ActError> {
             if let Action::PowerPlan(_) = a {
-                powercfg(&["/setactive", before]).map_err(ActError::Os)?;
+                set_plan(before).map_err(ActError::Os)?;
                 return Ok(());
             }
             if matches!(a, Action::Suspend) && before == PAUSED_BY_HANDLE {
@@ -662,6 +686,7 @@ mod tests {
             (Action::Priority(Priority::BelowNormal), Action::Priority(Priority::AboveNormal)),
             (Action::IoPriority(IoPriority::Low), Action::IoPriority(IoPriority::Normal)),
             (Action::Priority(Priority::AboveNormal), Action::Restrain(Restraint::Light)),
+            (Action::Priority(Priority::AboveNormal), Action::Restrain(Restraint::Calm)),
             (Action::Priority(Priority::Normal), Action::Suspend),
         ];
         // A job governor on the test machine (governor2) may re-prioritise this test's own child

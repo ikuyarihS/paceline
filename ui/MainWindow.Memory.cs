@@ -112,6 +112,7 @@ namespace PacelineApp
                 else memSees.Children.Add(Row2("Released", "Not measured by this helper version. Set up again to measure it."));
                 if (hs?["last_ok"] is JsonValue lo && lo.TryGetValue<bool>(out var ok) && !ok && !string.IsNullOrEmpty(Str(hs["last_error"]))) memSees.Children.Add(Row2("Last try", "Failed: " + Str(hs["last_error"])));
             }
+            if (!off && helper) CleanerRows(ovStatus?["status"] as JsonObject);
             if (memSees.Children.Count == 0) memSees.Children.Add(Txt(off ? "Nothing: it is off." : "Nothing yet.", Tokens.FsSm, "t2"));
             bool paused = m?["paused_by_learner"] is JsonValue pv && pv.TryGetValue<bool>(out var p0) && p0;
             // design gate J-D6: the cost in the Process, Fans and RecBox cards' words (DESIGN.md D-9): its checks in the

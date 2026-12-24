@@ -15,6 +15,7 @@ function Test-Row([bool]$ok, [string]$what) { if ($ok) { "ok   $what" } else { "
 if (-not (Test-Path "$Bin\paceline-engine.exe")) { "unmeasured: no engine at $Bin"; exit 2 }
 $R = Join-Path $Scratch ("note2-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force "$R\data\store" | Out-Null
+Copy-Item "$Bin\paceline-engine.exe" $R  # started from here, so a build into $Bin never meets a running file
 "{`"view`":{`"port`":$Port},`"bus`":{`"port`":$($Port + 50)},`"restraint`":{`"enabled`":false},`"power`":{`"enabled`":false},`"hold`":{`"enabled`":false},`"learner`":{`"enabled`":false},`"update`":{`"auto`":false},`"collective`":{`"download_packs`":false}}" | Set-Content -Encoding ascii "$R\data\config.json"
 # day-1 defaults act (power plan, game hold of governor2's jobs): every acting part is off here; own mutex names and
 # bus port, because the owner's running Paceline holds the default ones
@@ -32,7 +33,7 @@ try {
   # undo would set the class back to 0x20 (Normal): any write shows as Normal
   '{"id":7,"ts":' + $ts + ',"kind":"live","feature":"rules","pid":' + $ping.Id + ',"exe":"PING.EXE","action":{"priority":"below_normal"},"reason":"rule ping","before":"0x20"}' | Set-Content -Encoding ascii "$R\data\store\journal-$day.jsonl"
   $env:PACELINE_ROOT = $R
-  function Start-Engine { $e = Start-Process -FilePath "$Bin\paceline-engine.exe" -WindowStyle Hidden -PassThru; Start-Sleep 8; $e }
+  function Start-Engine { $e = Start-Process -FilePath "$R\paceline-engine.exe" -WindowStyle Hidden -PassThru; Start-Sleep 8; $e }
   function Stop-Engine($e) { & "$Bin\paceline.exe" stop | Out-Null; Start-Sleep 3; if (-not $e.HasExited) { Stop-Process -Id $e.Id -Force } }
   function Read-Journal { Get-Content "$R\data\store\journal-*.jsonl" | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json } }
   $eng = Start-Engine

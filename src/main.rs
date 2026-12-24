@@ -37,13 +37,17 @@ const USAGE: &str = "paceline <command>
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = install_root();
+    // whatever a command starts ends with it; only the launcher's engine is on its own (src/kin.rs)
+    if args.first().is_none_or(|a| a != "run") {
+        paceline::kin::children_end_with_me();
+    }
     let r = match args.first().map(|s| s.as_str()) {
         Some("run") => launcher(&root),
         Some("engine") if !paceline::util::single_instance(paceline::util::ENGINE_MUTEX) => Err("another Paceline engine already runs in this session".into()),
         Some("engine") => run_engine(&root).map(|c| println!("engine exited {c}")),
         Some("stop") => {
             // state/stop is the request (the engine removes it when its undo is saved); state/stop-asked stays, with a new
-            // text for every stop: the app compares it with the text it found at its start (ui/Engine.cs Ensure)
+            // text for every stop: the app compares it with the text it found at its start (src/app/engine.rs ensure)
             let d = root.join("state");
             let _ = std::fs::create_dir_all(&d);
             let asked = || std::fs::write(d.join("stop-asked"), format!("{} {}", paceline::util::now_ms(), std::process::id())).is_ok();
@@ -90,6 +94,14 @@ fn main() {
             })
         }
         Some("update") if args.get(1).map(|s| s.as_str()) == Some("rollback") => {
+            // an engine that crashed may have left changes the older version cannot read: undone first. Going back is never
+            // refused for it (the version that is left may not start at all)
+            let st = updater::load_state(&root);
+            if !st.previous.is_empty() {
+                if let Err(e) = paceline::engine::undo_left(&root, &st.current, || ()) {
+                    eprintln!("the changes of a crashed engine could not be undone first: {e}");
+                }
+            }
             updater::go_back(&root).map(|v| {
                 settle_status(&root);
                 println!("rolled back to {v}; restart the launcher")
@@ -141,7 +153,7 @@ fn main() {
     };
     if let Err(e) = r {
         eprintln!("error: {e}");
-        // the app tells a refusal (put the version in use back) from a failure that may pass (ui/Updates.cs Adopt)
+        // the app tells a refusal (put the version in use back) from a failure that may pass (src/app/updates.rs adopt)
         std::process::exit(if e.starts_with(updater::NOT_TAKEN) { 3 } else if e.starts_with(updater::NOT_NEWER) { 4 } else { 1 });
     }
 }
@@ -174,6 +186,8 @@ fn run_engine(root: &Path) -> Result<i32, String> {
 
 fn launcher(root: &Path) -> Result<(), String> {
     paceline::util::no_error_boxes();
+    let (beat, mine) = (paceline::kin::Beat::new(paceline::kin::ENGINE_BEAT), paceline::kin::Beat::new(paceline::kin::LAUNCHER_BEAT));
+    let (mut hub, mut pause, mut rest) = (paceline::kin::HubWatch::new(root), paceline::kin::Pause::default(), paceline::kin::Rest::default());
     // one launcher per session: a second chain (two starters, or the app starting one while this
     // session runs) leaves supervising, and the stop file, to the running one
     if !paceline::util::single_instance(paceline::util::SESSION_MUTEX) {
@@ -212,6 +226,16 @@ fn launcher(root: &Path) -> Result<(), String> {
             exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("paceline-engine.exe");
         }
         let probation = matches!(launch, Launch::Probation(_));
+        // an older version comes back: what a crashed newer one left is undone before it, by one that can read it
+        let own = env!("CARGO_PKG_VERSION");
+        let left = match &launch {
+            Launch::RolledBack { from, .. } => Some(from.as_str()),
+            _ if matches!((Version::parse(&ver), Version::parse(own)), (Ok(a), Ok(b)) if a < b) => Some(own),
+            _ => None,
+        };
+        if let Some(Err(e)) = left.map(|from| paceline::engine::undo_left(root, from, || mine.set())) {
+            engine_event(root, &format!("the changes of a crashed engine could not be undone before going back: {e}"));
+        }
         let started = std::time::SystemTime::now();
         let child = paceline::util::hidden(&exe.to_string_lossy()).env("PACELINE_ROOT", root).env(paceline::util::SESSION_ENV, session).spawn();
         let mut child = match child {
@@ -226,9 +250,25 @@ fn launcher(root: &Path) -> Result<(), String> {
         };
         session = paceline::util::SESSION_JUDGED;
         let mut marked = false;
+        let born = paceline::util::awake_secs();
+        let (mut quiet, mut spoke) = (paceline::kin::Silence::default(), false);
+        beat.take();
         let code = loop {
             if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
                 break s.code().unwrap_or(1);
+            }
+            mine.set();
+            hub.tick(paceline::util::awake_secs());
+            rest.look();
+            // an engine that gives no sign of life any more is ended; the next one undoes what it left (its first start
+            // reads the store and can take longer; an older engine never gives a sign and is not judged)
+            let alive = beat.take();
+            spoke |= alive;
+            if quiet.look(paceline::util::awake_secs(), alive, paceline::kin::HUNG_SECS) && spoke {
+                engine_event(root, "the engine gave no sign of life for 3 minutes: ended and started again");
+                let _ = child.kill();
+                let _ = child.wait();
+                break -1;
             }
             if !marked {
                 let h = updater::health_path(root, &ver);
@@ -277,9 +317,28 @@ fn launcher(root: &Path) -> Result<(), String> {
         match code {
             0 => return Ok(()),
             paceline::engine::EXIT_UPDATE => continue,
-            _ => std::thread::sleep(std::time::Duration::from_secs(10)),
+            // the first wait is 10 s, each one after it longer: an engine that cannot run is not started in a loop
+            _ => {
+                let now = paceline::util::awake_secs();
+                let wait = pause.ended(now, now - born);
+                let until = now + wait;
+                // a stop asked meanwhile ends the session: the engine that starts next would only obey it
+                while paceline::util::awake_secs() < until && !root.join("state").join("stop").exists() {
+                    mine.set();
+                    hub.tick(paceline::util::awake_secs());
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
         }
     }
+}
+
+/// A row for the launcher's own acts, next to the engine's events.
+fn engine_event(root: &Path, what: &str) {
+    let mut s = paceline::storage::Store::new(&data_dir(root).join("store"), 30, u64::MAX);
+    let now = paceline::util::now_secs();
+    s.push("events", &serde_json::json!({"ts": now, "event": what}));
+    let _ = s.flush(now);
 }
 
 fn status(root: &Path) -> Result<(), String> {
@@ -313,6 +372,8 @@ fn status(root: &Path) -> Result<(), String> {
         .filter(|e| e.before != paceline::actuate::PAUSED_BY_HANDLE || paceline::util::mutex_exists(paceline::util::ENGINE_MUTEX))
         .cloned()
         .collect();
+    let q = &cfg.pressure;
+    println!("when the PC chokes: {}", if !q.enabled || !cfg.restraint.enabled { "nothing (pressure.enabled or restraint.enabled is false)".to_string() } else { format!("background apps are slowed{}{}", if q.games { ", and for as long as a game runs" } else { "" }, if q.pause && h.enabled && !h.roots().is_empty() { format!(", your jobs paused after {} s when that is not enough", q.pause_after_secs) } else { String::new() }) });
     let paused = paceline::jobs::paused(&open);
     for g in paused.as_array().into_iter().flatten() {
         println!("paused now: {} processes for {} s ({}): {}", g["count"], paceline::util::now_secs().saturating_sub(g["since"].as_u64().unwrap_or(0)), g["part"].as_str().unwrap_or(""), g["why"].as_str().unwrap_or(""));
@@ -473,8 +534,10 @@ fn rules_list(root: &Path, as_json: bool) -> Result<(), String> {
     let (goals, goals_warning) = paceline::config::GoalsCfg::load_checked(&d, None);
     let mut v = paceline::rules::list(&cfg, &goals, &journal, &running, now, best, topo.hybrid());
     // the app shows this above the goal switches (an unreadable goals.json never reads as "on")
-    v["goals_warning"] = serde_json::json!(goals_warning);
-    if let Some(w) = &goals_warning {
+    let pressure_warning = paceline::config::load_pressure(&d, None).1;
+    let warnings: Vec<String> = goals_warning.into_iter().chain(pressure_warning).collect();
+    v["goals_warning"] = serde_json::json!(if warnings.is_empty() { None } else { Some(warnings.join(". ")) });
+    for w in &warnings {
         if !as_json {
             println!("warning: {w}");
         }

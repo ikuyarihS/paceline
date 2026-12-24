@@ -15,8 +15,9 @@ using System.Text;
 namespace PacelineApp
 {
     // Ram: the average share of RAM in use in the step (NaN: no sample of the step has one; engines before the RAM reading)
+    // Gpu: the average graphics load (3D), NaN when no sample of the step has one
     // Awake: seconds the PC had been awake at a live sample (src/util.rs awake_secs; NaN: not reported)
-    internal sealed class LoadStep { public double T0, Avg, Min, Max, SatFrac, Ram = double.NaN, Awake = double.NaN; public int N; }
+    internal sealed class LoadStep { public double T0, Avg, Min, Max, SatFrac, Ram = double.NaN, Gpu = double.NaN, Awake = double.NaN; public int N; }
     internal sealed class LoadDay { public DateTime Day; public double Avg = -1, BusiestHourAvg = -1, MaxedMin; public int BusiestHour = -1, N; }
 
     internal static class LoadHistory
@@ -24,7 +25,7 @@ namespace PacelineApp
         public const int Step = 20;
         public const double Saturated = 85, BusyFrom = 50;
         // RamSum / RamN: samples with a RAM reading; G: samples with a game running (the "games" list not empty)
-        sealed class Agg { public double Sum, Min = double.MaxValue, Max = double.MinValue, RamSum; public int N, Sat, RamN, G; }
+        sealed class Agg { public double Sum, Min = double.MaxValue, Max = double.MinValue, RamSum, GpuSum; public int N, Sat, RamN, GpuN, G; }
         sealed class FileAgg { public long Len, Off; public DateTime Mt; public SortedDictionary<long, Agg> Steps = new(); }
         static readonly Dictionary<string, FileAgg> cache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -92,7 +93,7 @@ namespace PacelineApp
             if (carry.Count > 0) fa.Len = -1;
         }
 
-        static readonly byte[] KTs = Encoding.ASCII.GetBytes("\"ts\":"), KTotal = Encoding.ASCII.GetBytes("\"total\":"), KRam = Encoding.ASCII.GetBytes("\"ram\":"),
+        static readonly byte[] KTs = Encoding.ASCII.GetBytes("\"ts\":"), KTotal = Encoding.ASCII.GetBytes("\"total\":"), KRam = Encoding.ASCII.GetBytes("\"ram\":"), KGpu = Encoding.ASCII.GetBytes("\"gpu\":"),
             KGames = Encoding.ASCII.GetBytes("\"games\":[");
         static void Line(byte[] b, int s, int len, FileAgg fa)
         {
@@ -102,6 +103,8 @@ namespace PacelineApp
             if (!fa.Steps.TryGetValue(k, out var a)) fa.Steps[k] = a = new Agg();
             a.Sum += tot; a.N++; a.Min = Math.Min(a.Min, tot); a.Max = Math.Max(a.Max, tot); if (tot > Saturated) a.Sat++;
             if (!double.IsNaN(ram)) { a.RamSum += ram; a.RamN++; }
+            double gpu = Num(b, s, len, KGpu);
+            if (!double.IsNaN(gpu)) { a.GpuSum += gpu; a.GpuN++; }
             int g = Find(b, s, len, KGames);
             if (g >= 0 && g < s + len && b[g] != (byte)']') a.G++;
         }
@@ -131,20 +134,38 @@ namespace PacelineApp
         }
 
         // [from, to] in steps of `step` seconds: average, low, high and the share over 85% of the samples in each
-        public static List<LoadStep> Range(string dataDir, double from, double to, int step)
+        // `live`: the engine's own 20 s steps of the last quarter of an hour (status "steps"), for what has not reached the
+        // disk yet: the line runs up to now with no hole between the stored part and the live one
+        public static List<LoadStep> Range(string dataDir, double from, double to, int step, System.Text.Json.Nodes.JsonArray live = null)
         {
+            var stored = Steps(dataDir, from, to);
+            long lastKey = stored.Count > 0 ? stored[^1].Key : long.MinValue;
+            foreach (var l in (live ?? new()).OfType<System.Text.Json.Nodes.JsonArray>())
+            {
+                double V(int i) => i < l.Count && l[i] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<double>(out var x) ? x : double.NaN;
+                double t0 = V(0), avg = V(1); int n = double.IsNaN(V(6)) ? 0 : (int)V(6);
+                if (double.IsNaN(t0) || double.IsNaN(avg) || n < 1 || t0 < from || t0 > to) continue;
+                long k = (long)Math.Floor(t0 / Step);
+                // the newest stored step is often half written: the engine's has all of its samples
+                if (k < lastKey || k == lastKey && stored[^1].Value.N >= n) continue;
+                if (k == lastKey) stored.RemoveAt(stored.Count - 1);
+                var a = new Agg { Sum = avg * n, N = n, Min = V(2), Max = V(3), Sat = double.IsNaN(V(7)) ? 0 : (int)V(7) };
+                if (!double.IsNaN(V(4))) { a.RamSum = V(4) * n; a.RamN = n; }
+                if (!double.IsNaN(V(5))) { a.GpuSum = V(5) * n; a.GpuN = n; }
+                stored.Add(new(k, a)); lastKey = k;
+            }
             var res = new List<LoadStep>();
-            LoadStep cur = null; double sum = 0, ramSum = 0; int sat = 0, ramN = 0; long ck = long.MinValue;
-            void Close() { cur.Avg = sum / cur.N; cur.SatFrac = (double)sat / cur.N; cur.Ram = ramN > 0 ? ramSum / ramN : double.NaN; res.Add(cur); }
-            foreach (var kv in Steps(dataDir, from, to))
+            LoadStep cur = null; double sum = 0, ramSum = 0, gpuSum = 0; int sat = 0, ramN = 0, gpuN = 0; long ck = long.MinValue;
+            void Close() { cur.Avg = sum / cur.N; cur.SatFrac = (double)sat / cur.N; cur.Ram = ramN > 0 ? ramSum / ramN : double.NaN; cur.Gpu = gpuN > 0 ? gpuSum / gpuN : double.NaN; res.Add(cur); }
+            foreach (var kv in stored)
             {
                 long k = (long)Math.Floor(kv.Key * (double)Step / step);
                 if (k != ck)
                 {
                     if (cur != null) Close();
-                    cur = new LoadStep { T0 = k * (double)step, Min = double.MaxValue, Max = double.MinValue }; sum = 0; sat = 0; ramSum = 0; ramN = 0; ck = k;
+                    cur = new LoadStep { T0 = k * (double)step, Min = double.MaxValue, Max = double.MinValue }; sum = 0; sat = 0; ramSum = 0; ramN = 0; gpuSum = 0; gpuN = 0; ck = k;
                 }
-                var a = kv.Value; cur.N += a.N; sum += a.Sum; sat += a.Sat; ramSum += a.RamSum; ramN += a.RamN; cur.Min = Math.Min(cur.Min, a.Min); cur.Max = Math.Max(cur.Max, a.Max);
+                var a = kv.Value; cur.N += a.N; sum += a.Sum; sat += a.Sat; ramSum += a.RamSum; ramN += a.RamN; gpuSum += a.GpuSum; gpuN += a.GpuN; cur.Min = Math.Min(cur.Min, a.Min); cur.Max = Math.Max(cur.Max, a.Max);
             }
             if (cur != null) Close();
             return res;

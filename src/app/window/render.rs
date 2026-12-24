@@ -1,0 +1,412 @@
+//! `PacelineApp.exe --render <dir> [--fixture <status.json>]`: the window's pages drawn to PNG files, no window made. A
+//! fixture is a saved /api/status reply; next to it lie the other saved replies (bus.json, rules.json, games.json,
+//! memory.json, procs.json, choke.json, update\*.json, data\). `--fixture live` reads the running Paceline. No fixture: the
+//! not-running view. With PACELINE_RENDER_TEXT=1 every text's box goes to <png>.txt, CUT when it does not fit.
+use super::data::{self, RANGES};
+use super::history::Store;
+use super::pages::{plugins, rules};
+use super::procs::Usage;
+use super::*;
+use crate::updates::Info;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const NARROW: f32 = 420.0;
+/// The page's width in the smallest window: less the frame and the scroll bar.
+const SMALLEST: f32 = MIN_W - 34.0;
+
+struct Set {
+    out: PathBuf,
+    stem: String,
+    reply: Option<Value>,
+    dir: PathBuf,
+    bus: Option<Value>,
+    rules: Option<Value>,
+    games: Option<Value>,
+    memory: Option<Value>,
+    procs: Usage,
+    import: Option<Value>,
+    n: usize,
+    bad: usize,
+    store: Store,
+}
+fn read(p: &Path) -> Option<Value> {
+    serde_json::from_str(paceline::util::strip_bom(&std::fs::read_to_string(p).ok()?)).ok()
+}
+
+/// What a picture shows besides the data.
+type Tweak<'t> = &'t dyn Fn(&mut App);
+struct Shot<'t> {
+    name: &'t str,
+    page: usize,
+    dark: bool,
+    w: f32,
+    dpi: f32,
+    range: usize,
+    off: bool,
+    tweak: Option<Tweak<'t>>,
+}
+impl Set {
+    fn app(&mut self, s: &Shot) -> App {
+        let mut a = App::new(true, s.dark, s.w);
+        a.page = s.page;
+        a.l.range = s.range;
+        a.d.dir = self.dir.clone();
+        (a.d.tried, a.d.on, a.d.boot) = (true, !s.off, Some(true));
+        let now = self.reply.as_ref().and_then(|r| r["status"]["ts"].as_f64());
+        a.d.now = now;
+        (a.d.bus, a.d.rules, a.d.games, a.d.memory) = (self.bus.clone(), self.rules.clone(), self.games.clone(), self.memory.clone());
+        a.l.import = self.import.clone().map(Ok);
+        if let Some(r) = self.reply.clone().filter(|_| !s.off) {
+            (a.d.reply, a.d.up, a.d.ever) = (r, true, true);
+        }
+        if let Some(t) = now {
+            a.d.ov = Arc::new(self.store.overview(&self.dir, t));
+            a.d.load = Arc::new(data::load(&mut self.store, &self.dir, s.range, t, &a.d.reply));
+            a.d.procs = Arc::new(self.procs.clone());
+        }
+        a
+    }
+    fn shot(&mut self, s: Shot) {
+        let mut a = self.app(&s);
+        if let Some(t) = s.tweak {
+            t(&mut a);
+        }
+        let png = self.out.join(format!("{}-{}-{}-{:.0}{}.png", self.stem, s.name, if s.dark { "dark" } else { "light" }, s.w, if s.dpi > 96.0 { "@150" } else { "" }));
+        match picture(&mut a, s.dpi, &png.to_string_lossy()) {
+            Ok(()) => self.n += 1,
+            Err(e) => {
+                eprintln!("error: {}: {e}", png.display());
+                self.bad += 1;
+            }
+        }
+    }
+    /// Light and dark, wide and narrow.
+    fn four(&mut self, name: &str, page: usize, tweak: Tweak) {
+        for dark in [false, true] {
+            for w in [WIN_W, NARROW] {
+                self.shot(Shot { name, page, dark, w, dpi: 96.0, range: 1, off: false, tweak: Some(tweak) });
+            }
+        }
+    }
+}
+
+pub fn all(out: &Path, fixture: Option<&str>) -> i32 {
+    let live = fixture == Some("live");
+    let file = fixture.filter(|_| !live).map(PathBuf::from);
+    let reply = if live { crate::engine::status().ok() } else { file.as_ref().and_then(|f| read(f)) };
+    if fixture.is_some() && reply.is_none() {
+        eprintln!("error: no status to draw from {}", fixture.unwrap_or(""));
+        return 1;
+    }
+    if let Err(e) = std::fs::create_dir_all(out) {
+        eprintln!("error: {}: {e}", out.display());
+        return 1;
+    }
+    let fdir = file.as_ref().and_then(|f| f.parent()).map(|p| p.to_path_buf()).unwrap_or_default();
+    let near = |n: &str| file.as_ref().and_then(|_| read(&fdir.join(n)));
+    let stem = file.as_ref().and_then(|f| f.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or(if live { "live" } else { "offline" }.into());
+    let mut s = Set {
+        out: out.to_path_buf(),
+        reply,
+        dir: if live { data::data_dir() } else { fdir.join("data") },
+        bus: if live { paceline::bus::read(crate::base::bus_port()).ok() } else { near("bus.json") },
+        rules: if live { crate::rules::json_of(&["rules", "--json"]) } else { near("rules.json") },
+        games: if live { crate::rules::json_of(&["games", "--json"]) } else { near("games.json") },
+        memory: if live { crate::base::json(&data::data_dir().join("memory.json")) } else { near("memory.json") },
+        procs: if live { super::procs::Sampler::default().look_for(Duration::from_secs(2)) } else { near("procs.json").map(|v| Usage::from_json(&v)).unwrap_or_default() },
+        import: near("import-preview.json"),
+        stem: stem.clone(),
+        n: 0,
+        bad: 0,
+        store: Store::default(),
+    };
+    let titles: Vec<String> = PAGES.iter().map(|p| p.to_lowercase().replace(' ', "-")).collect();
+    let plain = |name, page, dark, w, dpi| Shot { name, page, dark, w, dpi, range: 1, off: false, tweak: None };
+    // every page of the main fixture; the Overview of every other one; the log with its first group open
+    let open_log = |a: &mut App| {
+        if let Some(x) = a.d.reply["recent"].as_array().and_then(|r| r.iter().map(|e| e["feature"].as_str().unwrap_or("")).min_by_key(|f| fmt::PART_ORDER.iter().position(|p| p == f).unwrap_or(99)).map(String::from)) {
+            a.l.open.insert(format!("log:{x}"));
+        }
+    };
+    let pages = if s.reply.is_some() && (stem == "status" || live) { PAGES.len() } else { 1 };
+    for (p, name) in titles.iter().enumerate().take(pages) {
+        for dark in [false, true] {
+            for (w, dpi) in [(WIN_W, 96.0), (NARROW, 96.0), (WIN_W, 144.0)] {
+                s.shot(Shot { tweak: (p == LOG).then_some(&open_log), ..plain(name, p, dark, w, dpi) });
+            }
+        }
+    }
+    if s.reply.is_none() || live {
+        println!("rendered {} views into {}", s.n, out.display());
+        return (s.bad > 0) as i32;
+    }
+    match stem.as_str() {
+        "status-jobs" => {
+            // something is paused: the smallest window too, and the Details page (its Right now card)
+            s.shot(plain("overview", OVERVIEW, false, SMALLEST, 96.0));
+            for w in [WIN_W, SMALLEST] {
+                s.shot(plain("details", DETAILS, false, w, 96.0));
+            }
+        }
+        "status-ram-close" => {
+            // CPU and RAM a few points apart at the end: the end labels must not touch
+            for dark in [false, true] {
+                for w in [WIN_W, NARROW] {
+                    s.shot(Shot { range: 0, ..plain("overview-live6m", OVERVIEW, dark, w, 96.0) });
+                }
+            }
+            for w in [640.0, 700.0, 760.0, 820.0, 860.0, 900.0, 940.0] {
+                s.shot(plain("widths", OVERVIEW, false, w, 96.0));
+            }
+            if let Some(m) = s.memory.clone() {
+                memory_states(&mut s, m);
+            }
+        }
+        "status-day" => {
+            for dark in [false, true] {
+                for w in [WIN_W, NARROW] {
+                    s.shot(Shot { off: true, ..plain("overview-off", OVERVIEW, dark, w, 96.0) });
+                    for (r, n) in [(0, "overview-live6m"), (2, "overview-24h"), (3, "overview-7d")] {
+                        s.shot(Shot { range: r, ..plain(n, OVERVIEW, dark, w, 96.0) });
+                    }
+                }
+            }
+            choke_states(&mut s, near("choke.json"), read(&fdir.join("ram-close").join("memory.json")));
+            old_labels(&mut s);
+            for only in [false, true] {
+                let node = move |a: &mut App| {
+                    a.l.open.insert("proc:node.exe".into());
+                    a.l.changes_only = only;
+                };
+                s.four(if only { "overview-cpu-node-changes" } else { "overview-cpu-node" }, OVERVIEW, &node);
+            }
+        }
+        "status" => main_states(&mut s, &fdir),
+        _ => {}
+    }
+    println!("rendered {} views into {}", s.n, out.display());
+    (s.bad > 0) as i32
+}
+
+/// The Memory plugin: measuring, an older helper, not set up, off, not heard from, its count lost, its last try failed.
+fn memory_states(s: &mut Set, full: Value) {
+    let ts = full["ts"].as_f64().unwrap_or(0.0);
+    let with = |f: &dyn Fn(&mut Value)| {
+        let mut m = full.clone();
+        f(&mut m);
+        m
+    };
+    let drop = |m: &mut Value, keys: &[&str]| {
+        if let Some(h) = m["helper_status"].as_object_mut() {
+            keys.iter().for_each(|k| {
+                h.remove(*k);
+            });
+        }
+    };
+    let old = |m: &mut Value| drop(m, &["measures", "released_mb", "released_days", "released_since", "measured_purges", "last_released_mb"]);
+    let states: Vec<(&str, Value)> = vec![
+        ("measuring", full.clone()),
+        ("older-helper", with(&|m| old(m))),
+        ("setup", with(&|m| {
+            m["helper"] = false.into();
+            m["helper_status"] = Value::Null;
+        })),
+        ("off", json!({"ts": ts, "enabled_off": true})),
+        ("stale", with(&|m| m["ts"] = (ts - 900.0).into())),
+        ("lost", with(&|m| ["purges", "auto", "manual", "last_ts"].iter().for_each(|k| m["helper_status"][*k] = 0.into()))),
+        ("failed", with(&|m| {
+            old(m);
+            let h = &mut m["helper_status"];
+            (h["last_ok"], h["last_error"], h["last_ts"]) = (false.into(), "refused".into(), (ts - 120.0).into());
+        })),
+    ];
+    for (n, m) in states {
+        s.memory = Some(m);
+        for w in [WIN_W, NARROW] {
+            for (p, pn) in [(OVERVIEW, "overview"), (PLUGINS, "plugins")] {
+                s.shot(Shot { name: &format!("memory-{n}-{pn}"), page: p, dark: false, w, dpi: 96.0, range: 1, off: false, tweak: None });
+            }
+        }
+        // "Set up." just said: gone once the helper answers, still there while it does not
+        if n == "measuring" || n == "setup" {
+            s.shot(Shot { name: &format!("memory-{n}-after-setup-plugins"), page: PLUGINS, dark: false, w: WIN_W, dpi: 96.0, range: 1, off: false, tweak: Some(&|a| a.l.mem_say = plugins::SETUP_DONE.into()) });
+        }
+    }
+    s.memory = Some(full);
+}
+
+/// "Did your PC choke today?" in each of its states (choke.json, laid over the day's status).
+fn choke_states(s: &mut Set, states: Option<Value>, memory: Option<Value>) {
+    let (Some(st), Some(base)) = (states, s.reply.clone()) else { return };
+    let t = base["status"]["ts"].as_f64().unwrap_or(0.0);
+    // times in that file count back from the status's own
+    let shift = |e: &mut Value| ["ts", "end"].iter().for_each(|k| if let Some(v) = e[*k].as_f64() { e[*k] = (t + v).into() });
+    for (n, x) in st.as_object().into_iter().flatten() {
+        let mut d = base.clone();
+        x.as_object().into_iter().flatten().for_each(|(k, v)| d["status"][k] = v.clone());
+        if d["status"]["choke"]["now"].is_object() {
+            shift(&mut d["status"]["choke"]["now"]);
+        }
+        d["status"]["choke"]["past"].as_array_mut().into_iter().flatten().for_each(shift);
+        s.reply = Some(d);
+        for dark in [false, true] {
+            for (w, dpi) in [(WIN_W, 96.0), (NARROW, 96.0), (WIN_W, 144.0)] {
+                if !dark || n == "now" {
+                    s.shot(Shot { name: &format!("choke-{n}"), page: OVERVIEW, dark, w, dpi, range: 1, off: false, tweak: None });
+                }
+            }
+        }
+        if let Some(m) = memory.clone().filter(|_| n == "now") {
+            s.shot(Shot { name: "choke-cleaner-plugins", page: PLUGINS, dark: false, w: WIN_W, dpi: 96.0, range: 1, off: false, tweak: Some(&move |a| {
+                let mut m = m.clone();
+                m["ts"] = t.into();
+                a.d.memory = Some(m);
+            }) });
+        }
+    }
+    s.reply = Some(base);
+}
+/// The end labels when the newest stored sample is 1, 3 and 10 minutes old, and with no live reading at all.
+fn old_labels(s: &mut Set) {
+    let Some(base) = s.reply.clone() else { return };
+    for age in [60.0, 180.0, 600.0] {
+        for live in [true, false] {
+            let mut d = base.clone();
+            let t = d["status"]["ts"].as_f64().unwrap_or(0.0) + age;
+            let st = d["status"].as_object_mut().unwrap();
+            st.insert("ts".into(), t.into());
+            if live {
+                st.insert("gpu".into(), 7.into());
+                st.insert("cpu_total".into(), 40.2.into());
+                st["ram"]["pct"] = 85.4.into();
+                let t0 = (t / 20.0).floor() * 20.0;
+                st.insert("steps".into(), (0..45).rev().map(|i| json!([t0 - i as f64 * 20.0, 40 + i % 5, 30, 55, 85, 7, 10, 0])).collect::<Vec<_>>().into());
+            } else {
+                st.remove("cpu_total");
+                st.remove("ram");
+            }
+            s.reply = Some(d);
+            for r in if live { vec![1, 2, 3] } else { vec![1] } {
+                s.shot(Shot { name: &format!("labels-{age}s-old-{}-{}", if live { "live" } else { "none" }, RANGES[r].0), page: OVERVIEW, dark: false, w: WIN_W, dpi: 96.0, range: r, off: false, tweak: None });
+            }
+        }
+    }
+    s.reply = Some(base);
+}
+
+/// A copy of a data folder whose journal has no row of the rules part.
+fn without_rules(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let (p, t) = (e.path(), to.join(e.file_name()));
+        if p.is_dir() {
+            without_rules(&p, &t)?;
+        } else if p.extension().is_some_and(|x| x == "jsonl") {
+            let keep: String = std::fs::read_to_string(&p)?.lines().filter(|l| serde_json::from_str::<Value>(l).map_or(true, |v| v["feature"] != "rules")).map(|l| format!("{l}\n")).collect();
+            std::fs::write(t, keep)?;
+        } else {
+            std::fs::copy(&p, t)?;
+        }
+    }
+    Ok(())
+}
+fn main_states(s: &mut Set, fdir: &Path) {
+    // a process row opened: its rule actions and what Paceline did to it
+    let guarded = s.rules.as_ref().map(|r| fmt::names(&r["protected"])).unwrap_or_default();
+    let first = s.procs.groups.iter().find(|g| g.name.contains('.') && !guarded.iter().any(|x| x.eq_ignore_ascii_case(&g.name))).map(|g| g.name.to_lowercase()).unwrap_or_default();
+    s.four("overview-row-open", OVERVIEW, &|a| {
+        a.l.open.insert(format!("proc:{first}"));
+    });
+    s.four("overview-cpu-python", OVERVIEW, &|a| {
+        a.l.open.insert("proc:python.exe".into());
+    });
+    s.four("overview-attention-clear", OVERVIEW, &|a| a.l.hide_notes = true);
+    // every range pill in each of its looks: chosen, under the pointer, with the keyboard, plain
+    for r in 0..4 {
+        let looks = move |a: &mut App| a.look(&format!("range-{}", (r + 1) % 4), &format!("range-{}", (r + 2) % 4));
+        s.shot(Shot { name: &format!("overview-pills-{r}"), page: OVERVIEW, dark: false, w: WIN_W, dpi: 96.0, range: r, off: false, tweak: Some(&looks) });
+    }
+    // the keyboard on each kind of control
+    for (n, p, id) in [("tab", SETTINGS, "tab-2"), ("switch", SETTINGS, "boot"), ("button", SETTINGS, "check-update"), ("row", OVERVIEW, &*format!("row-proc:{first}"))] {
+        for dark in [false, true] {
+            s.shot(Shot { name: &format!("focus-{n}"), page: p, dark, w: WIN_W, dpi: 96.0, range: 1, off: false, tweak: Some(&|a| a.look("", id)) });
+        }
+    }
+    let full = (s.rules.clone(), s.import.take(), s.games.clone(), s.memory.clone());
+    s.four("your-rules-no-import", RULES, &|_| {});
+    s.four("your-rules-edit", RULES, &|a| {
+        let r = a.d.rules.as_ref().and_then(|d| fmt::list(&d["rules"]).iter().find(|r| r["kind"] != "never").cloned()).unwrap_or_default();
+        a.l.edit = Some(rules::Edit { name: r["name"].as_str().unwrap_or("").into(), priority: "high".into(), cores: true, never_slowed: true, own_cores: String::new() });
+    });
+    if let Some(no) = read(&fdir.join("rule-refused.json")) {
+        s.four("your-rules-refused", RULES, &|a| {
+            a.l.text.insert("in-add".into(), no["exe"].as_str().unwrap_or("").into());
+            a.l.rule_say = rules::words(no["verb"].as_str().unwrap_or(""), no["exe"].as_str().unwrap_or(""), false, no["message"].as_str().unwrap_or(""));
+        });
+    }
+    s.four("your-rules-import-error", RULES, &|a| a.l.import = Some(Err("No file at C:\\Apps\\none.ini. Choose your rules .ini file.".into())));
+    if let Some(e) = read(&fdir.join("rules-empty.json")) {
+        s.rules = Some(e);
+        s.four("your-rules-empty", RULES, &|_| {});
+        // (no rules: no change of theirs in the stored journal either)
+        let (dir, bare) = (s.dir.clone(), s.out.join("no-rules"));
+        if without_rules(&dir, &bare).is_ok() {
+            s.dir = bare.clone();
+        }
+        s.four("overview-rules-empty", OVERVIEW, &|_| {});
+        s.dir = dir;
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+    s.rules = None;
+    s.four("your-rules-unread", RULES, &|_| {});
+    s.rules = full.0;
+    if let Some(e) = read(&fdir.join("games-empty.json")) {
+        s.games = Some(e);
+        s.four("games-empty", GAMES, &|_| {});
+    }
+    s.games = None;
+    s.four("games-unread", GAMES, &|_| {});
+    s.games = full.2;
+    if let Some(no) = read(&fdir.join("games-refused.json")) {
+        s.four("games-refused", GAMES, &|a| a.l.game_say = rules::game_words(false, no["how"].as_str().unwrap_or(""), no["exe"].as_str().unwrap_or(""), no["message"].as_str().unwrap_or("")));
+    }
+    if let Some(m) = &mut s.memory {
+        m["helper"] = false.into();
+        m["helper_status"] = Value::Null;
+        s.four("plugins-memory-setup", PLUGINS, &|_| {});
+    }
+    s.memory = full.3;
+    s.four("plugins-no-bus", PLUGINS, &|a| a.d.bus = None);
+    // Settings > Updates in every state (update\<state>.json: a saved update-status.json and update.json pair)
+    let mut up: Vec<PathBuf> = std::fs::read_dir(fdir.join("update")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+    up.sort();
+    for p in up {
+        let (Some(o), name) = (read(&p), p.file_stem().unwrap_or_default().to_string_lossy().into_owned()) else { continue };
+        let now = s.reply.as_ref().and_then(|r| r["status"]["ts"].as_f64()).unwrap_or(0.0);
+        let u = Info::from(&o["status"], &o["state"], "stable", now);
+        let items: HashMap<bool, &str> = HashMap::from([(true, ""), (false, " (disabled)")]);
+        let item = u.is_ready().then(|| (if u.state == "waiting_game" { "Update waits until your game closes" } else { "Update ready: restart" }.to_string(), u.state == "ready"));
+        let tray: Vec<String> = std::iter::once(format!("icon: {}", if u.is_ready() { "with the update dot" } else { "plain" })).chain(crate::hub::menu_items(&item, true, true, true, true).into_iter().map(|(id, t, _, can)| if id == 0 { "----".into() } else { format!("{t}{}", items[&can]) })).collect();
+        let _ = std::fs::write(s.out.join(format!("{}-update-{name}-tray.txt", s.stem)), tray.join("\r\n") + "\r\n");
+        let (px, w, h) = crate::icon::picture(u.is_ready());
+        let _ = std::fs::write(s.out.join(format!("{}-update-{name}-tray.png", s.stem)), super::png_of(&px, w, h));
+        let set = |a: &mut App| a.d.upd = u.clone();
+        for (dark, w, dpi) in [(false, WIN_W, 96.0), (false, NARROW, 96.0), (true, WIN_W, 96.0), (true, NARROW, 96.0), (false, WIN_W, 144.0), (false, SMALLEST, 96.0)] {
+            s.shot(Shot { name: &format!("update-{name}"), page: SETTINGS, dark, w, dpi, range: 1, off: false, tweak: Some(&set) });
+        }
+        if u.notes.lines().count() > 8 {
+            let all = |a: &mut App| {
+                set(a);
+                a.l.notes_all = true;
+            };
+            s.four(&format!("update-{name}-all"), SETTINGS, &all);
+            s.shot(Shot { name: &format!("update-{name}-all"), page: SETTINGS, dark: true, w: SMALLEST, dpi: 96.0, range: 1, off: false, tweak: Some(&all) });
+        }
+    }
+    s.import = full.1;
+    let first_tip = |a: &mut App| a.look("on-off", "");
+    s.shot(Shot { name: "hover-switch", page: SETTINGS, dark: false, w: WIN_W, dpi: 96.0, range: 1, off: false, tweak: Some(&first_tip) });
+}

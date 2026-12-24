@@ -20,7 +20,7 @@
 # Exit 0 = pass, 1 = fail, 2 = unmeasured. Starts only its own processes and ends them by pid.
 param(
   [string]$Bin = $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }),
-  [string]$App = $(if ($env:PACELINE_APP) { $env:PACELINE_APP } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-app' }),
+  [string]$App = $(if ($env:PACELINE_APP) { $env:PACELINE_APP } else { $Bin }),
   [string]$Scratch = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }),
   [int]$Port = 47691,
   [int]$BusPort = 47692
@@ -86,7 +86,7 @@ function Stop-Chain {
 function Start-App([int]$parent, [string]$cmd, [string]$cwd) { [S7]::Run($cmd, $cwd, $parent, "WinSta0\$desk") }
 try {
   New-Item -ItemType Directory -Force "$root\data", "$root\state" | Out-Null
-  Copy-Item "$App\*" $root -Recurse
+  Copy-Item "$App\PacelineApp*" $root
   Copy-Item "$Bin\paceline.exe", "$Bin\paceline-engine.exe" $root
   $cfg = '{"view":{"port":' + $Port + '},"bus":{"port":' + $BusPort + '},"update":{"auto":false},"collective":{"download_packs":false},"restraint":{"enabled":false},"power":{"enabled":false},"hold":{"enabled":false},"learner":{"enabled":false}}'
   [IO.File]::WriteAllText("$root\data\config.json", $cfg)

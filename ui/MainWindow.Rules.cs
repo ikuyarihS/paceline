@@ -114,13 +114,16 @@ namespace PacelineApp
         }
 
         // ---------- data ----------
+        // each read starts paceline.exe: at once when a settings file changed, else every 30 s
+        string rulesOf = "", gamesOf = "";
+        static string SettingsStamp() => string.Join("|", new[] { "config.json", "goals.json", "state.json" }.Select(f => { try { return System.IO.File.GetLastWriteTimeUtc(System.IO.Path.Combine(Engine.Root, "data", f)).Ticks; } catch { return 0L; } }));
         async Task RulesTick(bool force = false)
         {
             if (headless) { rulesData = renderRules; iniPreview ??= renderImport; }
             // the CLI read runs only while the window is on screen (never from the tray), or when forced
-            else if (force || !rulesReading && IsVisible && WindowState != WindowState.Minimized && (DateTime.UtcNow - rulesReadAt).TotalSeconds >= 5)
+            else if (force || !rulesReading && IsVisible && WindowState != WindowState.Minimized && (DateTime.UtcNow - rulesReadAt).TotalSeconds >= (SettingsStamp() != rulesOf ? 1 : 30))
             {
-                rulesReading = true;
+                rulesReading = true; rulesOf = SettingsStamp();
                 try { var d = await Task.Run(Rules.List); if (d != null) rulesData = d; }
                 catch { }
                 finally { rulesReading = false; rulesReadAt = DateTime.UtcNow; }

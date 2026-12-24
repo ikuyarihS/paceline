@@ -35,7 +35,7 @@ namespace PacelineApp
         // the two-column rows stack under this page width; the decisions table turns into two-line rows under TableMin
         public const double TwoColMin = 760, TableMin = 640;
         public const double WindowW = 1040, WindowH = 860, WindowMinW = 400, WindowMinH = 360, NarrowW = 420;
-        public const int RefreshMs = 2000, RefreshHiddenMs = 10000, LostMs = 6000, BalloonMs = 3000;
+        public const int RefreshMs = 3000, RefreshHiddenMs = 20000, LostMs = 9000, BalloonMs = 3000;
         // the engine's own budget (as the web view shows it): CPU 1-minute average and memory
         public const double BudgetCpuPct = 0.5, MeterCpuMax = 1, BudgetRamMb = 80, MeterRamMax = 120;
     }
@@ -359,10 +359,12 @@ namespace PacelineApp
             ["jobs"] = ("Low priority for your jobs", "Your background jobs run when nothing else needs the PC"),
             ["hold-disk"] = ("Busy-disk pause", "Pauses disk-heavy jobs while the disk is slow"),
             ["hold-memory"] = ("Low-memory pause", "Pauses jobs that keep growing while RAM runs out"),
+            ["calm"] = ("Choke relief", "Slows background apps when the PC chokes or a game runs"),
+            ["hold-choke"] = ("Choke pause", "Pauses your jobs when slowing background apps was not enough"),
         };
         // the parts for your own background jobs: shown only where they are switched on (src/jobs.rs)
-        public static readonly string[] JobParts = { "jobs", "hold-disk", "hold-memory" };
-        public static readonly string[] PartOrder = { "rules", "restraint", "power", "hold", "learner" };
+        public static readonly string[] JobParts = { "jobs", "hold-disk", "hold-memory", "hold-choke" };
+        public static readonly string[] PartOrder = { "rules", "restraint", "calm", "power", "hold", "learner" };
         // the parts a page lists and counts now
         public static string[] PartsNow(System.Text.Json.Nodes.JsonObject modes) => PartOrder.Concat(JobParts.Where(p => modes?[p] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue<string>(out var m) && m == "live")).ToArray();
         // the stacking and legend order of outcomes, and each one's bar fill (would-do in the neutral chart grey, so what
@@ -468,7 +470,7 @@ namespace PacelineApp
                 return n.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? $"{head} ({n})" : head;
             }
             // the job parts' reasons are written to be read as they are (src/jobs.rs)
-            if (feature != null && JobParts.Contains(feature)) return r.Length > 160 ? r.Substring(0, 157) + "..." : r;
+            if (feature != null && (feature == "calm" || JobParts.Contains(feature))) return r.Length > 160 ? r.Substring(0, 157) + "..." : r;
             if (r.Contains("your pause file", StringComparison.Ordinal)) return r.StartsWith("your pause file is there", StringComparison.Ordinal) ? "your pause file is there" : "your pause file was taken away";
             if (feature == "hold" || r.Contains("game", StringComparison.OrdinalIgnoreCase) || r.Contains("RecBox", StringComparison.Ordinal))
             {
@@ -521,5 +523,6 @@ namespace PacelineApp
         public static string Clock(double ts) => Local(ts).ToString("HH:mm:ss", CultureInfo.CurrentCulture);
         public static string Full(double ts) => Local(ts).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.CurrentCulture);
         public static string Count(long n, string w) => $"{n} {w}{(n == 1 ? "" : "s")}";
+        public static string Count(long n, string one, string many) => $"{n} {(n == 1 ? one : many)}";
     }
 }

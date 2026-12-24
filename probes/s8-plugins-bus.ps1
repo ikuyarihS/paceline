@@ -6,12 +6,12 @@
 #   record   a stand-in RecBox (node.exe copied as RecBox.exe, writing ~200 KB/s to scratch): recording.active
 #            turns true, the engine raises it to AboveNormal ("RecBox goes first") once the anti-cheat wait for a
 #            new process is over; when it stops writing the change is undone (its priority from before)
-#   alone    with the hub gone, the adapters end (PACELINE_HUB_PID) and the engine keeps running on its own
+#   alone    with the hub gone, the adapters end and the engine keeps running on its own
 # -Fixture <file>: also saves the bus reply (GET /signals) there (ui/fixtures/bus.json for the app's render).
 # Exit 0 = pass, 1 = fail, 2 = unmeasured. Starts only its own processes and ends them by pid.
 param(
   [string]$Bin = $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }),
-  [string]$App = $(if ($env:PACELINE_APP) { $env:PACELINE_APP } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-app' }),
+  [string]$App = $(if ($env:PACELINE_APP) { $env:PACELINE_APP } else { $Bin }),
   [string]$Scratch = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }),
   [int]$Port = 47695,
   [int]$BusPort = 47696,
@@ -20,7 +20,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $fail = New-Object System.Collections.Generic.List[string]
 function Test-Row([bool]$ok, [string]$what) { if ($ok) { "ok   $what" } else { "FAIL $what"; $fail.Add($what) } }
-foreach ($f in "$Bin\paceline.exe", "$Bin\paceline-engine.exe", "$Bin\paceline-fans.exe", "$Bin\paceline-recbox.exe", "$App\PacelineApp.exe", "$App\plugins\fans.json") { if (-not (Test-Path $f)) { "unmeasured: missing $f"; exit 2 } }
+foreach ($f in "$Bin\paceline.exe", "$Bin\paceline-engine.exe", "$Bin\paceline-fans.exe", "$Bin\paceline-recbox.exe", "$App\PacelineApp.exe") { if (-not (Test-Path $f)) { "unmeasured: missing $f"; exit 2 } }
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
 if (-not $node) { "unmeasured: no node.exe for the stand-in RecBox"; exit 2 }
 Add-Type -TypeDefinition @"
@@ -55,7 +55,7 @@ function Get-Sig($b, [string]$n) { if ($b -and $b.signals.PSObject.Properties[$n
 $writer = $null
 try {
   New-Item -ItemType Directory -Force "$root\data", "$root\state", "$root\rec" | Out-Null
-  Copy-Item "$App\*" $root -Recurse
+  Copy-Item "$App\PacelineApp*" $root
   Copy-Item "$Bin\paceline.exe", "$Bin\paceline-engine.exe", "$Bin\paceline-fans.exe", "$Bin\paceline-recbox.exe" $root
   $cfg = '{"view":{"port":' + $Port + '},"bus":{"port":' + $BusPort + '},"update":{"auto":false},"collective":{"download_packs":false},"restraint":{"enabled":false},"power":{"enabled":false},"hold":{"enabled":true,"job_roots":[]},"learner":{"enabled":false}}'
   [IO.File]::WriteAllText("$root\data\config.json", $cfg)

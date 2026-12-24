@@ -1,0 +1,622 @@
+//! The Overview: what Paceline is doing, what is affected, what needs the owner. A status card with four counts, "Did your
+//! PC choke today?", what is paused, Needs your action and Needs your attention, a tile per part and plugin, what is
+//! changed now, the last day's changes and undos, and Paceline's own cost. Data: the engine's status while it answers, and
+//! the files on disk always, so the page says what is true while Paceline is off. The load card is busy.rs.
+use super::super::charts::*;
+use super::super::history::JRow;
+use super::*;
+use crate::base::{f, s};
+use crate::plugins::{all, is_on};
+use std::sync::Arc;
+
+type Do = Box<dyn Fn(&mut App)>;
+struct Item {
+    title: String,
+    detail: String,
+    button: Option<(String, Do)>,
+    primary: bool,
+    /// what it is about, for its dismiss x (app.json "dismissed"): a new cause has a new key and shows again
+    key: Option<String>,
+}
+impl Item {
+    fn new(title: impl Into<String>, detail: impl Into<String>, button: &str, act: impl Fn(&mut App) + 'static) -> Item {
+        Item { title: title.into(), detail: detail.into(), button: (!button.is_empty()).then(|| (button.to_string(), Box::new(act) as Do)), primary: false, key: None }
+    }
+    fn first(mut self) -> Item {
+        self.primary = true;
+        self
+    }
+    fn key(mut self, k: impl Into<String>) -> Item {
+        self.key = Some(k.into());
+        self
+    }
+}
+const DAY_KINDS: [&str; 4] = ["live", "undo", "failed", "unrestorable"];
+
+fn open_config(_: &mut App) {
+    crate::hub::tell(crate::hub::WM_SETTINGS);
+}
+pub fn anti_cheat(st: &Value) -> Vec<String> {
+    names(&st["kernel_anti_cheat"])
+}
+/// Changes in place now; with no engine a pause made by handle is over, though its row is closed only at the next start.
+pub fn open_now(a: &App) -> Vec<Arc<JRow>> {
+    a.d.ov.open.iter().filter(|r| a.d.up || !r.by_handle).cloned().collect()
+}
+
+pub fn page(a: &App) -> Node {
+    let st = status(a);
+    let (acts, notes) = (actions(a), notes(a));
+    let mut v = vec![hero(a, &acts, &notes)];
+    v.extend(choke(a, st));
+    v.extend(paused(a, st));
+    let mut att = vec![items(notes, false)];
+    let l = learn_line(st);
+    if !l.is_empty() {
+        att.push(text(l, XS, C::T2).top(SP2));
+    }
+    v.push(two(0.5, card("Needs your action", vec![items(acts, true)]), card("Needs your attention", att)));
+    v.push(busy::page(a));
+    v.push(rules::overview_card(a));
+    v.push(doing(a, st));
+    v.push(two(0.5, impacted(a), day_card(a)));
+    v.push(health(a));
+    v.push(legend());
+    colg(SP4, v)
+}
+
+// ---------- the status card ----------
+
+fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
+    let (d, st) = (&a.d, status(a));
+    let modes = &st["modes"];
+    let live = modes.as_object().is_some_and(|m| m.values().any(|v| v == "live"));
+    let (role, title) = if !d.on {
+        (C::Ctrl, if d.up { "Paceline is turning off" } else { "Paceline is off: nothing is being changed" })
+    } else if !d.up {
+        if d.tried { (C::Bad, "Paceline is on, but its engine is not running") } else { (C::Warn, "Asking Paceline for its data") }
+    } else if modes.is_null() {
+        (C::Warn, "Paceline is starting")
+    } else if live {
+        (C::Acc, "Paceline is on and acting")
+    } else {
+        (C::Pc, "Paceline is on, watching only: nothing is changed")
+    };
+    let sub = if d.on && d.up && !modes.is_null() {
+        let parts = parts_now(modes);
+        let n = parts.iter().filter(|k| modes[**k] == "live" && !(**k == "learner" && yes(&st["learning_off"]))).count();
+        let mut t = match n {
+            n if n == parts.len() => format!("All {n} parts acting."),
+            0 => "Every part is watching only.".into(),
+            n => format!("{n} of {} parts acting, the rest watching only.", parts.len()),
+        };
+        t += &format!(" Game in front: {}. App in front: {}.", or(&st["game"], "none"), or(&st["foreground"], "-"));
+        let ac = anti_cheat(st);
+        if !ac.is_empty() {
+            t += &format!(" Anti-cheat running ({}): games are left untouched.", ac.join(", "));
+        }
+        if let Some(b) = d.bus.as_ref().map(|b| &b["signals"]["fans.control"]["value"]).filter(|v| v.is_object()) {
+            if let Some((_, w)) = plugins::signal("fans.control", b) {
+                let mut c = w.chars();
+                t += &format!(" Fan speed set by {}{}", c.next().map(|x| x.to_lowercase().to_string()).unwrap_or_default(), c.as_str());
+            }
+        }
+        t
+    } else if !d.on {
+        "Every change Paceline made is undone when it turns off. It stays in the tray and keeps this page up to date.".into()
+    } else if !d.up {
+        "No live data: what shows below comes from what Paceline saved on disk.".into()
+    } else {
+        "The first sample arrives within a few seconds.".into()
+    };
+    let open = open_now(a);
+    // calmed apps are changed as a whole, all their processes together
+    let apps = groups(&open).len();
+    let since = a.time() - 86400.0;
+    let day = |k: &str| a.d.ov.rows.iter().filter(|r| r.ts > since && r.kind == k).count();
+    let kpi = |n: usize, label: &str, role: C, sub: String| {
+        col(vec![text(n.to_string(), XL, role).strong().tab(), text(label, SM, C::T1).strong(), text(sub, XS, C::T2)]).bg(C::S2).rad(8.0).pad(SP3, SP3, SP3, SP3)
+    };
+    let first = |i: &[Item], none: &str| i.first().map_or(none.to_string(), |x| x.title.clone());
+    let k = tiles(150.0, SP3, vec![
+        kpi(open.len(), "Changes in place now", if open.is_empty() { C::T1 } else { C::Acc }, if open.is_empty() { "nothing changed right now".into() } else { format!("on {}", count(apps, "app")) }),
+        kpi(acts.len(), "Need your action", if acts.is_empty() { C::T1 } else { C::Warn }, first(acts, "nothing to do")),
+        kpi(notes.len(), "Need your attention", C::T1, first(notes, "all clear")),
+        kpi(day("live"), "Changes in the last 24 h", C::T1, format!("{} undone", day("undo"))),
+    ]);
+    let mut v = vec![row(SP3, vec![dot(role, 12.0).mid(), text(title, LG, C::T1).strong().head(1).live().star()]).bot(SP1), text(sub, SM, C::T2)];
+    if !a.l.ov_say.is_empty() {
+        v.push(text(a.l.ov_say.clone(), SM, C::T1).live().top(SP2));
+    }
+    v.push(k.top(SP3));
+    card("", v)
+}
+
+// ---------- what needs the owner ----------
+
+/// Only the owner can do these.
+fn actions(a: &App) -> Vec<Item> {
+    let (d, st) = (&a.d, status(a));
+    let mut v = Vec::new();
+    if !d.on {
+        v.push(Item::new("Paceline is off", "Nothing on your PC is watched or changed until you turn it on.", "Turn Paceline on", |a| set_paceline(a, true)).first());
+    } else if d.tried && !d.up {
+        v.push(if let Some(o) = &d.other { Item::new("Another Paceline runs on this PC", format!("This one shares its port with {}, so it shows no data. Turn that one off, then start this one.", engine::other_words(o)), "Start Paceline", |a| set_paceline(a, true)) } else { Item::new("Paceline is on, but its engine is not running", "Nothing is watched or changed until it starts.", "Start Paceline", |a| set_paceline(a, true)) }.first());
+    }
+    let stuck: Vec<(String, String)> = if st.is_object() {
+        list(&st["could_not_undo"]).iter().map(|o| (or(&o["exe"], "-").to_string(), s(&o["fix"]).to_string())).collect()
+    } else {
+        d.ov.rows.iter().filter(|r| r.kind == "unrestorable").map(|r| (r.exe.clone(), r.reason.rsplit("; ").next().unwrap_or("").to_string())).collect()
+    };
+    if let Some((exe, fix)) = stuck.last() {
+        v.push(Item::new(format!("{} Paceline could not undo", count(stuck.len(), "change")), format!("{exe}: {fix}{}", if stuck.len() > 1 { format!(" And {} more on Details.", stuck.len() - 1) } else { String::new() }), "See how to fix", |a| a.show_page(DETAILS)));
+    }
+    if d.boot == Some(false) {
+        v.push(Item::new("Start with Windows is off", "Paceline does not start when you sign in, so nothing is watched until you open it.", "Turn on Start with Windows", |a| set_boot(a, true)));
+    }
+    for p in all().into_iter().filter(|p| !p.is_engine()) {
+        if d.bus.is_some() && is_on(&p) && !plugins::live(a, &p.name) {
+            // the tray program starts it again by itself, after a wait that grows; a look now ends the wait
+            v.push(Item::new(format!("{} is not responding", p.title), "It is switched on but has sent nothing for a while. Paceline starts it again by itself.", "Open Plugins", |a| a.show_page(PLUGINS)));
+        }
+    }
+    let u = &d.upd;
+    if u.is_ready() {
+        let waits = u.state == "waiting_game";
+        v.push(Item::new(if waits { format!("Update {} waits until your game closes", u.version) } else { format!("Update {} is ready", u.version) }, "Downloaded and checked. It installs on Restart to update, or by itself the next time Paceline starts.", if waits { "" } else { "Restart to update" }, |a| ask_update(a, "apply")));
+    }
+    if st["modes"]["hold"] == "shadow" {
+        v.push(Item::new("Game hold is watching only", "It is turned off in Paceline's settings file (hold, enabled), so our own jobs keep running while you play.", "Open the settings file", open_config));
+    }
+    let p = &st["promotion"];
+    if st["modes"]["restraint"] == "shadow" && p.is_object() && !yes(&p["auto"]) && !yes(&p["forced_live"]) {
+        v.push(Item::new("Background calming is watching only", "It is turned off in the settings file (enforce), so it only logs which apps it would slow (watch mode, nothing done).", "Open the settings file", open_config));
+    }
+    v
+}
+/// Only what can be acted on; each is worked out from its cause at every look, so it clears when the cause is gone.
+fn notes(a: &App) -> Vec<Item> {
+    let (d, st, now) = (&a.d, status(a), a.time());
+    let mut v = Vec::new();
+    if yes(&st["over_budget"]) {
+        v.push(Item::new("Paceline is over its own budget now", "It already samples less often to get back under.", "See what Paceline costs", |a| a.show_page(DETAILS)).key("budget"));
+    }
+    // the game hold paused your jobs for a program that is not a game: mark it Never a game (gone once marked)
+    let bare = |x: &str| x.to_lowercase().trim_end_matches(".exe").to_string();
+    let never: Vec<String> = d.games.as_ref().map(|g| names(&g["never"]).iter().map(|x| bare(x)).collect()).unwrap_or_default();
+    for x in d.ov.sessions.iter().filter(|x| x.b >= now - 86400.0) {
+        let held = d.ov.rows.iter().any(|r| r.feature == "hold" && r.kind == "live" && r.ts >= x.a && r.ts <= x.b);
+        let Some(exe) = x.ours.iter().find(|e| !never.contains(&bare(e))).filter(|_| held).cloned() else { continue };
+        let e = exe.clone();
+        v.push(Item::new(format!("Your jobs were paused for {exe}"), format!("{}, {}: Paceline took {exe} as a game. If it is not one, mark it so and it never pauses your jobs again.", day_hm(x.a), dur(x.b - x.a)), &format!("{exe} is not a game"), move |a| rules::game_act(a, &e, "never")).key(format!("session:{exe}:{}", x.a as i64)));
+    }
+    let open = open_now(a);
+    if d.tried && !d.up && d.on && !open.is_empty() {
+        v.push(Item::new(format!("{} from the last run still in place", count(open.len(), "change")), "Paceline's engine stopped before it undid them. It undoes them as soon as it runs.", "Start Paceline", |a| set_paceline(a, true)).key("open-from-last-run"));
+    }
+    // the memory rule: a job shell that keeps growing, one that was ended, RAM low with nothing to pause (the newest each)
+    let mut seen: Vec<&str> = Vec::new();
+    for r in d.ov.rows.iter().rev().filter(|r| r.feature == "hold-memory" && r.ts >= now - 86400.0 && matches!(r.kind.as_str(), "reported" | "ended")) {
+        let who = if r.pid == 0 { "" } else { &r.exe };
+        if seen.contains(&who) {
+            continue;
+        }
+        seen.push(who);
+        let t = if r.kind == "ended" { format!("Paceline ended {}", r.exe) } else if r.pid == 0 { "RAM is running out".into() } else { format!("{} keeps growing", r.exe) };
+        v.push(Item::new(t, format!("{}: {}.", day_hm(r.ts), plain_why(&r.feature, &r.reason)), "See the Decisions log", |a| a.show_page(LOG)).key(format!("memory:{}:{}:{}", r.kind, r.exe, r.id)));
+    }
+    if let Some(b) = &d.bus {
+        for w in list(&b["signals"]["fans.warnings"]["value"]).iter().filter_map(|x| x["message"].as_str()) {
+            v.push(Item::new("Fans", w, "Open Plugins", |a| a.show_page(PLUGINS)).key(format!("fans:{w}")));
+        }
+    }
+    // the standby list cleaner of old is not needed once Paceline's Memory plugin runs
+    if plugins::memory_live(a) && d.procs.groups.iter().any(|g| g.name.to_lowercase().starts_with("intelligent standby list cleaner") || g.name.eq_ignore_ascii_case("ISLC.exe")) {
+        v.push(Item::new("ISLC still running", "Paceline's Memory plugin now does its job. To retire it: untick \"Start ISLC minimized and auto-Start\" in ISLC, close it from its tray icon, then delete its folder.", "Open Plugins", |a| a.show_page(PLUGINS)).key("islc"));
+    }
+    v.retain(|i| i.key.as_ref().is_none_or(|k| !a.l.hide_notes && !d.dismissed.contains(k)));
+    v
+}
+fn dismiss(a: &mut App, key: &str) {
+    a.d.dismissed.push(key.to_string());
+    let k = key.to_string();
+    a.act("dismiss", move || {
+        crate::base::update_app_json(|o| {
+            let mut l = names(&o["dismissed"]);
+            if l.contains(&k) {
+                return false;
+            }
+            l.push(k);
+            let from = l.len().saturating_sub(200);
+            o["dismissed"] = l[from..].to_vec().into();
+            true
+        })
+    }, |_, _| {});
+}
+/// The health checks in one small line.
+fn learn_line(st: &Value) -> String {
+    let p = &st["promotion"];
+    let c = list(&p["conditions"]);
+    let met = c.iter().filter(|c| yes(&c["met"])).count();
+    let days = c.iter().find(|c| c["key"] == "days").or_else(|| c.iter().find(|c| s(&c["label"]).to_lowercase().contains("day")));
+    let of = days.and_then(|d| {
+        let w: Vec<&str> = s(&d["detail"]).split_whitespace().collect();
+        w.windows(3).find(|w| w[1] == "of" && w[0].chars().all(|c| c.is_ascii_digit()) && w[2].starts_with(|c: char| c.is_ascii_digit())).map(|w| (w[0].to_string(), w[2].trim_matches(|c: char| !c.is_ascii_digit()).to_string()))
+    });
+    let checks = format!("{met} of {} health checks met", c.len());
+    let mut t = match (of, c.is_empty()) {
+        (_, true) => return String::new(),
+        (Some((x, y)), _) => format!("Learning: {x} of {y} days ({checks})"),
+        _ => format!("Learning: {checks}"),
+    };
+    if st["modes"]["restraint"] == "shadow" && (yes(&p["auto"]) || yes(&p["forced_live"])) && met < c.len() {
+        t += ". Background calming turns on by itself once all are met.";
+    }
+    t
+}
+fn items(v: Vec<Item>, act: bool) -> Node {
+    if v.is_empty() {
+        return row(SP3, vec![check_icon(true), text(if act { "Nothing needs your action. Paceline handles the rest." } else { "Nothing needs your attention." }, MD, C::T1).star()]).m(0.0, SP1, 0.0, SP1);
+    }
+    let more = v.len().saturating_sub(6);
+    let mut out: Vec<Node> = v.into_iter().take(6).map(|i| {
+        let (role, sign) = if act { (C::Warn, "!") } else { (C::Pc, "i") };
+        let disc = draw(20.0, move |c, r, _| {
+            c.dot(r.x + 10.0, r.y + 10.0, 10.0, role);
+            let (w, h) = measure(c.g, sign, SM, true);
+            c.text(sign, r.x + 10.0 - w / 2.0, r.y + 10.0 - h / 2.0, SM, C::S1, true);
+        }).w(20.0);
+        let mut b = vec![text(i.title.clone(), MD, C::T1).strong(), text(i.detail, SM, C::T2)];
+        if let Some((w, f)) = i.button {
+            let id = format!("item-{}", i.title);
+            b.push(if i.primary { primary(&id, &w, f) } else { secondary(&id, &w, f) }.top(SP2));
+        }
+        let mut r = vec![disc, col(b).star()];
+        if let Some(k) = i.key {
+            let cross = draw(28.0, |c, r, _| {
+                let (x, y) = (r.x + 14.0, r.y + 14.0);
+                c.line((x - 4.0, y - 4.0), (x + 4.0, y + 4.0), C::T2, 1.5, &[]);
+                c.line((x + 4.0, y - 4.0), (x - 4.0, y + 4.0), C::T2, 1.5, &[]);
+            }).w(28.0);
+            r.push(node(K::Ctl { look: Look::Plain, text: String::new(), on: false }, vec![cross]).id(format!("dismiss-{k}")).name(format!("Dismiss: {}", i.title)).tip("Dismiss").click(move |a| dismiss(a, &k)).w(28.0));
+        }
+        row(SP3, r).bg(C::S2).rad(8.0).pad(SP3, SP3, SP3, SP3).bot(SP2)
+    }).collect();
+    if more > 0 {
+        out.push(text(format!("{}.", count(more, "more item")), SM, C::T2));
+    }
+    col(out)
+}
+/// Met: a check in a filled disc; not met: a dashed open circle (shape, not only colour).
+pub fn check_icon(met: bool) -> Node {
+    draw(18.0, move |c, r, _| {
+        if met {
+            c.dot(r.x + 9.0, r.y + 9.0, 9.0, C::Acc);
+            c.poly(&[(r.x + 5.0, r.y + 9.3), (r.x + 7.8, r.y + 12.0), (r.x + 13.0, r.y + 6.3)], C::OnAcc, 2.0);
+        } else {
+            c.circle(r.x + 9.0, r.y + 9.0, 7.5, C::T2, 1.5, &[2.0, 1.6]);
+        }
+    }).w(18.0).m(0.0, 1.0, 0.0, 0.0)
+}
+
+// ---------- did your PC choke today ----------
+
+/// "msedge.exe (23 processes): 12% CPU" -> "msedge.exe"; the first two by name, the rest as a number.
+fn apps_of(l: &[String]) -> String {
+    let mut n: Vec<&str> = Vec::new();
+    for x in l {
+        let b = x.split(" (").next().unwrap_or(x).split(": ").next().unwrap_or(x);
+        if !n.iter().any(|y| y.eq_ignore_ascii_case(b)) {
+            n.push(b);
+        }
+    }
+    if n.len() <= 2 { n.join(" and ") } else { format!("{}, {} and {}", n[0], n[1], count(n.len() - 2, "more app")) }
+}
+fn did_words(e: &Value) -> String {
+    let (c, p) = (names(&e["calmed"]), f(&e["paused"]) as usize);
+    if c.is_empty() {
+        return format!("Nothing: {}.", or(&e["nothing"], "no reason was stored"));
+    }
+    format!("Slowed {}{}.", apps_of(&c), if p > 0 { format!(", then paused {}", count2(p, "of your job", "of your jobs")) } else { String::new() })
+}
+/// How often, what Paceline did, and the measured delay before and after: the engine's own figures (src/pressure.rs), so
+/// no benefit is claimed that was not measured. An engine from before this part: no card, never a made-up "no".
+fn choke(a: &App, st: &Value) -> Option<Node> {
+    let c = &st["choke"];
+    if !c.is_object() || !a.d.on {
+        return None;
+    }
+    let (now, cur, t) = (a.time(), &c["now"], &c["today"]);
+    let game = names(&c["for_game"]);
+    let (times, acted, none) = (f(&t["times"]) as usize, f(&t["acted"]) as usize, f(&t["nothing"]) as usize);
+    let (before, after) = (num(&t["late_before"]), num(&t["late_after"]));
+    let role = if cur.is_object() { C::Bad } else if times > 0 { C::Warn } else { C::Acc };
+    let lead = if cur.is_object() { format!("Your PC is choking now: {}.", s(&cur["words"])) } else if times == 0 { "No, nothing has choked your PC so far today.".into() } else { format!("Yes, {} today, {} in all.", if times == 1 { "once".into() } else { format!("{times} times") }, dur(f(&t["secs"]))) };
+    let mut did = if !yes(&c["on"]) {
+        "Paceline only watches: background calming is switched off in the settings file (restraint or pressure, enabled), so it slows nothing.".to_string()
+    } else if cur.is_object() {
+        format!("{} It started {} ago.", did_words(cur), dur((now - ts(cur)).max(0.0)))
+    } else if times > 0 {
+        let mut w = if acted == 0 {
+            format!("Paceline did nothing{}: the list says why.", if times > 1 { format!(", all {times} times") } else { String::new() })
+        } else if none == 0 {
+            format!("Paceline slowed background apps{}.", if times > 1 { " each time" } else { "" })
+        } else {
+            let n = |n: usize| if n == 1 { "once".to_string() } else { format!("{n} times") };
+            format!("Paceline slowed background apps {} and did nothing {}.", n(acted), n(none))
+        };
+        if acted > 0 {
+            w += &match (before, after) {
+                (Some(b), Some(x)) if x <= b * 0.8 => format!(" The wait fell: a normal program waited up to {} for its turn before, and {} after.", ms(b), ms(x)),
+                (Some(b), Some(x)) if b < 15.0 && x < 15.0 => format!(" There was little to gain: a normal program got its turn within {} before and after.", ms(b.max(x))),
+                (Some(b), Some(x)) => format!(" The wait did not fall: a normal program waited up to {} for its turn before, and {} after.", ms(b), ms(x)),
+                _ => " Whether it helped was not measured.".into(),
+            };
+        }
+        w
+    } else {
+        String::new()
+    };
+    if !cur.is_object() && !game.is_empty() {
+        did += &format!("{}{} runs, so {} {} slowed until it closes.", if did.is_empty() { "" } else { " " }, or(&st["game"], "Your game"), apps_of(&game), if game.len() == 1 { "is" } else { "are" });
+    }
+    let mut v = vec![row(SP2, vec![dot(role, 10.0).m(0.0, SP2, 0.0, 0.0), text(lead, LG, C::T1).strong().live().star()])];
+    if !did.is_empty() {
+        v.push(text(did, MD, C::T1).top(SP1));
+    }
+    let past = list(&c["past"]);
+    if !past.is_empty() {
+        let narrow = a.narrow();
+        let line = |c: [String; 4], head: bool| {
+            if narrow {
+                let [w, x, d, y] = c;
+                return col(vec![text(w, SM, C::T1).strong(), text(x, SM, C::T1), text(d, SM, C::T1), text(format!("Delay: {y}"), SM, C::T1)]).pad(0.0, SP2, 0.0, SP2).under(true);
+            }
+            let role = if head { C::T2 } else { C::T1 };
+            let cell = |t: String, sh: f32, right: bool| {
+                let n = text(t, SM, role).share(sh).pad(0.0, SP1, if right { 0.0 } else { SP3 }, SP1);
+                let n = if head { n.strong() } else { n };
+                if right { n.al(Al::Right).tab() } else { n }
+            };
+            let [w, x, d, y] = c;
+            row(0.0, vec![cell(w, 0.17, false), cell(x, 0.33, false), cell(d, 0.33, false), cell(y, 0.17, true)]).min(32.0).under(true)
+        };
+        let mut l = Vec::new();
+        if !narrow {
+            l.push(line(["When", "What choked", "What Paceline did", "Delay before and after"].map(String::from), true));
+        }
+        for e in past.iter().take(4) {
+            let (t0, end) = (ts(e), num(&e["end"]).unwrap_or(ts(e)));
+            let same = now - t0 < 86400.0 && local(t0).day == local(now).day;
+            let when = format!("{}{}, {}", if same { String::new() } else { format!("{} ", weekday(t0)) }, hm(t0), dur((end - t0).max(1.0)));
+            let delay = num(&e["late_before"]).zip(num(&e["late_after"])).map_or("not measured".into(), |(b, x)| format!("{} to {}", ms(b), ms(x)));
+            l.push(line([when, cap(s(&e["words"])), did_words(e), delay], false));
+        }
+        v.push(col(l).top(SP3));
+    }
+    v.push(text("Choking means the CPU is full, disk requests wait, or memory ran out and is read back from disk. The delay is how late a normal program gets its turn (19 of 20 turns come sooner).", SM, C::T2).top(SP3));
+    Some(card("Did your PC choke today?", v))
+}
+
+// ---------- what is paused ----------
+
+pub fn paused_groups(st: &Value) -> &[Value] {
+    list(&st["hold_state"]["paused"])
+}
+pub fn paused_apps(g: &Value) -> String {
+    let mut v: Vec<(usize, &String)> = g["apps"].as_object().into_iter().flatten().map(|(k, n)| (num(n).unwrap_or(1.0) as usize, k)).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    v.iter().map(|(n, k)| if *n > 1 { format!("{k} ({n})") } else { k.to_string() }).collect::<Vec<_>>().join(", ")
+}
+pub fn paused_why(g: &Value) -> String {
+    let w = s(&g["why"]);
+    let t = if w.starts_with("quiet window") { "what it waited for has ended, and a quiet minute comes first".into() } else { plain_why(s(&g["part"]), w).replace("a game was running", "a game is running").replace("a recording was on", "a recording is on") };
+    format!("{}.", cap(&t))
+}
+fn paused(a: &App, st: &Value) -> Option<Node> {
+    let g = paused_groups(st);
+    if g.is_empty() {
+        return None;
+    }
+    let v = g.iter().map(|g| {
+        let again = match s(&g["part"]) {
+            "hold-disk" => "They run again after 30 seconds at the latest, sooner when the disk has caught up.",
+            "hold-choke" => "They run again a few at a time once the PC has room, and after a minute at the latest.",
+            "hold-memory" => "They run again one by one once 3 GB of RAM is free.",
+            _ if s(&g["why"]).contains("pause file") => "They run again a minute or more after that file is gone, a few at a time.",
+            _ => "They run again a minute or more after the game or recording ends, a few at a time.",
+        };
+        col(vec![text(format!("{} paused {}", count(f(&g["count"]) as usize, "job"), since(num(&g["since"]).unwrap_or(a.time()), a.time())), MD, C::T1).strong(), text(paused_why(g), SM, C::T1), text(paused_apps(g), SM, C::T2), text(again, SM, C::T2)])
+    }).collect();
+    Some(card("Paused right now", vec![colg(SP4, v)]))
+}
+
+// ---------- what it is doing ----------
+
+fn doing(a: &App, st: &Value) -> Node {
+    let (d, now) = (&a.d, a.time());
+    let modes = &st["modes"];
+    let mut v = Vec::new();
+    for k in parts_now(modes) {
+        let rows: Vec<&Arc<JRow>> = d.ov.rows.iter().filter(|r| r.ts > now - 3600.0 && (r.feature == k || k == "learner" && r.feature == "learner-kept")).collect();
+        let n = |kind: &str| rows.iter().filter(|r| r.kind == kind).count();
+        let (live, would) = (n("live"), n("shadow"));
+        // the rules part acts only on the owner's rules, and only with "Prioritize my games and listed apps" on
+        let rd = d.rules.as_ref();
+        let no_rules = k == "rules" && rd.is_some_and(|r| r["rules"].as_array().is_some_and(|l| l.is_empty()));
+        let goal_off = k == "rules" && rd.is_some_and(|r| list(&r["goals"]).iter().any(|g| g["key"] == "prioritize" && g["on"] == false));
+        let mode = s(&modes[k]);
+        let (role, word) = if !d.on {
+            (C::Ctrl, "Off")
+        } else if !d.up {
+            (C::Warn, "Not running")
+        } else if mode.is_empty() {
+            (C::Warn, "Starting")
+        } else if goal_off || mode == "off" || k == "learner" && yes(&st["learning_off"]) {
+            (C::Ctrl, "Off")
+        } else if no_rules {
+            (C::Ctrl, "No rules yet")
+        } else if mode == "live" {
+            (C::Acc, "Acting")
+        } else {
+            (C::Watch, "Watching only")
+        };
+        let line = if live > 0 { format!("{live} done in the last hour{}", if would > 0 { format!(", {would} only logged") } else { String::new() }) } else if would > 0 { format!("{would} only logged in the last hour (watch mode), nothing done") } else { "No actions in the last hour".into() };
+        let extra = (k == "learner").then(|| crate::base::json(&a.d.dir.join("learner.json"))).flatten().and_then(|l| {
+            let m = l["models"].as_object()?;
+            let mut g: Vec<String> = m.keys().map(|k| k.split('|').next().unwrap_or("").to_lowercase()).collect();
+            g.sort();
+            g.dedup();
+            Some(format!("Learning on {}, {} kept", count(g.len(), "game"), count(m.values().filter(|x| !x["kept"].is_null()).count(), "setting")))
+        });
+        let slots = (0..12).map(|i| rows.iter().filter(|r| matches!(r.kind.as_str(), "live" | "shadow") && ((r.ts - now + 3600.0) / 300.0) as i32 == i).count()).collect();
+        let (name, desc) = part(k).unwrap();
+        v.push(tile(name, desc, role, word, strip(slots, if role == C::Acc { C::Acc } else { C::Pc }, format!("{name}: actions per 5 minutes over the last hour")).bot(SP1), line, extra));
+    }
+    for p in all().into_iter().filter(|p| !p.is_engine()) {
+        let up = plugins::live(a, &p.name);
+        let (role, word) = if !is_on(&p) { (C::Ctrl, "Off") } else if up { (C::Watch, "Watching only") } else { (C::Warn, "Not responding") };
+        let n = d.bus.as_ref().map_or(0, |b| b["signals"].as_object().into_iter().flatten().filter(|(_, x)| x["from"] == p.name.as_str()).count());
+        let desc = p.description.split(". ").next().unwrap_or("").trim_end_matches('.').to_string();
+        v.push(tile(&p.title, &desc, role, word, text("Plugin: reads only", XS, C::T3).min(24.0).bot(SP1), if up { format!("{} on the bus, changes nothing", count(n, "reading")) } else { "Changes nothing".into() }, None));
+    }
+    card("What it's doing now", vec![tiles(210.0, SP3, v), said("Watching only:", WATCH_HINT, SM, C::T2).top(SP3)])
+}
+fn tile(name: &str, desc: &str, role: C, word: &str, mid: Node, line: String, extra: Option<String>) -> Node {
+    let mut v = vec![text(name, MD, C::T1).strong(), chip(role, word).hug().m(0.0, SP1, 0.0, SP2), text(desc, XS, C::T2).min(32.0).bot(SP2), mid, text(line, SM, C::T1)];
+    v.extend(extra.map(|e| text(e, XS, C::T2)));
+    col(v).bg(C::S1).line(if role == C::Acc { C::Acc } else { C::Line }).rad(8.0).pad(SP3, SP3, SP3, SP3)
+}
+
+// ---------- what is changed ----------
+
+type Group = (String, i64, Vec<Arc<JRow>>);
+/// Open changes by program, newest first; an app calmed as a whole is one entry.
+fn groups(open: &[Arc<JRow>]) -> Vec<Group> {
+    let mut v: Vec<Group> = Vec::new();
+    for r in open {
+        let pid = if r.feature == "calm" { 0 } else { r.pid };
+        match v.iter_mut().find(|g| g.0 == r.exe && g.1 == pid) {
+            Some(g) => g.2.push(r.clone()),
+            None => v.push((r.exe.clone(), pid, vec![r.clone()])),
+        }
+    }
+    let newest = |g: &Group| g.2.iter().map(|r| r.ts).fold(0.0, f64::max);
+    v.sort_by(|a, b| newest(b).total_cmp(&newest(a)));
+    v
+}
+fn impacted(a: &App) -> Node {
+    let (d, now) = (&a.d, a.time());
+    let g = groups(&open_now(a));
+    let sub = if g.is_empty() {
+        if d.on { "Nothing is changed right now. Your apps run as Windows sets them.".into() } else { "Nothing: Paceline is off and every change it made is undone.".into() }
+    } else if d.up {
+        format!("{} changed right now. Each change is undone when Paceline turns off or the app closes.", count(g.len(), "app"))
+    } else {
+        format!("{} still changed from the last run. Paceline undoes them the next time it runs.", count(g.len(), "app"))
+    };
+    let mut v = vec![text(sub, SM, C::T2).m(0.0, -SP2, 0.0, SP3)];
+    if g.is_empty() {
+        v.push(empty("No changes in place", if d.on { "When Paceline changes an app, it shows here with what and since when." } else { "Turn Paceline on to let it act again." }));
+    }
+    for (i, (_, _, rows)) in g.iter().take(8).enumerate() {
+        let first = &rows[0];
+        // one chip for a change all of an app's processes have
+        let mut chips: Vec<(String, usize)> = Vec::new();
+        for r in rows {
+            let w = format!("{}, by {}", what(&r.action), part_name(&r.feature));
+            match chips.iter_mut().find(|c| c.0 == w) {
+                Some(c) => c.1 += 1,
+                None => chips.push((w, 1)),
+            }
+        }
+        let mut b = vec![
+            row(SP2, vec![text(first.app(), MD, C::T1).strong().one().star().tip(format!("{} (process {})", first.app(), first.pid)), text(since(first.ts, now), SM, C::T2).one().tab()]),
+            wrap(SP2, SP1, chips.into_iter().map(|(w, n)| col(vec![text(if n > 1 { format!("{w} ({n} processes)") } else { w }, XS, C::T1)]).bg(C::S2).line(C::Line).rad(4.0).pad(SP2, 2.0, SP2, 3.0)).collect()).top(SP1),
+        ];
+        b.extend((first.pid != 0).then(|| rules::actions(a, &first.exe, "imp")).flatten().map(|n| n.m(-SP2, SP1, 0.0, 0.0)));
+        v.push(col(b).pad(0.0, SP2, 0.0, SP2).under(i + 1 < g.len().min(8)));
+    }
+    if g.len() > 8 {
+        v.push(text(format!("{} on the Decisions log.", count(g.len() - 8, "more app")), SM, C::T2));
+    }
+    card("What's impacted now", v)
+}
+/// Rows by outcome, in the order they are stacked.
+pub fn mix<'r>(rows: impl Iterator<Item = &'r str>) -> Vec<(C, usize)> {
+    let mut n: Vec<(&str, usize)> = Vec::new();
+    for k in rows {
+        match n.iter_mut().find(|x| x.0 == k) {
+            Some(x) => x.1 += 1,
+            None => n.push((k, 1)),
+        }
+    }
+    n.sort_by_key(|x| OUTCOMES.iter().position(|o| *o == x.0).unwrap_or(99));
+    n.into_iter().map(|(k, n)| (fill(k), n)).collect()
+}
+fn day_card(a: &App) -> Node {
+    let from = a.time() - 86400.0;
+    let day: Vec<&Arc<JRow>> = a.d.ov.rows.iter().filter(|r| r.ts > from && DAY_KINDS.contains(&r.kind.as_str())).collect();
+    let n = |k: &str| day.iter().filter(|r| r.kind == k).count();
+    if day.is_empty() {
+        return card("Changes and undos, last 24 h", vec![text("No changes or undos in the last 24 h.", SM, C::T2).m(0.0, -SP2, 0.0, 0.0)]);
+    }
+    let bad = n("failed") + n("unrestorable");
+    let sub = format!("{} and {} undone in the last 24 h{}. One column per hour.", count(n("live"), "change"), n("undo"), if bad > 0 { format!(", {bad} failed or could not be undone") } else { String::new() });
+    let b = (0..24).map(|i| mix(day.iter().filter(|r| ((r.ts - from) / 3600.0) as i32 == i).map(|r| r.kind.as_str()))).collect();
+    card("Changes and undos, last 24 h", vec![
+        text(sub.clone(), SM, C::T2).m(0.0, -SP2, 0.0, SP3),
+        columns(b, 86400.0, 150.0, format!("Changes and undos per hour over the last 24 hours: {sub}")),
+        wrap(SP4, SP1, DAY_KINDS.iter().filter(|k| n(k) > 0).map(|k| key(fill(k), &out(k).1)).collect()).top(SP2),
+    ])
+}
+
+// ---------- Paceline's own cost ----------
+
+pub const BUDGET_CPU: f64 = 0.5;
+pub const BUDGET_RAM: f64 = 80.0;
+fn health(a: &App) -> Node {
+    let m = &a.d.ov.meter;
+    let on = a.d.on;
+    let sub = match m.last() {
+        Some((_, c, r)) => {
+            let over = m.iter().filter(|x| x.1 > BUDGET_CPU || x.2 > BUDGET_RAM).count();
+            format!("Paceline itself uses {c:.2}% CPU and {r:.0} MB, against a budget of 0.5% and 80 MB. {}", if over == 0 { "Inside its budget for the last hour.".into() } else { format!("Over budget in {} of the last hour.", count(over, "reading")) })
+        }
+        None if on => "Paceline's own cost shows here once it has run for a minute.".into(),
+        None => "Paceline is off, so it costs nothing.".into(),
+    };
+    let none = if on { "No readings in the last hour yet." } else { "No readings: Paceline is off." };
+    let line = |pick: fn(&(f64, f64, f64)) -> (f64, f64), max, budget, label| Line { points: m.iter().map(pick).collect(), max, height: 72.0, role: C::Acc, budget: Some(budget), empty: none.into(), label };
+    let cpu = line(|x| (x.0, x.1), 1.0, BUDGET_CPU, |v| format!("{v:.2}%")).node("Paceline's own CPU, 1-minute average, last hour, against its 0.5 percent budget".into());
+    let ram = line(|x| (x.0, x.2), 120.0, BUDGET_RAM, |v| format!("{v:.0} MB")).node("Paceline's own memory, last hour, against its 80 MB budget".into());
+    card("Health at a glance", vec![text(sub, SM, C::T2).m(0.0, -SP2, 0.0, SP3), two(0.5, col(vec![text("CPU, 1-minute average", SM, C::T2), cpu]), col(vec![text("Memory", SM, C::T2), ram])).gap(SP4, 520.0)])
+}
+
+// ---------- the legend ----------
+
+/// A legend's mark: a box, a dot, a dash, or the up and down marks of the charts.
+pub fn swatch(role: C, word: &str, shape: &'static str) -> Node {
+    let w = if shape == "dash" { 14.0 } else { 12.0 };
+    row(SP2, vec![draw(12.0, move |c, r, _| match shape {
+        "dot" => c.dot(r.x + 6.0, r.y + 6.0, 5.0, role),
+        "dash" => c.fill(R::new(r.x, r.y + 4.5, 14.0, 3.0), role),
+        "up" => c.area(&[(r.x + 6.0, r.y + 1.0), (r.x + 1.0, r.y + 10.0), (r.x + 11.0, r.y + 10.0)], role, 1.0),
+        "down" => c.area(&[(r.x + 1.0, r.y + 1.0), (r.x + 11.0, r.y + 1.0), (r.x + 6.0, r.y + 10.0)], role, 1.0),
+        _ => c.round(r, 2.0, role),
+    }).w(w).mid(), text(word, SM, C::T2).star().mid()])
+}
+fn legend() -> Node {
+    let groups: Vec<(&str, Vec<(C, &str, &'static str)>)> = vec![
+        ("Parts and plugins", vec![(C::Acc, "Acting: changes how apps run", "dot"), (C::Pc, "Watching only: logs, changes nothing", "dot"), (C::Warn, "Not running or not responding", "dot"), (C::Ctrl, "Off", "dot")]),
+        ("Lists", vec![(C::Warn, "Needs your action (!)", "dot"), (C::Pc, "Needs your attention (i)", "dot"), (C::Acc, "Fine (check mark)", "dot")]),
+        ("How busy", vec![(C::Calm, "Calm: under 50%", "box"), (C::Warn, "Busy: 50 to 85%", "box"), (C::Bad, "Maxed out: over 85%", "box")]),
+        ("Kinds of process", CATS.iter().map(|c| (c.1, c.2, "box")).collect()),
+        ("On the timelines", vec![(C::CatGames, "Game running", "box"), (C::Acc, "Paceline change (done)", "up"), (C::T3, "Paceline undo", "down"), (C::Pc, LOGGED_LONG, "box")]),
+    ];
+    card("What the colours mean", vec![tiles(280.0, SP4, groups.into_iter().map(|(h, l)| {
+        let mut v = vec![text(h, SM, C::T2).strong().bot(SP2)];
+        v.extend(l.into_iter().map(|(r, w, s)| swatch(r, w, s).bot(SP1)));
+        col(v)
+    }).collect())])
+}

@@ -24,8 +24,17 @@ namespace PacelineApp
         public static int Main(string[] args)
         {
             try { return Run(args); }
-            catch (Exception ex) { Console.Error.WriteLine("error: " + ex.Message); return 1; }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("error: " + ex.Message);
+                // a window program has no console: without this line a failed start left nothing at all behind
+                if (step.Length > 0) Log($"start failed at \"{step}\": {ex}");
+                return 1;
+            }
         }
+        // the start step that runs now, one log line each: when the window vanishes again, the last line names where
+        static string step = "";
+        static void Step(string s) { step = s; Log("start: " + s); }
 
         static string Arg(string[] a, string name)
         {
@@ -100,6 +109,7 @@ namespace PacelineApp
                     }
                     show.Reset();
                 }
+                Step($"version {Updates.AppVersion}{(tray ? ", to the tray" : "")}, looking for an update to finish");
                 // a stop asked from here on is one of this app's time (Engine.Ensure)
                 Engine.Want();
                 // updates: the install folder follows the current version (an update applied or a rollback while this
@@ -114,12 +124,16 @@ namespace PacelineApp
                 try { swOn = Startup.Choice() ?? Startup.IsInstall; } catch { }
                 SigninCheck.Run(swOn, tray);
                 try { var did = Startup.Heal(); if (did != null) Log("start with windows: " + did); } catch (Exception ex) { Log("start with windows: " + ex.Message); }
+                Step("signal bus");
                 // the hub's bus first, so the plugins it starts can publish at once
                 Bus.Instance.Start(Bus.ReadPort());
                 if (!Bus.Instance.Running) Log("bus not started on 127.0.0.1:" + Bus.ReadPort() + ": " + Bus.Instance.Error);
+                Step("window and tray icon");
                 var app = NewApp();
+                app.DispatcherUnhandledException += (s, e) => Log("the window stopped: " + e.Exception);
                 var w = new MainWindow(false);
                 if (!tray) w.Show();
+                Step("engine and plugins");
                 // the Process plugin (the engine) unless it is turned off, then the adapters
                 // Paceline switched off (data/app.json, PacelineSwitch.cs): stays off, Start with Windows included
                 if (PacelineSwitch.EngineWanted()) w.StartEngineIfNeeded();
@@ -133,6 +147,7 @@ namespace PacelineApp
                     }
                 }) { IsBackground = true, Name = "show-signal" };
                 listen.Start();
+                Step("done");
                 return app.Run();
             }
         }

@@ -161,6 +161,38 @@ impl GoalsCfg {
     }
 }
 
+/// data/pressure.json, a file made by hand; none = the defaults. A bad one never stops the engine and never turns
+/// anything on or off: `last` (the settings in use) stays, else the last good ones, with a warning that says so.
+pub fn load_pressure(dir: &Path, last: Option<&crate::pressure::PressureCfg>) -> (crate::pressure::PressureCfg, Option<String>) {
+    let read = |name: &str| -> Result<Option<crate::pressure::PressureCfg>, String> {
+        let t = match fs::read_to_string(dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{name} could not be read: {e}")),
+            Ok(t) => t,
+        };
+        let q = serde_json::from_str(crate::util::strip_bom(&t)).map_err(|e| format!("{name} is not valid: {e}"))?;
+        let e = pressure_errors(&q);
+        if e.is_empty() { Ok(Some(q)) } else { Err(format!("{name} is not valid: {}", e.join("; "))) }
+    };
+    match read("pressure.json") {
+        Ok(q) => (q.unwrap_or_default(), None),
+        Err(e) => match last.cloned().or_else(|| read(PRESSURE_GOOD).ok().flatten()) {
+            Some(q) => (q, Some(format!("{e}; the settings from before are kept"))),
+            None => (Default::default(), Some(format!("{e}; no earlier settings known, so the defaults are used"))),
+        },
+    }
+}
+/// The engine's copy of the last settings it read fine, for a start with a bad pressure.json.
+const PRESSURE_GOOD: &str = "pressure.good.json";
+pub fn keep_good_pressure(dir: &Path, q: &crate::pressure::PressureCfg) {
+    let (p, t) = (dir.join(PRESSURE_GOOD), serde_json::to_string_pretty(q).unwrap());
+    let old = fs::read_to_string(&p).ok();
+    // nothing is written on a PC that never had its own settings
+    if old.as_ref() != Some(&t) && (old.is_some() || *q != Default::default()) {
+        let _ = write_atomic(&p, &t);
+    }
+}
+
 /// One writer of the config at a time across processes (the app's edits are separate CLI runs):
 /// held from the load to the write, so two edits at once never lose one. On Windows the lock is
 /// an open handle no other process may share: a writer that is killed releases it at once (the
@@ -466,7 +498,7 @@ impl Default for ViewCfg {
     }
 }
 
-/// The hub's signal bus on 127.0.0.1 (ui/Bus.cs serves it; plugins publish and read there).
+/// The hub's signal bus on 127.0.0.1 (src/app/bus.rs serves it; plugins publish and read there).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct BusCfg {
@@ -496,6 +528,10 @@ pub struct Config {
     pub games: GamesCfg,
     #[serde(skip_serializing_if = "crate::memory::MemoryCfg::is_default")]
     pub memory: crate::memory::MemoryCfg,
+    /// Its own file, data/pressure.json (`ConfigStore::load`), never a key of config.json: 0.3.0 refuses an unknown key
+    /// there and would not start after going back.
+    #[serde(skip)]
+    pub pressure: crate::pressure::PressureCfg,
     pub enforce: EnforceCfg,
     pub update: UpdateCfg,
     pub collective: CollectiveCfg,
@@ -516,6 +552,7 @@ impl Default for Config {
             hold: HoldCfg::default(),
             games: GamesCfg::default(),
             memory: crate::memory::MemoryCfg::default(),
+            pressure: Default::default(),
             enforce: EnforceCfg::default(),
             update: UpdateCfg::default(),
             collective: CollectiveCfg::default(),
@@ -570,6 +607,20 @@ fn range(e: &mut Vec<String>, name: &str, v: f64, lo: f64, hi: f64) {
 }
 
 /// Every error in a config. Empty = valid.
+fn pressure_errors(q: &crate::pressure::PressureCfg) -> Vec<String> {
+    let mut e = Vec::new();
+    range(&mut e, "pressure.disk_wait_ms", q.disk_wait_ms, 5.0, 5000.0);
+    range(&mut e, "pressure.disk_queue", q.disk_queue, 1.0, 1000.0);
+    range(&mut e, "pressure.free_ram_pct", q.free_ram_pct, 1.0, 50.0);
+    range(&mut e, "pressure.pageins_per_sec", q.pageins_per_sec, 50.0, 1_000_000.0);
+    range(&mut e, "pressure.group_cpu_pct", q.group_cpu_pct, 1.0, 100.0);
+    range(&mut e, "pressure.pause_after_secs", q.pause_after_secs as f64, 5.0, 600.0);
+    range(&mut e, "pressure.reserve_cores", q.reserve_cores as f64, 1.0, 16.0);
+    if !["auto", "on", "off"].contains(&q.steer.as_str()) {
+        e.push(format!("pressure.steer '{}' (allowed: auto, on, off)", q.steer));
+    }
+    e
+}
 pub fn validate(c: &Config) -> Vec<String> {
     let mut e = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -660,6 +711,7 @@ pub fn validate(c: &Config) -> Vec<String> {
     if !file.is_empty() && !Path::new(file).is_absolute() {
         e.push(format!("hold.pause_file '{file}' must be a full path"));
     }
+    e.extend(pressure_errors(&c.pressure));
     range(&mut e, "enforce.baseline_days", c.enforce.baseline_days as f64, 1.0, 90.0);
     if c.update.channel != "stable" && c.update.channel != "beta" {
         e.push(format!("update.channel '{}' (allowed: stable, beta)", c.update.channel));
@@ -1043,11 +1095,10 @@ impl ConfigStore {
     }
     pub fn load(&self) -> Result<Config, Vec<String>> {
         let p = self.path();
-        if !p.exists() {
-            return Ok(Config::default());
-        }
-        let t = fs::read_to_string(&p).map_err(|x| vec![x.to_string()])?;
-        parse(&t)
+        let mut c = if p.exists() { parse(&fs::read_to_string(&p).map_err(|x| vec![x.to_string()])?)? } else { Config::default() };
+        c.pressure = load_pressure(&self.dir, None).0;
+        let e = validate(&c);
+        if e.is_empty() { Ok(c) } else { Err(e) }
     }
     pub fn apply(&mut self, text: &str, src: Source, dry_run: bool) -> Result<ApplyReport, Vec<String>> {
         if dry_run {
@@ -1291,6 +1342,39 @@ mod tests {
         assert!(e.contains("lsass.exe is a protected system process"), "{e}");
         let ok = Config { rules: vec![Rule { name: "game.exe".into(), priority: Some("high".into()), ..Default::default() }], ..Default::default() };
         assert!(validate(&ok).is_empty());
+    }
+
+    /// The keys of data/pressure.json act, a bad one is refused, and no save puts them into config.json (0.3.0 would refuse it).
+    #[test]
+    fn pressure_has_its_own_file() {
+        let d = crate::util::test_dir("pressure-file");
+        let mut s = ConfigStore::new(&d);
+        assert_eq!(s.load().unwrap().pressure, Default::default());
+        fs::write(d.join("pressure.json"), r#"{"enabled": false, "disk_queue": 6}"#).unwrap();
+        let mut c = s.load().unwrap();
+        assert!(!c.pressure.enabled && c.pressure.disk_queue == 6.0);
+        c.rules.push(Rule { name: "a.exe".into(), priority: Some("high".into()), ..Default::default() });
+        assert!(s.apply_owner(&serde_json::to_string_pretty(&c).unwrap(), Source::User).unwrap().applied);
+        assert!(!fs::read_to_string(s.path()).unwrap().contains("pressure"));
+        assert!(!s.load().unwrap().pressure.enabled, "a rule edit leaves it as it is");
+        let mine = s.load().unwrap().pressure;
+        for bad in [r#"{"disk_queue": 0}"#, r#"{"nonsense": 1}"#, r#"{"enabled": "no"}"#, r#"{"enabled": false,,}"#, r#"{"steer": "x"}"#, "{", ""] {
+            fs::write(d.join("pressure.json"), bad).unwrap();
+            let _ = fs::remove_file(d.join(PRESSURE_GOOD));
+            assert_eq!(s.load().unwrap().pressure, Default::default(), "{bad}: the config still loads");
+            let (q, w) = load_pressure(&d, None);
+            assert!(q == Default::default() && w.unwrap().contains("defaults are used"), "{bad}");
+            let (q, w) = load_pressure(&d, Some(&mine));
+            assert!(q == mine && w.unwrap().contains("settings from before are kept"), "{bad}");
+            keep_good_pressure(&d, &mine);
+            assert_eq!(s.load().unwrap().pressure, mine, "{bad}: off stays off at a start");
+        }
+        fs::remove_file(d.join("pressure.json")).unwrap();
+        assert_eq!(load_pressure(&d, Some(&mine)), (Default::default(), None), "deleted = the defaults");
+        let schema: Value = serde_json::from_str(include_str!("../schema/pressure.schema.json")).unwrap();
+        for k in serde_json::to_value(crate::pressure::PressureCfg::default()).unwrap().as_object().unwrap().keys() {
+            assert!(schema["properties"].get(k).is_some(), "schema lacks '{k}'");
+        }
     }
 
     #[test]

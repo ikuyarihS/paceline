@@ -8,7 +8,7 @@ use std::path::Path;
 pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 /// The Run key Paceline reads and writes: RUN_KEY, or PACELINE_RUN_KEY (an HKCU path) so the
 /// sign-in probe (probes/s7-signin-run-value.ps1) never touches the owner's real Run key.
-/// The desktop app reads the same variable (ui/Startup.cs).
+/// The desktop app writes through the same code.
 pub fn run_key() -> String {
     match std::env::var("PACELINE_RUN_KEY") {
         Ok(k) if k.to_ascii_uppercase().starts_with("HKCU\\") => k,
@@ -31,7 +31,7 @@ pub fn approved_key() -> String {
         _ => APPROVED_KEY.to_string(),
     }
 }
-/// The desktop app (ui/, assembly PacelineApp) in the install root.
+/// The desktop app (src/app) in the install root.
 pub const APP_EXE: &str = "PacelineApp.exe";
 
 /// The Run value data for an install root: `"<root>\PacelineApp.exe" --tray` when the app is
@@ -70,7 +70,7 @@ pub fn is_on() -> Result<bool, String> {
     Ok(o.status.success())
 }
 
-/// The owner's Start with Windows choice, shared with the desktop app (ui/Startup.cs reads and
+/// The owner's Start with Windows choice, shared with the desktop app (it reads and
 /// writes the same key): `<root>\data\app.json` "startWithWindows". an off
 /// from the view or the CLI must also be the app's choice, or the app's start writes the value back.
 pub fn choice_path(root: &Path) -> std::path::PathBuf {
@@ -79,24 +79,35 @@ pub fn choice_path(root: &Path) -> std::path::PathBuf {
 
 /// Stores the choice (other keys of app.json kept, also when a hand edit or PowerShell wrote it with
 /// a UTF-8 BOM; temp file then rename, so a crash never leaves a half file).
-/// rt gate blocker 2: this is the twin of the app's writer (ui/AppJson.cs Update). Both take the
+/// rt gate blocker 2: the app, the engine and a 0.3.0 app (ui/AppJson.cs) all write this file. Each takes the
 /// same named mutex (`Local\PacelineAppJson`) around the whole read-modify-write, read strictly
 /// (a file that is there but cannot be read now is retried, never taken as empty), write a
-/// unique temp file and retry the rename while a reader holds the file, so neither loses the
-/// other's keys (the app's pacelineOn, dismissed, updateNotified).
+/// unique temp file and retry the rename while a reader holds the file, so none loses the
+/// others' keys (the app's pacelineOn, dismissed, updateNotified).
 pub fn save_choice(on: bool, root: &Path) -> Result<(), String> {
+    update_app_json(root, |o| {
+        o["startWithWindows"] = serde_json::json!(on);
+        true
+    })
+    .map(|_| ())
+}
+/// One read-modify-write of app.json, as described above; `change` returns whether to write.
+pub fn update_app_json(root: &Path, change: impl FnOnce(&mut serde_json::Value) -> bool) -> Result<bool, String> {
     let p = choice_path(root);
     crate::util::with_named_mutex(APP_JSON_MUTEX, std::time::Duration::from_secs(5), || {
         sweep_stale_temps(&p);
         let mut o = read_app_json(&p)?;
-        o["startWithWindows"] = serde_json::json!(on);
+        if !change(&mut o) {
+            return Ok(false);
+        }
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         let tmp = p.with_extension(format!("json.{}.{}.tmp", std::process::id(), crate::util::now_secs()));
         std::fs::write(&tmp, serde_json::to_string_pretty(&o).unwrap()).map_err(|e| e.to_string())?;
         crate::util::rename_retry(&tmp, &p).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             e.to_string()
-        })
+        })?;
+        Ok(true)
     })
 }
 
@@ -121,13 +132,13 @@ fn sweep_stale_temps(p: &Path) {
     }
 }
 
-/// The mutex every writer of app.json holds (ui/AppJson.cs uses the same name).
+/// The mutex every writer of app.json holds (ui/AppJson.cs of 0.3.0 uses the same name).
 pub const APP_JSON_MUTEX: &str = "Local\\PacelineAppJson";
 
 /// app.json as an object: missing = `{}`; there but unreadable for 1 s (held, being replaced) =
 /// an error, never `{}` (writing `{}` back would drop every other key); not JSON = `{}` (a
 /// broken hand edit, the old behaviour).
-fn read_app_json(p: &Path) -> Result<serde_json::Value, String> {
+pub fn read_app_json(p: &Path) -> Result<serde_json::Value, String> {
     let mut last = String::new();
     for _ in 0..40 {
         match std::fs::read_to_string(p) {
@@ -145,7 +156,7 @@ fn read_app_json(p: &Path) -> Result<serde_json::Value, String> {
 }
 
 /// The owner's switch (view, CLI, install, uninstall): stores the choice for the app, then writes
-/// (on) or removes (off) this root's Run value. Like the app (ui/Startup.cs Set), on never
+/// (on) or removes (off) this root's Run value. For the app too (set_app): on never
 /// overwrites a value that starts another folder, and off removes only this root's value.
 /// Turning on also marks the value enabled in StartupApproved\Run (02, as Task Manager does; a
 /// 03 the owner set in Task Manager goes back to 02, since turning it on here is the newer
@@ -210,6 +221,54 @@ pub fn unapprove_at(key: &str) -> Result<(), String> {
     } else {
         Err(format!("startup approval not removed: {}", String::from_utf8_lossy(&o.stderr).trim()))
     }
+}
+
+/// An install: paceline.exe and paceline-engine.exe are next to the app.
+pub fn is_install(dir: &Path) -> bool {
+    dir.join("paceline.exe").exists() && dir.join("paceline-engine.exe").exists()
+}
+/// The owner's stored choice; None when there is none, or when the file cannot be read now.
+pub fn choice(root: &Path) -> Option<bool> {
+    read_app_json(&choice_path(root)).ok()?["startWithWindows"].as_bool()
+}
+/// The app's switch: the choice is stored in `root`, the value starts the app in `dir`. Returns whether it is on now
+/// (another folder's value is left alone: then it stays as it was).
+pub fn set_app(on: bool, root: &Path, dir: &Path) -> Result<bool, String> {
+    save_choice(on, root)?;
+    let cur = current()?;
+    if cur.is_none() || owns(cur.as_deref(), dir) {
+        write_value(on, dir)?;
+        if on { approve_at(&approved_key())? } else { unapprove_at(&approved_key())? }
+    }
+    is_on_for(dir)
+}
+/// At app start: an "on" choice (or no choice, in an install) makes sure the value is there. Returns what it did, for
+/// the log line; None when nothing was needed. A 03 in the approval (disabled in Task Manager) is the owner's: left.
+pub fn heal(root: &Path, dir: &Path) -> Result<Option<String>, String> {
+    let known = read_app_json(&choice_path(root))?;
+    if !known["startWithWindows"].as_bool().unwrap_or_else(|| is_install(dir)) {
+        return Ok(None);
+    }
+    let cur = current()?;
+    if cur.is_some() && !owns(cur.as_deref(), dir) {
+        return Ok(Some(format!("left alone: the Run value starts another folder ({})", cur.unwrap_or_default())));
+    }
+    let mut did = Vec::new();
+    if !cur.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&command_for(dir))) {
+        write_value(true, dir)?;
+        did.push(if cur.is_none() { "written (it was missing)".to_string() } else { "pointed at the app (it started the engine starter)".to_string() });
+    }
+    match approval_at(&approved_key())? {
+        None => {
+            approve_at(&approved_key())?;
+            did.push("startup approval written (enabled; there was no entry)".into());
+        }
+        Some(a) if u8::from_str_radix(a.get(..2).unwrap_or(""), 16).is_ok_and(|b| b & 1 == 1) => {
+            did.push(format!("disabled in Task Manager (StartupApproved {}): left as it is; turn it on in Paceline to enable it", &a[..2]));
+        }
+        Some(_) => {}
+    }
+    Ok((!did.is_empty()).then(|| did.join("; ")))
 }
 
 /// Writes (on) or removes (off) the Run value. Removing a value that is not there is not an error.

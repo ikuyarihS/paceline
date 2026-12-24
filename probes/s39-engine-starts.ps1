@@ -44,7 +44,7 @@ try {
   # the real app: Exit is a click, so its state is made here by name: the first copy is held at its exit mark
   if ($App -and (Test-Path "$App\PacelineApp.exe")) {
     $C = "$D\app"; New-Item -ItemType Directory -Force "$C\data", "$C\state" | Out-Null
-    Copy-Item "$App\*" $C -Recurse; Copy-Item "$D\out\*" $C -Recurse -Force; Copy-Item "$D\out\s39.exe" "$C\paceline-engine.exe"
+    Copy-Item "$App\PacelineApp*" $C; Copy-Item "$D\out\*" $C -Recurse -Force; Copy-Item "$D\out\s39.exe" "$C\paceline-engine.exe"
     "{`"view`":{`"port`":$($Port + 1)},`"bus`":{`"port`":$($Port + 51)}}" | Set-Content -Encoding ascii "$C\data\config.json"
     '{"startWithWindows": false}' | Set-Content -Encoding ascii "$C\data\app.json"
     $h = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($C.ToLowerInvariant()))

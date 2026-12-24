@@ -124,7 +124,7 @@ fn gov2(r: &mut Rng, t: &mut Tally, ks: Vec<(K, Option<String>, String)>, crlf: 
 struct Proc { pid: u32, exe: &'static str }
 const EXES: &[&str] = &["PathOfExile.exe", "eldenring.exe", "chrome.exe", "python.exe", "python3-64.exe", "pythonista_game.exe", "Code.exe", "paceline.exe", "llama-server.exe", "Game.exe", "msedge.exe"];
 #[derive(Default)]
-struct Oracle { conf: HashMap<u32, &'static str>, hist: Vec<(u64, Vec<u32>)> }
+struct Oracle { conf: HashMap<u32, &'static str>, hist: Vec<(u64, Vec<u32>)>, front: Vec<HashSet<u32>> }
 fn judged(r: &mut Rng, t: &mut Tally) {
     let n = 2 + r.below(4) as usize;
     let procs: Vec<Proc> = (0..n).map(|i| Proc { pid: 100 + i as u32, exe: EXES[r.below(EXES.len() as u64) as usize] }).collect();
@@ -164,6 +164,7 @@ fn judged(r: &mut Rng, t: &mut Tally) {
         // (seconds, not samples), and 3D on >= 85% of its samples; only a
         // CONFIRMED game keeps a dip of up to 15 s
         o.hist.push((now, cand.clone()));
+        o.front.push(fg.clone());
         let idx = o.hist.len() - 1;
         let last_seen = |p: u32| o.hist.iter().rev().find(|h| h.1.contains(&p)).map(|h| h.0);
         let gone: Vec<u32> = o.conf.keys().copied().filter(|p| exe_of(*p).is_none() || last_seen(*p).is_none_or(|l| now - l > 15)).collect();
@@ -174,7 +175,11 @@ fn judged(r: &mut Rng, t: &mut Tally) {
                 if o.hist[j].0 - o.hist[k].0 > 6 { break; }
                 start = k; hits += 1; j = k;
             }
-            o.hist[idx].0 - o.hist[start].0 >= 60 && hits * 100 >= 85 * (idx - start + 1) as u64
+            // ...and in front while drawing for 60 s up to this reading, away for 25 s at most (15 s plus a late reading)
+            let shown: Vec<u64> = (start..=idx).rev().filter(|k| o.hist[*k].1.contains(&p) && o.front[*k].contains(&p)).map(|k| o.hist[k].0).collect();
+            let mut since = now;
+            for s in &shown { if since - s > 25 { break; } since = *s; }
+            shown.first() == Some(&now) && now - since >= 60 && hits * 100 >= 85 * (idx - start + 1) as u64
         };
         let mut want: Vec<u32> = Vec::new();
         for p in &cand {
@@ -198,10 +203,12 @@ fn judged(r: &mut Rng, t: &mut Tally) {
     }
 }
 // ---------- blips: one pid, samples every 1, 2 or 5 s, patterns at and around each threshold ----------
+// (the program is in front all the time here; in front or not: collectors' own tests)
 fn blips(t: &mut Tally) {
     let exe = |p: u32| Some(if p == 7 { "someapp.exe" } else { "x.exe" }.to_string());
     let ov = GameOverrides::default();
     let empty: HashSet<u32> = HashSet::new();
+    let front: HashSet<u32> = HashSet::from([7]);
     let mut pats: Vec<(String, Box<dyn Fn(u64) -> bool>)> = Vec::new();
     for e in 2..=20u64 { pats.push((format!("blip every {e}s"), Box::new(move |s| s % e == 0))); }
     for len in [58u64, 59, 60, 61, 62] { pats.push((format!("steady {len}s"), Box::new(move |s| s < len))); }
@@ -215,7 +222,7 @@ fn blips(t: &mut Tally) {
         for s in (0..300u64).step_by(step as usize) {
             t.trials += 1;
             let m: BTreeMap<u32, f64> = if on(s) { [(7u32, 10.0)].into_iter().collect() } else { BTreeMap::new() };
-            let got = !j.sample(s, &GameInputs { per3d: &m, exe_of: &exe, threshold: 3.0, jobs: &empty, fg_tree: &empty, fullscreen: false, known: &|_| false, overrides: &ov, running: &[7] }).is_empty();
+            let got = !j.sample(s, &GameInputs { per3d: &m, exe_of: &exe, threshold: 3.0, jobs: &empty, fg_tree: &front, fullscreen: false, known: &|_| false, overrides: &ov, running: &[7] }).is_empty();
             let cand: Vec<u32> = m.keys().copied().collect();
             o.hist.push((s, cand.clone()));
             let idx = o.hist.len() - 1;

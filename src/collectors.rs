@@ -64,6 +64,8 @@ pub const OWN_PREFIX: &str = "paceline";
 pub const DESKTOP_APPS: &[&str] = &[
     // the fan app, and the recorder (governor2 took its 3D for a game on 2026-12-23)
     "FanCurveApp", "RecBox",
+    // a VPN and a download manager whose windows draw 3D all the time (each held a PC for a game, 2026-12-23 and 24)
+    "Cloudflare WARP", "fdm",
     // browsers (and the WebView2 host desktop apps draw with)
     "opera", "opera_gx", "vivaldi", "arc", "iexplore", "msedgewebview2",
     // chat apps
@@ -202,7 +204,8 @@ pub const SUSTAIN_SHARE_PCT: u64 = 85;
 /// when it is on the owner's "Always a game" list and running, or when it draws 3D at the
 /// threshold (outside our jobs and the never-a-game lists) AND either its window fills the screen
 /// in front (fullscreen or borderless), or it is a known game (seen before as one), or its 3D has
-/// lasted SUSTAIN_SECS (never more than PRE_GAP_SECS without 3D, and 3D on at least
+/// lasted SUSTAIN_SECS with it in front all that time (away for DIP_SECS at most, plus a late reading: an app that draws behind the one
+/// you use is no game; Cloudflare WARP's window did, 2026-12-24) (never more than PRE_GAP_SECS without 3D, and 3D on at least
 /// SUSTAIN_SHARE_PCT of the run's samples). A confirmed game stays one through 3D dips of up to
 /// DIP_SECS; an unconfirmed run only through gaps of PRE_GAP_SECS.
 #[derive(Debug, Default)]
@@ -216,12 +219,13 @@ pub struct GameJudge {
 }
 #[derive(Debug, Clone, Copy)]
 struct Run {
-    first: u64,
     last: u64,
     /// `tick` at the last 3D reading
     last_tick: u64,
     first_tick: u64,
     hits: u64,
+    /// since when it is in front while drawing, and the last such reading
+    front: Option<(u64, u64)>,
 }
 /// One sample's inputs for GameJudge.
 pub struct GameInputs<'a> {
@@ -229,6 +233,7 @@ pub struct GameInputs<'a> {
     pub exe_of: &'a dyn Fn(u32) -> Option<String>,
     pub threshold: f64,
     pub jobs: &'a HashSet<u32>,
+    /// what is in front (`game_front`)
     pub fg_tree: &'a HashSet<u32>,
     pub fullscreen: bool,
     pub known: &'a dyn Fn(&str) -> bool,
@@ -257,7 +262,7 @@ impl GameJudge {
             }
         };
         for p in &cand {
-            let fresh = Run { first: now, last: now, last_tick: tick, first_tick: tick, hits: 0 };
+            let fresh = Run { last: now, last_tick: tick, first_tick: tick, hits: 0, front: None };
             let r = self.runs.entry(*p).or_insert(fresh);
             if !alive(r, *p, true) {
                 *r = fresh;
@@ -265,14 +270,19 @@ impl GameJudge {
             r.last = now;
             r.last_tick = tick;
             r.hits += 1;
+            if i.fg_tree.contains(p) {
+                let since = r.front.filter(|f| now.saturating_sub(f.1) <= DIP_SECS + SLIP_MAX_SECS).map_or(now, |f| f.0);
+                r.front = Some((since, now));
+            }
         }
         self.runs.retain(|p, r| alive(r, *p, r.last_tick == tick) && (i.exe_of)(*p).is_some());
-        self.confirmed.retain(|p, _| self.runs.contains_key(p));
+        // (one just marked "Never a game" is none at once, not after the dip)
+        self.confirmed.retain(|p, _| self.runs.contains_key(p) && !(i.exe_of)(*p).is_some_and(|e| i.overrides.not_game(&e)));
         let mut out: Vec<(u32, &'static str)> = Vec::new();
         for p in &cand {
             let exe = (i.exe_of)(*p).unwrap_or_default();
             let run = self.runs.get(p).copied();
-            let sustained = run.is_some_and(|r| now.saturating_sub(r.first) >= SUSTAIN_SECS && r.hits * 100 >= SUSTAIN_SHARE_PCT * (tick - r.first_tick + 1));
+            let sustained = run.is_some_and(|r| r.front.is_some_and(|f| f.1 == now && now.saturating_sub(f.0) >= SUSTAIN_SECS) && r.hits * 100 >= SUSTAIN_SHARE_PCT * (tick - r.first_tick + 1));
             let why = if i.overrides.verdict(&exe) == Some(true) {
                 Some("you marked it a game")
             } else if i.fullscreen && i.fg_tree.contains(p) {
@@ -936,6 +946,17 @@ pub fn descendants(procs: &[(u32, u32)], roots: &HashSet<u32>) -> HashSet<u32> {
     }
 }
 
+/// What counts as in front for the game judge: the program in front and what it started, but only itself when it is no
+/// game (Explorer, Steam's window, a terminal or a browser started nearly everything, also what draws behind it).
+/// `pairs`: real parents only (`real_children`).
+pub fn game_front(front: u32, pairs: &[(u32, u32)], exe_of: &dyn Fn(u32) -> Option<String>, overrides: &GameOverrides) -> HashSet<u32> {
+    let own = HashSet::from([front]);
+    match exe_of(front) {
+        Some(e) if !overrides.not_game(&e) => descendants(pairs, &own),
+        _ => own,
+    }
+}
+
 /// `pairs` (pid, parent pid) with every parent that is not the real one taken out (0): Windows reuses process ids, so
 /// a dead parent's id can belong to a younger process (governor2 v2.5: without this the owner's own programs counted as
 /// our jobs). An unknown start time is no real parent.
@@ -1413,14 +1434,30 @@ mod tests {
         // 3D alone: not yet a game, then one after SUSTAIN_SECS
         let mut j = GameJudge::default();
         for t in 0..SUSTAIN_SECS {
-            assert!(run(&mut j, t, &m, false, &[], &|_| false, &none).is_empty(), "{t} s of 3D alone is no game yet");
+            assert!(run(&mut j, t, &m, false, &[1, 5], &|_| false, &none).is_empty(), "{t} s of 3D alone is no game yet");
         }
-        assert_eq!(run(&mut j, SUSTAIN_SECS, &m, false, &[], &|_| false, &none), vec![1, 5]);
+        assert_eq!(run(&mut j, SUSTAIN_SECS, &m, false, &[1, 5], &|_| false, &none), vec![1, 5]);
         // a dip under DIP_SECS keeps it; a longer gap ends it
         let empty = BTreeMap::new();
         assert_eq!(run(&mut j, SUSTAIN_SECS + DIP_SECS, &empty, false, &[], &|_| false, &none), vec![1, 5]);
         assert_eq!(run(&mut j, SUSTAIN_SECS + DIP_SECS + 1, &m, false, &[], &|_| false, &none), vec![1, 5], "back after the dip: the same game");
         assert!(run(&mut j, SUSTAIN_SECS + 2 * DIP_SECS + 2, &empty, false, &[], &|_| false, &none).is_empty());
+        // drawing behind the app you use, for as long as it likes: no game (Cloudflare WARP on the laptop, 2026-12-24)
+        let mut j = GameJudge::default();
+        for t in 0..3600 {
+            assert!(run(&mut j, t, &m, false, &[2], &|_| false, &none).is_empty(), "{t} s of 3D in the background");
+        }
+        // looked at for a moment now and then: still none; used for a minute, with a short look elsewhere: a game
+        for t in 3600..5400 {
+            assert!(run(&mut j, t, &m, false, if t % 60 < 20 { &[1] } else { &[2] }, &|_| false, &none).is_empty(), "{t} s, 20 s a minute in front");
+        }
+        for t in 5400..5460 {
+            assert!(run(&mut j, t, &m, false, if (5420..5430).contains(&t) { &[2] } else { &[5] }, &|_| false, &none).is_empty());
+        }
+        assert_eq!(run(&mut j, 5460, &m, false, &[5], &|_| false, &none), vec![5]);
+        assert_eq!(run(&mut j, 5461, &m, false, &[2], &|_| false, &none), vec![5], "a game in the background stays one");
+        // marked "Never a game" while it runs: none at once
+        assert!(run(&mut j, 5462, &m, false, &[2], &|_| false, &GameOverrides { always: vec![], never: vec!["other.exe".into()] }).is_empty());
         // fullscreen in front: at once (only the one in front)
         let mut j = GameJudge::default();
         assert_eq!(run(&mut j, 0, &m, true, &[1], &|_| false, &none), vec![1]);
@@ -1554,6 +1591,36 @@ mod tests {
 mod rt4_tests {
     use super::*;
 
+    /// The desktop, a launcher or a terminal in front started nearly every program: what draws behind it is no game,
+    /// not after a minute and not with the front filling the screen. The game in front is one, and so is the child that
+    /// draws for a program that can be a game.
+    #[test]
+    fn what_the_shell_started_is_not_in_front() {
+        let exe = |p: u32| Some(match p { 1 => "explorer.exe", 12 => "tailscale-ipn.exe", 13 => "newgame.exe", 14 => "render.exe", 5 => "WindowsTerminal.exe", 6 => "tool3d.exe", _ => return None }.to_string());
+        let pairs = [(12, 1), (13, 1), (14, 13), (5, 1), (6, 5)];
+        let none = GameOverrides::default();
+        let games = |front: u32, fullscreen: bool, draws: &[u32], ov: &GameOverrides| {
+            let (mut j, m, jobs) = (GameJudge::default(), draws.iter().map(|p| (*p, 20.0)).collect::<BTreeMap<u32, f64>>(), HashSet::new());
+            let fg = game_front(front, &pairs, &exe, ov);
+            let mut g = vec![];
+            for t in 0..600 {
+                g = j.sample(t, &GameInputs { per3d: &m, exe_of: &exe, threshold: 3.0, jobs: &jobs, fg_tree: &fg, fullscreen, known: &|_| false, overrides: ov, running: &[1, 5, 6, 12, 13, 14] });
+            }
+            g.into_iter().map(|x| x.0).collect::<Vec<_>>()
+        };
+        for fullscreen in [false, true] {
+            assert!(games(1, fullscreen, &[12, 13, 6], &none).is_empty(), "the desktop in front");
+            assert!(games(5, fullscreen, &[12, 6], &none).is_empty(), "a terminal in front");
+            assert!(games(99, fullscreen, &[12, 13], &none).is_empty(), "an unknown program in front");
+            assert_eq!(games(13, fullscreen, &[12, 13], &none), vec![13], "the game in front");
+            assert_eq!(games(13, fullscreen, &[12, 14], &none), vec![14], "its child draws");
+        }
+        let always = GameOverrides { always: vec!["tailscale-ipn.exe".into()], never: vec![] };
+        assert_eq!(games(1, false, &[12], &always), vec![12], "the owner's word wins");
+        let never = GameOverrides { always: vec![], never: vec!["newgame".into()] };
+        assert!(games(13, true, &[14], &never).is_empty(), "a front marked never counts for itself only");
+    }
+
     /// One pid (someapp.exe, an unlisted app), not fullscreen, not known: judged-game seconds over
     /// `total` seconds of 1-second samples where `on(t)` says whether it draws 10% 3D.
     fn judged_secs(total: u64, on: impl Fn(u64) -> bool) -> (u64, Option<u64>) {
@@ -1563,11 +1630,11 @@ mod rt4_tests {
     /// The same with one sample every `step` seconds (judged seconds = judged samples x step).
     fn judged_secs_every(step: u64, total: u64, on: impl Fn(u64) -> bool) -> (u64, Option<u64>) {
         let exe = |p: u32| Some(if p == 7 { "someapp.exe" } else { "x.exe" }.to_string());
-        let (mut j, none, empty) = (GameJudge::default(), GameOverrides::default(), HashSet::new());
+        let (mut j, none, empty, front) = (GameJudge::default(), GameOverrides::default(), HashSet::new(), HashSet::from([7]));
         let (mut n, mut first) = (0u64, None);
         for t in (0..total).step_by(step as usize) {
             let m: BTreeMap<u32, f64> = if on(t) { [(7u32, 10.0)].into_iter().collect() } else { BTreeMap::new() };
-            let g = j.sample(t, &GameInputs { per3d: &m, exe_of: &exe, threshold: 3.0, jobs: &empty, fg_tree: &empty, fullscreen: false, known: &|_| false, overrides: &none, running: &[7] });
+            let g = j.sample(t, &GameInputs { per3d: &m, exe_of: &exe, threshold: 3.0, jobs: &empty, fg_tree: &front, fullscreen: false, known: &|_| false, overrides: &none, running: &[7] });
             if !g.is_empty() {
                 n += step;
                 first.get_or_insert(t);
@@ -1708,11 +1775,11 @@ mod rt4_tests {
     /// samples, the wall time of the first judged one).
     fn judged_slip(step: u64, slip: impl Fn(u64) -> u64, samples: u64, on: impl Fn(u64, u64) -> bool) -> (u64, Option<u64>) {
         let exe = |p: u32| Some(if p == 7 { "someapp.exe" } else { "x.exe" }.to_string());
-        let (mut j, none, empty) = (GameJudge::default(), GameOverrides::default(), HashSet::new());
+        let (mut j, none, empty, front) = (GameJudge::default(), GameOverrides::default(), HashSet::new(), HashSet::from([7]));
         let (mut n, mut first, mut t) = (0u64, None, 0u64);
         for i in 0..samples {
             let m: BTreeMap<u32, f64> = if on(i, t) { [(7u32, 10.0)].into_iter().collect() } else { BTreeMap::new() };
-            let g = j.sample(t, &GameInputs { per3d: &m, exe_of: &exe, threshold: 3.0, jobs: &empty, fg_tree: &empty, fullscreen: false, known: &|_| false, overrides: &none, running: &[7] });
+            let g = j.sample(t, &GameInputs { per3d: &m, exe_of: &exe, threshold: 3.0, jobs: &empty, fg_tree: &front, fullscreen: false, known: &|_| false, overrides: &none, running: &[7] });
             if !g.is_empty() {
                 n += 1;
                 first.get_or_insert(t);

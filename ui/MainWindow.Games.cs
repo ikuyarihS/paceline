@@ -25,7 +25,7 @@ namespace PacelineApp
         FrameworkElement BuildGamesPage()
         {
             gamesSub.Margin = new Thickness(0, -Tokens.Sp2, 0, Tokens.Sp3);
-            gamesSub.Text = "While a game runs, Paceline pauses your background jobs and gives the game the best cores. A program counts as a game when it fills the screen in front while drawing 3D, draws 3D for a minute or more, or was a game before. Your choice here always wins.";
+            gamesSub.Text = "While a game runs, Paceline pauses your background jobs and gives the game the best cores. A program counts as a game when it fills the screen in front while drawing 3D, draws 3D in front for a minute or more, or was a game before. Your choice here always wins.";
             gamesSay.Margin = new Thickness(0, 0, 0, Tokens.Sp3); gamesSay.Visibility = Visibility.Collapsed;
             var note = Txt("Never a game by default: Paceline itself, your jobs (python, py, node, llama-server, ollama, claude, PowerShell), browsers, chat apps, terminals and editors.", Tokens.FsXs, "t3");
             note.Margin = new Thickness(0, Tokens.Sp3, 0, 0);

@@ -1288,6 +1288,7 @@ mod win {
             // game detection with real evidence and the owner's games list (collectors::GameJudge)
             let overrides = collectors::GameOverrides { always: cfg.games.always.clone(), never: cfg.games.never.clone() };
             let running: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+            let game_front = collectors::game_front(fg, &job_pairs, &|p| exe_of.get(&p).cloned(), &overrides);
             let judged = {
                 // "a known game" is one Paceline itself judged a game on real evidence
                 // (games_seen), not every name the old 3D-only detection saved into known_games
@@ -1299,7 +1300,7 @@ mod win {
                         exe_of: &|p| exe_of.get(&p).cloned(),
                         threshold: cfg.hold.gpu_3d_pct,
                         jobs: &jobs,
-                        fg_tree: &fg_tree,
+                        fg_tree: &game_front,
                         fullscreen: live::foreground_fullscreen(),
                         known: &|e: &str| crate::engine::known_game(seen, e) && !overrides.not_game(e),
                         overrides: &overrides,
@@ -1691,7 +1692,8 @@ mod win {
             for g in &games {
                 hold_ident.entry(*g).or_insert_with(|| live::created(*g));
             }
-            let same = |p: u32| live_pids.contains(&p) && hold_ident.get(&p).is_none_or(|c| *c == 0 || live::created(p) == *c);
+            // one marked "Never a game" while it runs lets go too (after the quiet window), not only when it closes
+            let same = |p: u32| live_pids.contains(&p) && !exe_of.get(&p).is_some_and(|e| overrides.not_game(e)) && hold_ident.get(&p).is_none_or(|c| *c == 0 || live::created(p) == *c);
             let now_games: Vec<String> = games.iter().filter_map(|g| exe_of.get(g).cloned()).collect();
             let rec_exe = recording.map(|p| exe_of.get(&p).cloned().unwrap_or_else(|| "RecBox.exe".into()));
             if !now_games.is_empty() {

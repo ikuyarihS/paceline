@@ -375,7 +375,7 @@ pub fn game_act(a: &mut App, exe: &str, how: &'static str) {
     });
 }
 pub fn games_page(a: &App) -> Node {
-    let mut v = vec![text("While a game runs, Paceline pauses your background jobs and gives the game the best cores. A program counts as a game when it fills the screen in front while drawing 3D, draws 3D for a minute or more, or was a game before. Your choice here always wins.", SM, C::T2).m(0.0, -SP2, 0.0, SP3)];
+    let mut v = vec![text("While a game runs, Paceline pauses your background jobs and gives the game the best cores. A program counts as a game when it fills the screen in front while drawing 3D, draws 3D in front for a minute or more, or was a game before. Your choice here always wins.", SM, C::T2).m(0.0, -SP2, 0.0, SP3)];
     if !a.l.game_say.is_empty() {
         v.push(text(a.l.game_say.clone(), SM, C::T1).strong().live().bot(SP3));
     }

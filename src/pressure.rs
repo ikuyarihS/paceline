@@ -93,6 +93,10 @@ pub struct Reading {
     pub free_mb: Option<f64>,
     pub total_mb: f64,
     pub pageins: Option<f64>,
+    /// 19 of 20 turns of a normal thread came sooner than this, over the last 5 s (feel::Feel)
+    pub late_ms: Option<f64>,
+    /// the same over the last 2 s: the 5 s still hold the long waits of a load that is over
+    pub late_now: Option<f64>,
 }
 impl Reading {
     pub fn free_pct(&self) -> Option<f64> {
@@ -127,6 +131,12 @@ const QUIET_MS: u64 = 10_000;
 const QUIET_MAX_MS: u64 = 80_000;
 const RELAPSE_MS: u64 = 60_000;
 const CLEAN_MS: u64 = 300_000;
+/// Late turns this long after a full CPU are still its own (Reading::late_now looks 2 s back).
+const ECHO_MS: u64 = 3_000;
+/// Slowed this long without one long wait: looked at once without the slowing.
+const TRY_MS: u64 = 300_000;
+/// This many threads without a core are no accident of one moment.
+const QUEUED: u32 = 4;
 
 #[derive(Clone, Debug)]
 struct Track {
@@ -183,12 +193,59 @@ pub struct Detector {
     t: [Track; 3],
     pub last: Reading,
     /// the worst since each began: what is told, however the last reading looks
-    peak_cpu: f64,
+    /// programs waited for a CPU that did not look full: the most it read meanwhile (None: it was full by its own number)
+    part_full: Option<f64>,
+    /// looks at a CPU that was full, and at one that kept programs waiting without being full
+    looks: (u32, u32),
+    full_ms: Option<u64>,
+    waited_ms: u64,
+    /// this look: waits on a CPU that is not full; and a CPU still about as busy as when it choked
+    part_now: bool,
+    cpu_busy: bool,
+    /// CPU of all background apps now, and the most of it while programs waited; something is slowed
+    back: f64,
+    back_peak: f64,
+    masked: bool,
+    /// the most the CPU read while it was full or kept programs waiting
+    top: f64,
+    /// threads of background apps that could run and had no core, at the last two looks
+    queued: [u32; 2],
+    peak_late: f64,
     peak_queue: f64,
 }
 impl Detector {
     pub fn note(&mut self, cfg: &PressureCfg, cpu_pct: f64, r: &Reading, ms: u64) {
-        self.t[0].note(ms, r.cpu >= cpu_pct, r.cpu < cpu_pct - 15.0, 3_000);
+        // On a CPU with two kinds of cores Windows keeps the fast ones for the app in front and sends the rest to the small
+        // ones: those are full, everything there waits, and the whole CPU reads 43% (measured on an i7-12800H). So long
+        // waits count too.
+        let full = r.cpu >= cpu_pct;
+        let waits = r.cpu >= LATE_MIN_CPU && [r.late_ms, r.late_now.or(r.late_ms)].iter().all(|l| l.is_some_and(|l| l >= LATE_BAD_MS));
+        if !self.is(Kind::Cpu) && !full && !waits && !self.t[0].hits.iter().any(|h| h.1) {
+            (self.part_full, self.looks, self.back_peak, self.top) = (None, (0, 0), 0.0, 0.0);
+        }
+        if full {
+            self.full_ms = Some(ms);
+            self.looks.0 += 1;
+        }
+        // right after a full CPU the last late turns are still those of the full one
+        let echo = !full && self.looks.0 >= 2 && self.full_ms.is_some_and(|t| ms.saturating_sub(t) <= ECHO_MS);
+        self.part_now = waits && !full && !echo;
+        if self.part_now {
+            self.looks.1 += 1;
+            self.part_full = Some(self.part_full.map_or(r.cpu, |c| c.max(r.cpu)));
+        }
+        if full || waits {
+            self.waited_ms = ms;
+            self.top = self.top.max(r.cpu);
+        }
+        // Slowed programs wait no more, but still fill those cores: it is over once they, or the CPU, do clearly less.
+        // A guess can be wrong, so after some minutes without a wait it is tried without the slowing, less often each time.
+        let tries = TRY_MS * (self.t[0].quiet / QUIET_MS);
+        self.cpu_busy = self.part_full.map_or(r.cpu >= cpu_pct - 15.0, |c| r.cpu >= (c * 0.7).min(cpu_pct - 15.0));
+        let held = self.part_full.is_some() && self.cpu_busy && self.back_busy() || self.crowded();
+        let over = !self.masked || !held || ms.saturating_sub(self.waited_ms) >= tries;
+        let fine = !waits && r.cpu < cpu_pct - 15.0 && over;
+        self.t[0].note(ms, full || self.part_now || waits && self.crowded(), fine, 3_000);
         // a counter that did not answer is neither pressure nor the end of it
         if let Some(d) = &r.disk {
             let w = d.wait_ms();
@@ -200,11 +257,33 @@ impl Detector {
         }
         self.last = r.clone();
         let worst = |on: bool, was: f64, v: f64| if on { was.max(v) } else { v };
-        self.peak_cpu = worst(self.is(Kind::Cpu), self.peak_cpu, r.cpu);
+        self.peak_late = worst(self.is(Kind::Cpu), self.peak_late, r.late_ms.unwrap_or(0.0));
         self.peak_queue = worst(self.is(Kind::Disk), self.peak_queue, r.disk.as_ref().map_or(0.0, |d| d.queue));
     }
     pub fn active(&self) -> Vec<Kind> {
         KINDS.iter().copied().filter(|k| self.t[*k as usize].since.is_some()).collect()
+    }
+    /// What the background apps use together at this look, and whether any of them is slowed.
+    fn background(&mut self, cpu: f64, queued: u32, slowed: bool) {
+        (self.back, self.masked) = (cpu, slowed);
+        self.queued = [self.queued[1], queued];
+        if self.part_now {
+            self.back_peak = self.back_peak.max(cpu);
+        }
+    }
+    fn back_busy(&self) -> bool {
+        self.back >= self.back_peak * 0.6
+    }
+    /// Background apps stand in line for a core, look after look: their cores are full, whatever the whole CPU reads.
+    fn crowded(&self) -> bool {
+        self.queued.iter().all(|q| *q >= QUEUED)
+    }
+    /// What choked it still runs as hard: a delay measured now tells whether slowing helped.
+    pub fn loaded(&self) -> bool {
+        KINDS.iter().filter(|k| self.is(**k)).any(|k| match k {
+            Kind::Cpu => self.cpu_busy && (self.part_full.is_none() || self.back_busy()) || self.crowded(),
+            k => self.t[*k as usize].fine_since.is_none(),
+        })
     }
     pub fn since(&self) -> Option<u64> {
         self.t.iter().filter_map(|t| t.since).min()
@@ -223,7 +302,8 @@ impl Detector {
             .active()
             .iter()
             .map(|k| match k {
-                Kind::Cpu => format!("the CPU is full ({:.0}%)", self.peak_cpu),
+                Kind::Cpu if self.looks.1 > self.looks.0 => format!("programs waited up to {:.0} ms for the CPU ({:.0}% of it in use)", self.peak_late, self.part_full.unwrap_or(self.top)),
+                Kind::Cpu => format!("the CPU is full ({:.0}%)", self.top),
                 Kind::Disk => format!("the disk is stuck ({:.0} requests waiting)", self.peak_queue),
                 Kind::Memory => match r.free_mb {
                     Some(f) => format!("memory ran out ({} free, {} pages a second read back from disk)", crate::jobs::gb(f), r.pageins.unwrap_or(0.0).round()),
@@ -250,6 +330,8 @@ pub struct P {
     pub ops: f64,
     pub faults: f64,
     pub mem_mb: f64,
+    /// its threads that could run now and wait for a core
+    pub ready: u32,
 }
 impl P {
     fn busy(&self) -> bool {
@@ -453,6 +535,8 @@ pub struct Ctx<'a> {
     pub gov2: bool,
     /// Late wake-ups of a normal thread over the last 10 s, ms (feel::Feel).
     pub late_ms: Option<f64>,
+    /// Every such wake-up since the last look, ms.
+    pub turns: &'a [f64],
 }
 
 /// One time the PC choked, as stored (kind "chokes") and shown.
@@ -467,12 +551,46 @@ pub struct Episode {
     /// The apps calmed, as "msedge.exe (23 processes): 12% CPU"
     pub calmed: Vec<String>,
     pub paused: u32,
+    /// It chose only apps that another record (a game, a choke) had slowed already: no act of its own, and no delay of it
+    /// can tell whether slowing helped.
+    pub already: bool,
+    #[serde(skip)]
+    fresh: bool,
     /// Why nothing was done, when nothing was.
     pub nothing: String,
-    /// Delay of a normal thread before Paceline acted and from 5 s after, ms.
+    /// Delay of a normal thread, ms: from just before it choked until Paceline acted, and from 4 s after that, but only
+    /// while the PC is still as full (a load that ended by itself is no help of ours).
     pub late_before: Option<f64>,
     pub late_after: Option<f64>,
     pub front: String,
+}
+
+/// Episode::kinds of the times a game ran and background apps were slowed for it: nothing choked.
+const GAME: &str = "game";
+fn app_name(line: &str) -> &str {
+    line.split([' ', ':']).next().unwrap_or("")
+}
+impl Episode {
+    pub fn game(&self) -> bool {
+        self.kinds.iter().any(|k| k == GAME)
+    }
+    /// The kind it is stored as: 0.4.1 and older would count a game among the chokes.
+    pub fn store(&self) -> &'static str {
+        if self.game() { "covers" } else { "chokes" }
+    }
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.calmed.iter().map(|x| app_name(x))
+    }
+    /// An app keeps its first line; its numbers fall once it is slowed.
+    fn slowed(&mut self, lines: &[String], fresh: bool) {
+        for d in lines {
+            if !self.names().any(|n| n == app_name(d)) {
+                self.calmed.push(d.clone());
+            }
+        }
+        self.fresh |= fresh;
+        self.already = !self.calmed.is_empty() && !self.fresh;
+    }
 }
 
 #[derive(Default)]
@@ -489,11 +607,19 @@ pub struct Choke {
     refused: HashMap<(u32, u64), (u64, u8)>,
     pub release: crate::governor::Release,
     pub now_ep: Option<Episode>,
+    /// the last turns before it choked; those until we acted; those after
+    lead: VecDeque<f64>,
+    before: Vec<f64>,
     after: Vec<f64>,
+    /// the last look: Detector::loaded
+    loaded: bool,
+    /// a busy app was too new to be slowed (safety::AC_GRACE_SECS)
+    too_new: bool,
     /// episodes that ended since the last look, for the store
     pub ended: Vec<Episode>,
-    /// the background apps calmed for a game now
+    /// the background apps calmed for a game now, and the record of it (Episode::game)
     pub for_game: Vec<String>,
+    game_ep: Option<Episode>,
     /// since when something runs slowed by us, kept a while after the undo; and what started since and is not slowed
     since: Option<u64>,
     let_go_ms: Option<u64>,
@@ -511,8 +637,13 @@ const PAUSE_MAX_MS: u64 = 60_000;
 const PAUSE_AGAIN_MS: u64 = 300_000;
 /// A normal thread that waits this long for its turn: the PC feels stuck.
 pub const LATE_BAD_MS: f64 = 50.0;
+/// Long waits on a CPU that does less than this have another cause (a driver, a stuck disk).
+pub const LATE_MIN_CPU: f64 = 25.0;
 /// A game that left for less than this (a loading screen, a relaunch) keeps its cover.
 const GAME_KEEP_MS: u64 = 20_000;
+/// Turns kept from before it choked (about 3 s: the detector needs that long), and at most of one choke.
+const LEAD_TURNS: usize = 30;
+const MAX_TURNS: usize = 3_000;
 /// At most this many processes are changed in one look, so that look stays short.
 const MAX_PER_TICK: usize = 150;
 
@@ -561,6 +692,7 @@ impl Choke {
     pub fn tick<A: Actuator>(&mut self, enf: &mut Enforcer<A>, c: &Ctx) {
         let h = &c.h;
         let roots = roots(h.procs);
+        let choked = self.now_ep.is_some();
         self.front.note(c.front, h.procs, &roots, c.ms);
         let by: HashMap<u32, &P> = h.procs.iter().map(|p| (p.pid, p)).collect();
         self.put_back_orphans(enf, h, &by);
@@ -586,6 +718,8 @@ impl Choke {
         }
 
         let mut apps = families(h.procs, &roots, &|p| keep(p));
+        let waiting = apps.iter().flat_map(|a| &a.pids).filter_map(|p| by.get(p)).map(|p| p.ready).sum();
+        self.det.background(apps.iter().map(|a| a.cpu).sum(), waiting, rows(enf, CALM).next().is_some());
         self.smooth(&mut apps, &roots, c.ms);
         if !(kinds.is_empty() && !game) && on {
             // before anything else: a busy new program of a slowed app would be taken for one more culprit, and the slowed
@@ -604,10 +738,14 @@ impl Choke {
             let why = if !kinds.is_empty() { words.clone() } else { format!("{} runs and goes first", names.first().copied().unwrap_or("your game")) };
             let mut done: Vec<String> = Vec::new();
             let mut n = 0;
+            // an app that was not slowed before this look, by its processes and by its name: that is an act
+            let known: HashSet<String> = self.now_ep.iter().chain(&self.game_ep).flat_map(|e| e.names()).map(String::from).collect();
+            let mut fresh = false;
             let mut have: HashSet<(u32, u64)> = rows(enf, CALM).map(|e| (e.pid, e.created)).collect();
             for (i, _) in chosen {
                 let a = &apps[i];
                 let mut any = false;
+                let had = known.contains(app_name(&a.who())) || a.pids.iter().filter_map(|p| by.get(p)).any(|p| have.contains(&(p.pid, p.created)));
                 for p in a.pids.iter().filter_map(|p| by.get(p)) {
                     let key = (p.pid, p.created);
                     if have.contains(&key) {
@@ -625,9 +763,11 @@ impl Choke {
                         self.let_go_ms = None;
                         have.insert(key);
                         any = true;
+                        fresh |= !had;
                     } else {
                         let r = self.refused.entry(key).or_insert((0, 0));
                         *r = (c.ms, r.1 + 1);
+                        self.too_new |= (h.target)(p.pid).refused.is_some_and(|w| w.contains(crate::safety::JUST_STARTED));
                     }
                 }
                 if any {
@@ -635,18 +775,24 @@ impl Choke {
                 }
             }
             if kinds.is_empty() {
+                if !done.is_empty() {
+                    let e = self.game_ep.get_or_insert_with(|| Episode { ts: h.now, kinds: vec![GAME.into()], words: why, ..Default::default() });
+                    e.end = h.now;
+                    e.slowed(&done, fresh);
+                }
                 self.for_game = done;
             } else {
-                self.episode(c, &kinds, words, done, &apps);
+                self.episode(c, &kinds, words, done, fresh, &apps);
             }
         }
         if kinds.is_empty() {
             self.end_episode(h.now);
         } else if !on {
-            self.episode(c, &kinds, self.det.words(), vec![], &apps);
+            self.episode(c, &kinds, self.det.words(), vec![], false, &apps);
         }
         if !game {
             self.for_game.clear();
+            self.end_game(h.now);
         }
         if (kinds.is_empty() && !game || !on) && rows(enf, CALM).next().is_some() {
             let why = if !c.cfg.enabled || !c.calm_on { "background calming switched off" } else { "the PC has room again" };
@@ -663,12 +809,32 @@ impl Choke {
             }
         }
         self.pauses(enf, c, &kinds, &by);
-        if self.busy() {
-            if let (Some(l), Some(t)) = (c.late_ms, self.acted_ms) {
-                if c.ms >= t + 5_000 && self.after.len() < 600 {
-                    self.after.push(l);
-                }
-            }
+        self.feel(c, choked);
+    }
+
+    /// Sorts the turns measured since the last look; all of them lie before what this look did. `choked`: before this look.
+    fn feel(&mut self, c: &Ctx, choked: bool) {
+        // the load has to be there at both ends of the time these turns were measured in
+        let was_loaded = std::mem::replace(&mut self.loaded, self.det.loaded());
+        if !choked {
+            self.lead.extend(c.turns);
+            let n = self.lead.len();
+            self.lead.drain(..n.saturating_sub(LEAD_TURNS));
+        }
+        let Some(e) = &mut self.now_ep else { return };
+        if !choked {
+            self.before = self.lead.drain(..).collect();
+        } else if self.acted_ms.is_none_or(|t| t == c.ms) {
+            self.before.extend(c.turns);
+            let n = self.before.len();
+            self.before.drain(..n.saturating_sub(MAX_TURNS));
+        } else if self.acted_ms.is_some_and(|t| c.ms >= t + 4_000) && was_loaded && self.det.loaded() {
+            self.after.extend(c.turns);
+            let n = self.after.len();
+            self.after.drain(..n.saturating_sub(MAX_TURNS));
+        }
+        if self.before.len() >= 10 {
+            e.late_before = crate::feel::late_of(&mut self.before.clone());
         }
     }
 
@@ -834,16 +1000,12 @@ impl Choke {
 
     // ---------- what is told ----------
 
-    fn episode(&mut self, c: &Ctx, kinds: &[Kind], words: String, done: Vec<String>, apps: &[App]) {
+    fn episode(&mut self, c: &Ctx, kinds: &[Kind], words: String, done: Vec<String>, fresh: bool, apps: &[App]) {
         let acted = !done.is_empty();
         if acted && self.acted_ms.is_none() {
             self.acted_ms = Some(c.ms);
         }
-        let first = self.now_ep.is_none();
-        if first {
-            self.after.clear();
-        }
-        let e = self.now_ep.get_or_insert_with(|| Episode { ts: c.h.now, words: words.clone(), late_before: c.late_ms, ..Default::default() });
+        let e = self.now_ep.get_or_insert_with(|| Episode { ts: c.h.now, words: words.clone(), ..Default::default() });
         for k in kinds.iter().map(|k| k.word().to_ascii_lowercase()) {
             if !e.kinds.contains(&k) {
                 e.kinds.push(k);
@@ -853,42 +1015,50 @@ impl Choke {
         if !self.front.exe.is_empty() {
             e.front = self.front.exe.clone();
         }
-        // an app keeps its first line; its numbers fall once it is slowed
-        for d in done {
-            let name = d.split([' ', ':']).next().unwrap_or("").to_string();
-            if !e.calmed.iter().any(|x| x.split([' ', ':']).next() == Some(name.as_str())) {
-                e.calmed.push(d);
-            }
-        }
+        e.slowed(&done, fresh);
         e.nothing = if !e.calmed.is_empty() {
             String::new()
         } else if !c.cfg.enabled || !c.calm_on {
             "background calming is switched off".into()
         } else if apps.iter().all(|a| a.cpu < 1.0 && a.ops + a.faults < 2.0) {
             format!("no background app was behind it: it came from {} in front, or from Windows itself", if e.front.is_empty() { "the app" } else { &e.front })
+        } else if self.too_new {
+            format!("a busy background program had just started, and next to an anti-cheat Paceline waits {} s before it touches a program it does not know", crate::safety::AC_GRACE_SECS)
         } else {
             "the busy background apps may not be changed (Windows itself, a service, or another user's)".into()
         };
         e.end = c.h.now;
     }
 
+    fn end_game(&mut self, now: u64) {
+        if let Some(mut e) = self.game_ep.take() {
+            e.end = now;
+            self.ended.push(e);
+        }
+    }
+    /// The times apps were slowed for a game, the one now included.
+    pub fn game_now(&self) -> Option<&Episode> {
+        self.game_ep.as_ref()
+    }
+
     fn end_episode(&mut self, now: u64) {
         if let Some(mut e) = self.now_ep.take() {
             e.end = now;
-            if self.after.is_empty() {
-                e.late_after = None;
-            } else {
-                self.after.sort_by(f64::total_cmp);
-                e.late_after = Some(self.after[(self.after.len() * 95 / 100).min(self.after.len() - 1)]);
+            if e.already {
+                (e.late_before, self.after) = (None, vec![]);
             }
+            e.late_after = if self.after.len() < 10 { None } else { crate::feel::late_of(&mut self.after) };
             self.ended.push(e);
         }
         self.acted_ms = None;
+        self.too_new = false;
+        self.before.clear();
         self.after.clear();
     }
     /// The engine stops: a choke that runs is stored as it is.
     pub fn finish(&mut self, now: u64) -> Vec<Episode> {
         self.end_episode(now);
+        self.end_game(now);
         std::mem::take(&mut self.ended)
     }
 }
@@ -929,11 +1099,14 @@ pub fn background_cores(topo: &crate::collectors::Topology, reserve: u32) -> Opt
 
 /// The first page's answer (O.5): how often, what was done, and the delay before and after.
 pub fn today(eps: &[Episode], local_day: &str) -> serde_json::Value {
-    let v: Vec<&Episode> = eps.iter().filter(|e| crate::util::local_day_string(e.ts) == local_day).collect();
-    let acted: Vec<&&Episode> = v.iter().filter(|e| !e.calmed.is_empty()).collect();
+    let (games, v): (Vec<&Episode>, Vec<&Episode>) = eps.iter().filter(|e| crate::util::local_day_string(e.ts) == local_day).partition(|e| e.game());
+    let acted: Vec<&&Episode> = v.iter().filter(|e| !e.calmed.is_empty() && (!e.already || e.paused > 0)).collect();
+    // apps slowed for a game already, and our own jobs paused on top
+    let held = acted.iter().filter(|e| e.already).count();
+    let nothing = v.iter().filter(|e| e.calmed.is_empty()).count();
     let pair: Vec<(f64, f64)> = acted.iter().filter_map(|e| Some((e.late_before?, e.late_after?))).collect();
     let med = |f: fn(&(f64, f64)) -> f64| crate::util::median(&pair.iter().map(f).collect::<Vec<_>>()).map(f64::round);
-    serde_json::json!({"times": v.len(), "secs": v.iter().map(|e| e.end.saturating_sub(e.ts)).sum::<u64>(), "acted": acted.len(), "nothing": v.len() - acted.len(),
+    serde_json::json!({"times": v.len(), "secs": v.iter().map(|e| e.end.saturating_sub(e.ts)).sum::<u64>(), "acted": acted.len(), "nothing": nothing, "held": held, "already": v.len() - acted.len() - nothing, "games": games.iter().filter(|e| !e.already).count(),
         "paused": v.iter().filter(|e| e.paused > 0).count(), "measured": pair.len(), "late_before": med(|p| p.0), "late_after": med(|p| p.1)})
 }
 
@@ -1005,7 +1178,7 @@ mod tests {
         v
     }
     fn calm_reading(cpu: f64) -> Reading {
-        Reading { read_mb: Some(1.0), cpu, disk: Some(DiskNow { name: "0 C: D: E:".into(), ms: 0.4, queue: 0.0, per_sec: 300.0 }), free_mb: Some(3_900.0), total_mb: ME as f64, pageins: Some(20.0) }
+        Reading { read_mb: Some(1.0), cpu, disk: Some(DiskNow { name: "0 C: D: E:".into(), ms: 0.4, queue: 0.0, per_sec: 300.0 }), free_mb: Some(3_900.0), total_mb: ME as f64, pageins: Some(20.0), late_ms: Some(1.0), late_now: None }
     }
     /// 19:06:50: queue 109, CPU 9%, paging, 88% of RAM in use
     fn stuck() -> Reading {
@@ -1052,6 +1225,7 @@ mod tests {
                 jobs: &self.jobs,
                 gov2: self.gov2,
                 late_ms: self.late,
+                turns: &self.late.map_or(vec![], |l| vec![l; 10]),
             };
             self.c.tick(&mut self.e, &c);
         }
@@ -1064,6 +1238,185 @@ mod tests {
         fn paused(&self) -> HashSet<u32> {
             rows(&self.e, PAUSE).map(|e| e.pid).collect()
         }
+    }
+
+    /// The delay before is that of the choke, not of the calm moment it began in; the delay after counts only while the
+    /// PC is still full, so a load that ended by itself is not told as our help.
+    #[test]
+    fn the_delay_before_and_after_is_measured_in_the_choke_itself() {
+        let busy = evening(92.0, false);
+        let run = |full_after: u64| {
+            let mut pc = Pc::new();
+            pc.late = Some(1.0);
+            pc.run(30, &calm_reading(20.0), &busy);
+            pc.late = Some(90.0);
+            for _ in 0..30 {
+                pc.look(1_000, &calm_reading(100.0), &busy);
+                if !pc.slowed().is_empty() {
+                    break;
+                }
+            }
+            assert!(!pc.slowed().is_empty());
+            pc.late = Some(2.0);
+            pc.run(full_after, &calm_reading(100.0), &busy);
+            pc.late = Some(0.5);
+            pc.run(120, &calm_reading(10.0), &busy);
+            let e = pc.c.ended.last().cloned().unwrap();
+            (e.late_before, e.late_after)
+        };
+        assert_eq!(run(30), (Some(90.0), Some(2.0)));
+        assert_eq!(run(1), (Some(90.0), None), "it ended by itself: not measured");
+    }
+
+    /// The laptop of 24 December: its small cores full, the CPU at 43%, and turns 500 ms late.
+    #[test]
+    fn long_waits_count_as_a_full_cpu_and_the_slowing_stays_while_the_load_does() {
+        let busy = evening(40.0, false);
+        let late = |cpu: f64, l: f64| Reading { late_ms: Some(l), ..calm_reading(cpu) };
+        let mut pc = Pc::new();
+        pc.late = Some(500.0);
+        pc.run(1, &late(100.0, 60.0), &busy);
+        pc.run(5, &late(43.0, 500.0), &busy);
+        assert!(!pc.slowed().is_empty(), "within 6 s");
+        assert!(pc.c.now_ep.as_ref().unwrap().words.starts_with("programs waited up to 500 ms for the CPU ("), "{:?}", pc.c.now_ep);
+        // slowing helps at once, and the load goes on: it stays
+        pc.late = Some(1.0);
+        pc.run(120, &late(42.0, 1.0), &busy);
+        assert!(!pc.slowed().is_empty());
+        pc.run(30, &late(15.0, 1.0), &busy);
+        assert!(pc.slowed().is_empty());
+        assert_eq!((pc.c.ended.len(), pc.c.ended[0].late_before, pc.c.ended[0].late_after), (1, Some(500.0), Some(1.0)));
+        // late turns on a PC that does nothing, and one bad moment, are no full CPU
+        let mut pc = Pc::new();
+        pc.run(60, &late(12.0, 500.0), &busy);
+        pc.run(2, &late(40.0, 500.0), &busy);
+        pc.run(60, &late(40.0, 5.0), &busy);
+        assert!(pc.slowed().is_empty() && pc.c.ended.is_empty());
+    }
+
+    /// (acted after s, let go s after the load, 10 min later still slowed, delay before, after, words), with late waits as
+    /// feel::Feel gives them: over the last 5 s and 2 s, a turn being 100 ms and its wait.
+    fn burst(base: f64, peak: f64, wait: f64, len: u64, helps: bool) -> (Option<u64>, Option<u64>, bool, Option<f64>, Option<f64>, String) {
+        let mut pc = Pc::new();
+        let (mut turns, mut t): (Vec<(f64, f64)>, f64) = (vec![], 0.0);
+        let (mut acted, mut freed) = (None, None);
+        for k in 0..20 + len + 600 {
+            let on = k >= 20 && k < 20 + len;
+            let late = if on && !(helps && acted.is_some()) { wait } else { 0.5 };
+            let end = (k + 1) as f64 * 1000.0;
+            while t + 100.0 + late <= end {
+                t += 100.0 + late;
+                turns.push((t, late));
+            }
+            let p95 = |secs: f64| {
+                let mut v: Vec<f64> = turns.iter().filter(|x| end - x.0 < secs * 1000.0).map(|x| x.1).collect();
+                (v.iter().map(|l| 100.0 + l).sum::<f64>() >= 1000.0).then(|| crate::feel::late_of(&mut v)).flatten()
+            };
+            pc.late = Some(late);
+            let r = Reading { late_ms: p95(5.0), late_now: p95(2.0), ..calm_reading(if on { peak } else { base }) };
+            pc.look(1_000, &r, &evening(if on { 60.0 } else { 6.0 }, false));
+            let slowed = !pc.slowed().is_empty();
+            if acted.is_none() && slowed {
+                acted = Some(k + 1 - 20);
+            }
+            if acted.is_some() && !on && freed.is_none() && !slowed {
+                freed = Some(k + 1 - 20 - len);
+            }
+        }
+        let stuck = !pc.slowed().is_empty() || pc.c.now_ep.is_some();
+        pc.c.end_episode(T0);
+        let e = pc.c.ended.first().cloned().unwrap_or_default();
+        (acted, freed, stuck, e.late_before, e.late_after, e.words)
+    }
+    #[test]
+    fn apps_are_let_go_soon_after_any_load_and_no_help_is_claimed_that_was_none() {
+        for (base, peak, wait, len, helps) in [
+            (40.0, 100.0, 93.0, 5, true), (40.0, 100.0, 93.0, 6, true), (40.0, 100.0, 93.0, 8, true), (40.0, 100.0, 93.0, 12, true), (10.0, 100.0, 93.0, 6, true),
+            (40.0, 100.0, 93.0, 6, false), (40.0, 100.0, 93.0, 9, false), (40.0, 100.0, 93.0, 60, false), (30.0, 100.0, 93.0, 60, false), (40.0, 100.0, 93.0, 60, true),
+            (35.0, 43.0, 500.0, 60, true), (28.0, 43.0, 500.0, 60, true), (28.0, 43.0, 500.0, 6, true), (28.0, 43.0, 500.0, 60, false), (35.0, 43.0, 450.0, 60, false),
+        ] {
+            let what = format!("base {base} peak {peak} wait {wait} len {len} helps {helps}");
+            let (acted, freed, stuck, before, after, words) = burst(base, peak, wait, len, helps);
+            println!("{what}: acted {acted:?} freed {freed:?} {before:?} to {after:?}: {words}");
+            assert!(acted.is_some_and(|a| a <= 6), "{what}: acted {acted:?}");
+            assert!(freed.is_some_and(|f| f <= 14) && !stuck, "{what}: let go {freed:?}");
+            assert_eq!(before, Some(wait), "{what}");
+            // a load that is over before a delay under slowing was measured: nothing is claimed
+            assert_eq!(after, if len < 8 { None } else if helps { Some(0.5) } else { Some(wait) }, "{what}");
+            assert_eq!(words.starts_with("the CPU is full (100%)"), peak == 100.0, "{what}: {words}");
+        }
+    }
+    /// The laptop's load as it was measured: 100% for some seconds, then Windows has moved the background apps to the small
+    /// cores and it reads 26 to 57% while they still wait.
+    #[test]
+    fn a_load_that_moves_to_the_small_cores_is_one_choke() {
+        // what they get of the CPU says nothing (18 to 39%, measured): 30 threads for a few cores do
+        let queue = |cpu: f64| evening(cpu, false).into_iter().map(|p| P { ready: (p.pid >= 4000 && p.pid < 4012) as u32, ..p }).collect::<Vec<_>>();
+        let load = queue(18.0);
+        let mut pc = Pc::new();
+        let r = |cpu: f64, l: f64| Reading { late_ms: Some(l), late_now: Some(l), ..calm_reading(cpu) };
+        pc.late = Some(500.0);
+        pc.run(2, &r(100.0, 90.0), &queue(90.0));
+        pc.run(3, &r(49.0, 500.0), &load);
+        assert!(!pc.slowed().is_empty(), "within 5 s");
+        pc.late = Some(1.0);
+        for i in 0..60 {
+            pc.look(1_000, &r(if i % 7 == 0 { 57.0 } else { 26.0 }, 1.0), &load);
+        }
+        assert!(!pc.slowed().is_empty() && pc.c.ended.is_empty(), "the load goes on");
+        pc.late = Some(0.5);
+        pc.run(14, &r(20.0, 0.5), &evening(6.0, false));
+        assert!(pc.slowed().is_empty() && pc.c.ended.len() == 1);
+        let e = &pc.c.ended[0];
+        assert_eq!((e.late_before, e.late_after), (Some(500.0), Some(1.0)));
+        assert!(e.words.contains("(100%)") || e.words.contains("(49% of it in use)"), "{}", e.words);
+    }
+    /// Background apps that are always this busy cannot tell that the load is over: it is tried after some minutes.
+    #[test]
+    fn slowing_that_nothing_ends_is_tried_without() {
+        let busy = evening(40.0, false);
+        let mut pc = Pc::new();
+        pc.run(8, &Reading { late_ms: Some(500.0), ..calm_reading(43.0) }, &busy);
+        pc.run(200, &calm_reading(40.0), &busy);
+        assert!(!pc.slowed().is_empty(), "the same load goes on");
+        pc.run(130, &calm_reading(40.0), &busy);
+        assert!(pc.slowed().is_empty() && pc.c.ended.len() == 1);
+    }
+    #[test]
+    fn slowing_for_a_game_counts_as_acted_and_as_no_choke() {
+        let mut pc = Pc::new();
+        (pc.games, pc.front) = (vec![5000], 5000);
+        pc.run(60, &calm_reading(40.0), &evening(30.0, false));
+        let day = crate::util::local_day_string(T0);
+        let g = pc.c.game_now().cloned().unwrap();
+        assert!(g.game() && !g.calmed.is_empty() && g.words == "notes.exe runs and goes first", "{g:?}");
+        let t = today(std::slice::from_ref(&g), &day);
+        assert_eq!((&t["times"], &t["acted"], &t["games"]), (&0.into(), &0.into(), &1.into()));
+        assert_eq!((g.already, g.store()), (false, "covers"));
+        // it chokes while the game runs, and the apps are slowed already: still one act, and no delay of its own
+        pc.late = Some(93.0);
+        pc.run(20, &calm_reading(97.0), &evening(30.0, false));
+        pc.late = Some(0.5);
+        pc.run(30, &calm_reading(40.0), &evening(30.0, false));
+        let c = pc.c.ended.remove(0);
+        assert!(c.already && c.late_before.is_none() && c.late_after.is_none() && !c.calmed.is_empty(), "{c:?}");
+        let t = today(&[g.clone(), c], &day);
+        assert_eq!((&t["times"], &t["acted"], &t["already"], &t["nothing"], &t["games"]), (&1.into(), &0.into(), &1.into(), &0.into(), &1.into()));
+        // the other way round: it chokes first, a game starts meanwhile
+        let mut q = Pc::new();
+        q.front = 5000;
+        q.run(10, &calm_reading(97.0), &evening(30.0, false));
+        q.games = vec![5000];
+        q.run(40, &calm_reading(40.0), &evening(30.0, false));
+        let all: Vec<Episode> = q.c.ended.iter().chain(q.c.game_now()).cloned().collect();
+        let t = today(&all, &day);
+        assert_eq!((all.len(), &t["acted"], &t["games"]), (2, &1.into(), &0.into()), "{all:?}");
+        // every program of the apps is replaced after the choke: the same game, the same act
+        q.run(40, &calm_reading(40.0), &evening(30.0, false).into_iter().map(|p| if (2000..5000).contains(&p.pid) { P { pid: p.pid + 10_000, ppid: if p.ppid >= 2000 && p.ppid < 5000 { p.ppid + 10_000 } else { p.ppid }, created: p.created + 10_000, ..p } } else { p }).collect::<Vec<_>>());
+        assert!(q.slowed().iter().any(|p| *p > 10_000) && q.c.game_now().is_some_and(|g| g.already), "{:?}", q.c.game_now());
+        pc.games.clear();
+        pc.run(30, &calm_reading(40.0), &evening(30.0, false));
+        assert!(pc.c.game_now().is_none() && pc.c.ended.len() == 1 && pc.c.ended[0].game());
     }
 
     /// 0.3.0's own rule on the same evening: one process at 10% or more. (src/governor.rs Restrainer, unchanged.)

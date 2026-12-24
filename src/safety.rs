@@ -198,6 +198,9 @@ pub fn game_library(path: &str) -> Option<&'static str> {
 /// game; the engine re-reads the services every 30 s, so this must stay above 30 s.
 pub const AC_GRACE_SECS: u64 = 60;
 
+/// How a refusal for youth reads.
+pub const JUST_STARTED: &str = "started less than";
+
 /// Unix seconds of a raw FILETIME (100 ns since 1601), 0 for 0.
 pub fn filetime_secs(ft: u64) -> u64 {
     (ft / 10_000_000).saturating_sub(11_644_473_600)
@@ -226,15 +229,33 @@ impl AcGuard {
     pub fn young(&self, pid: u32, created: u64, now: u64) -> bool {
         !self.installed.is_empty() && !self.own.contains(&pid) && created != 0 && now < filetime_secs(created) + AC_GRACE_SECS
     }
+    /// A new program whose name says it is no game (collectors::plain_program), that was never seen as one and does not
+    /// lie in a game library: it does not wait. Without its full path nobody knows where it lies, so it waits.
+    fn plain(&self, path: &str, name: &str) -> bool {
+        path.len() > name.len() && game_library(path).is_none() && self.plain_name(name)
+    }
+    fn plain_name(&self, name: &str) -> bool {
+        crate::collectors::plain_program(name) && !self.known_games.contains(&crate::collectors::exe_key(name))
+    }
+    /// `young`, for the undo of a change: as `refuse` will see it, by the path it has now. One that is gone needs no wait.
+    pub fn young_row(&self, pid: u32, exe: &str, created: u64, now: u64) -> bool {
+        use crate::collectors::live;
+        self.young(pid, created, now)
+            && match live::exe_path(pid) {
+                Some(path) if live::created(pid) == created => !self.plain(&path, exe),
+                None if live::created(pid) == created => true,
+                _ => !self.plain_name(exe),
+            }
+    }
     /// Why `pid` (full exe `path`, raw FILETIME `created`) must not be opened for write, if so.
     pub fn refuse(&self, pid: u32, path: &str, created: u64, now: u64) -> Option<String> {
         let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
         if self.pids.contains(&pid) {
             return Some(format!("{name} is a game while a kernel anti-cheat runs ({}): never opened for write", self.running.join(", ")));
         }
-        if self.young(pid, created, now) {
+        if self.young(pid, created, now) && !self.plain(path, name) {
             return Some(format!(
-                "{name} started less than {AC_GRACE_SECS} s ago and a kernel anti-cheat is installed ({}): not opened for write until it is known not to be a game",
+                "{name} {JUST_STARTED} {AC_GRACE_SECS} s ago and a kernel anti-cheat is installed ({}): not opened for write until it is known not to be a game",
                 self.installed.join(", ")
             ));
         }
@@ -390,6 +411,17 @@ mod tests {
         let mut g = AcGuard { installed: vec!["vgk".into()], ..Default::default() };
         assert!(g.refuse(9, tool, ft(now - 2), now).is_some_and(|w| w.contains("started less than")), "a new process waits while one is installed");
         assert_eq!(g.refuse(9, tool, ft(now - AC_GRACE_SECS), now), None);
+        // a program known to be no game is slowed at once, but not from a game's folder, nor without its path
+        let node = r"C:\Program Files\nodejs\node.exe";
+        assert_eq!(g.refuse(9, node, ft(now - 2), now), None);
+        assert_eq!(g.refuse(9, r"C:\Apps\rust\bin\rustc.exe", ft(now - 2), now), None);
+        assert!(!g.young_row(9, "node.exe", ft(now - 2), now) && g.young_row(9, "tool.exe", ft(now - 2), now), "its change is undone at once too");
+        for held in [r"C:\Apps\SteamLibrary\steamapps\common\Some Game\node.exe", "node.exe", r"C:\Program Files\Java\bin\javaw.exe", r"C:\Apps\dotnet.exe"] {
+            assert!(g.refuse(9, held, ft(now - 2), now).is_some(), "{held}");
+        }
+        g.known_games.insert("node.exe".into());
+        assert!(g.refuse(9, node, ft(now - 2), now).is_some() && g.young_row(9, "node.exe", ft(now - 2), now), "seen as a game before: it waits");
+        g.known_games.clear();
         g.own.insert(9);
         assert_eq!(g.refuse(9, tool, ft(now - 2), now), None, "own jobs never wait (the game hold must hold them at once)");
         g.own.clear();

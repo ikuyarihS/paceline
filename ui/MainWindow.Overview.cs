@@ -359,7 +359,14 @@ namespace PacelineApp
             kpis.Children.Add(Kpi(d.Open.Count, "Changes in place now", d.Open.Count > 0 ? "acc" : "t1", d.Open.Count == 0 ? "nothing changed right now" : $"on {Format.Count(apps, "app")}"));
             kpis.Children.Add(Kpi(acts.Count, "Need your action", acts.Count > 0 ? "warn" : "t1", acts.Count == 0 ? "nothing to do" : acts[0].Title));
             kpis.Children.Add(Kpi(notes.Count, "Need your attention", "t1", notes.Count == 0 ? "all clear" : notes[0].Title));
-            kpis.Children.Add(Kpi(day.Count(r => r.Kind == "live"), "Changes in the last 24 h", "t1", $"{undone} undone"));
+            // how often it stepped in, not how many processes that took: one slow-down of a browser is a hundred changes
+            if (s?["choke"]?["today"] is JsonObject ct)
+            {
+                int games = (int)(Num(ct["games"]) ?? 0), slowed = (int)(Num(ct["acted"]) ?? 0) + games, full = (int)(Num(ct["times"]) ?? 0);
+                string played = games == 0 ? "" : games == 1 ? ", a game ran once" : $", a game ran {games} times";
+                kpis.Children.Add(Kpi(slowed, "Times it acted today", "t1", (full == 0 ? "nothing choked your PC" : $"your PC choked {(full == 1 ? "once" : full + " times")}") + played));
+            }
+            else kpis.Children.Add(Kpi(day.Count(r => r.Kind == "live"), "Changes in the last 24 h", "t1", $"{undone} undone"));
 
             // action and attention lists (rebuilt only when they change, so a button under the pointer stays put)
             string ak = string.Join("|", acts.Select(a => a.Title + a.Detail + a.Button)) + Narrow;
@@ -428,7 +435,7 @@ namespace PacelineApp
             {
                 dayChart.Buckets = Enumerable.Range(0, 24).Select(i => MixJ(day.Where(r => r.Ts > now - 86400 + i * 3600 && r.Ts <= now - 86400 + (i + 1) * 3600))).ToList();
                 int unr = day.Count(r => r.Kind == "unrestorable" || r.Kind == "failed");
-                daySub.Text = $"{Format.Count(day.Count(r => r.Kind == "live"), "change")} and {undone} undone in the last 24 h{(unr > 0 ? $", {unr} failed or could not be undone" : "")}. One column per hour.";
+                daySub.Text = $"{Format.Count(day.Count(r => r.Kind == "live"), "change")} and {undone} undone in the last 24 h, one for each process and setting{(unr > 0 ? $", {unr} failed or could not be undone" : "")}. One column per hour.";
             }
             dayChart.Span = 86400;
             dayChart.InvalidateMeasure(); dayChart.InvalidateVisual();

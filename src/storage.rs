@@ -31,7 +31,7 @@ pub const TRIM_SECS: u64 = 8 * 3600;
 /// How long each kind of record is kept, in days (capped by the store's `keep_days`). The app
 /// reads 7 days of charts and timelines; the learner's health report reads 7 days of meter rows;
 /// the Games view reads when a game was last seen.
-pub const WINDOWS: &[(&str, u32)] = &[("samples", 30), ("meter", 14), ("presentmon", 7), ("events", 30), ("journal", 30), ("sessions", 90), ("stats-outbox", 30), ("chokes", 90), ("cleans", 30)];
+pub const WINDOWS: &[(&str, u32)] = &[("samples", 30), ("meter", 14), ("presentmon", 7), ("events", 30), ("journal", 30), ("sessions", 90), ("stats-outbox", 30), ("chokes", 90), ("covers", 90), ("cleans", 30)];
 
 /// One lock for every store write and the purge (gate note: "journal kept fully in memory";
 /// a purge rewrites the boundary day's file, and an append in between must not be lost).

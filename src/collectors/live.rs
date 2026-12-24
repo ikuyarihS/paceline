@@ -186,6 +186,17 @@ pub fn session_of(pid: u32) -> Option<u32> {
     unsafe { (ProcessIdToSessionId(pid, &mut s) != 0).then_some(s) }
 }
 
+/// A probe over ssh can start its dummies only in the services' session: those named in PACELINE_PROBE_SESSION count as
+/// the owner's. A shipped build knows nothing of it.
+#[cfg(feature = "probe-faults")]
+pub fn told_session(exe: &str, session: u32) -> u32 {
+    if std::env::var("PACELINE_PROBE_SESSION").is_ok_and(|x| !x.is_empty() && exe.starts_with(&x)) { 1 } else { session }
+}
+#[cfg(not(feature = "probe-faults"))]
+pub fn told_session(_exe: &str, session: u32) -> u32 {
+    session
+}
+
 /// (exe file name, creation time in 100 ns) with query-only rights. Undo and replay compare
 /// this with the journal entry before they write (a reused pid is another process).
 pub fn identity(pid: u32) -> Option<(String, u64)> {
@@ -459,6 +470,8 @@ pub struct Snap {
     pub all_ops: u64,
     /// its commit charge
     pub private: u64,
+    /// its threads that can run and wait for a core
+    pub ready: u32,
 }
 impl Snap {
     /// The same figures `usage` reads by opening the process.
@@ -503,7 +516,7 @@ pub fn snapshot() -> Vec<Snap> {
             pid: u64_at(80) as u32,
             ppid: u64_at(88) as u32,
             created: u64_at(32),
-            session: u32_at(100),
+            session: told_session(&exe, u32_at(100)),
             exe,
             cpu_100ns: u64_at(40) + u64_at(48),
             bytes: u64_at(232) + u64_at(240),
@@ -514,6 +527,8 @@ pub fn snapshot() -> Vec<Snap> {
             write_bytes: u64_at(240),
             all_ops: u64_at(208) + u64_at(216) + u64_at(224),
             private: u64_at(184),
+            // SYSTEM_THREAD_INFORMATION follows, 80 bytes each, the state at 68: 1 ready, 7 deferred ready
+            ready: (0..u32_at(4) as usize).map(|t| 256 + t * 80 + 68).filter(|o| off + o + 4 <= end && matches!(u32_at(*o), 1 | 7)).count() as u32,
         });
         match u32_at(0) as usize {
             0 => break,
@@ -550,6 +565,7 @@ impl Rates {
                     ops: per(s.ops.saturating_sub(o.2) as f64),
                     faults: per(s.faults.saturating_sub(o.3) as f64),
                     mem_mb: s.private_ws as f64 / 1_048_576.0,
+                    ready: s.ready,
                 }
             })
             .collect();

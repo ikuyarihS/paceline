@@ -122,7 +122,24 @@ fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
         kpi(open.len(), "Changes in place now", if open.is_empty() { C::T1 } else { C::Acc }, if open.is_empty() { "nothing changed right now".into() } else { format!("on {}", count(apps, "app")) }),
         kpi(acts.len(), "Need your action", if acts.is_empty() { C::T1 } else { C::Warn }, first(acts, "nothing to do")),
         kpi(notes.len(), "Need your attention", C::T1, first(notes, "all clear")),
-        kpi(day("live"), "Changes in the last 24 h", C::T1, format!("{} undone", day("undo"))),
+        // how often it stepped in, not how many processes that took: one slow-down of a browser is a hundred changes
+        match (num(&status(a)["choke"]["today"]["acted"]), num(&status(a)["choke"]["today"]["times"]).unwrap_or(0.0) as usize) {
+            (Some(n), full) => {
+                let games = num(&status(a)["choke"]["today"]["games"]).unwrap_or(0.0) as usize;
+                let choked = match full {
+                    0 => "nothing choked your PC".into(),
+                    1 => "your PC choked once".into(),
+                    n => format!("your PC choked {n} times"),
+                };
+                let played = match games {
+                    0 => String::new(),
+                    1 => ", a game ran once".into(),
+                    n => format!(", a game ran {n} times"),
+                };
+                kpi(n as usize + games, "Times it acted today", C::T1, choked + &played)
+            }
+            _ => kpi(day("live"), "Changes in the last 24 h", C::T1, format!("{} undone", day("undo"))),
+        },
     ]);
     let mut v = vec![row(SP3, vec![dot(role, 12.0).mid(), text(title, LG, C::T1).strong().head(1).live().star()]).bot(SP1), text(sub, SM, C::T2)];
     if !a.l.ov_say.is_empty() {
@@ -317,7 +334,7 @@ fn did_words(e: &Value) -> String {
     if c.is_empty() {
         return format!("Nothing: {}.", or(&e["nothing"], "no reason was stored"));
     }
-    format!("Slowed {}{}.", apps_of(&c), if p > 0 { format!(", then paused {}", count2(p, "of your job", "of your jobs")) } else { String::new() })
+    format!("{} {}{}.", if yes(&e["already"]) { "Already slowed for your game:" } else { "Slowed" }, apps_of(&c), if p > 0 { format!(", then paused {}", count2(p, "of your job", "of your jobs")) } else { String::new() })
 }
 /// How often, what Paceline did, and the measured delay before and after: the engine's own figures (src/pressure.rs), so
 /// no benefit is claimed that was not measured. An engine from before this part: no card, never a made-up "no".
@@ -329,6 +346,8 @@ fn choke(a: &App, st: &Value) -> Option<Node> {
     let (now, cur, t) = (a.time(), &c["now"], &c["today"]);
     let game = names(&c["for_game"]);
     let (times, acted, none) = (f(&t["times"]) as usize, f(&t["acted"]) as usize, f(&t["nothing"]) as usize);
+    let (already, held) = (f(&t["already"]) as usize, f(&t["held"]) as usize);
+    let acted = acted.saturating_sub(held);
     let (before, after) = (num(&t["late_before"]), num(&t["late_after"]));
     let role = if cur.is_object() { C::Bad } else if times > 0 { C::Warn } else { C::Acc };
     let lead = if cur.is_object() { format!("Your PC is choking now: {}.", s(&cur["words"])) } else if times == 0 { "No, nothing has choked your PC so far today.".into() } else { format!("Yes, {} today, {} in all.", if times == 1 { "once".into() } else { format!("{times} times") }, dur(f(&t["secs"]))) };
@@ -337,7 +356,16 @@ fn choke(a: &App, st: &Value) -> Option<Node> {
     } else if cur.is_object() {
         format!("{} It started {} ago.", did_words(cur), dur((now - ts(cur)).max(0.0)))
     } else if times > 0 {
-        let mut w = if acted == 0 {
+        let mut w = if already + held > 0 {
+            let n = |n: usize| if n == 1 { "once".to_string() } else { format!("{n} times") };
+            let mut v = Vec::new();
+            v.extend((acted > 0).then(|| format!("slowed background apps {}", n(acted))));
+            v.extend((held > 0).then(|| format!("paused your jobs {}", n(held))));
+            v.extend((already > 0).then(|| format!("found background apps already slowed for your game {}", n(already))));
+            v.extend((none > 0).then(|| format!("did nothing {}", n(none))));
+            let last = v.pop().unwrap_or_default();
+            format!("Paceline {}.", if v.is_empty() { last } else { format!("{} and {last}", v.join(", ")) })
+        } else if acted == 0 {
             format!("Paceline did nothing{}: the list says why.", if times > 1 { format!(", all {times} times") } else { String::new() })
         } else if none == 0 {
             format!("Paceline slowed background apps{}.", if times > 1 { " each time" } else { "" })
@@ -394,7 +422,7 @@ fn choke(a: &App, st: &Value) -> Option<Node> {
         }
         v.push(col(l).top(SP3));
     }
-    v.push(text("Choking means the CPU is full, disk requests wait, or memory ran out and is read back from disk. The delay is how late a normal program gets its turn (19 of 20 turns come sooner).", SM, C::T2).top(SP3));
+    v.push(text("Choking means the CPU is full or keeps programs waiting, disk requests wait, or memory ran out and is read back from disk. The delay is how late a normal program gets its turn (19 of 20 turns come sooner).", SM, C::T2).top(SP3));
     Some(card("Did your PC choke today?", v))
 }
 
@@ -562,7 +590,7 @@ fn day_card(a: &App) -> Node {
         return card("Changes and undos, last 24 h", vec![text("No changes or undos in the last 24 h.", SM, C::T2).m(0.0, -SP2, 0.0, 0.0)]);
     }
     let bad = n("failed") + n("unrestorable");
-    let sub = format!("{} and {} undone in the last 24 h{}. One column per hour.", count(n("live"), "change"), n("undo"), if bad > 0 { format!(", {bad} failed or could not be undone") } else { String::new() });
+    let sub = format!("{} and {} undone in the last 24 h, one for each process and setting{}. One column per hour.", count(n("live"), "change"), n("undo"), if bad > 0 { format!(", {bad} failed or could not be undone") } else { String::new() });
     let b = (0..24).map(|i| mix(day.iter().filter(|r| ((r.ts - from) / 3600.0) as i32 == i).map(|r| r.kind.as_str()))).collect();
     card("Changes and undos, last 24 h", vec![
         text(sub.clone(), SM, C::T2).m(0.0, -SP2, 0.0, SP3),

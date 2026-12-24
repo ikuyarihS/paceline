@@ -110,6 +110,18 @@ fn is_python_launcher_name(stem: &str) -> bool {
     let r = r.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
     r == "-64" || r == "-32"
 }
+/// What a build, a script or a download runs: hundreds of short processes, none of them a game. Not java, dotnet or
+/// a script engine that games are shipped with under their own name.
+const WORK_TOOLS: &[&str] = &[
+    "cargo", "rustc", "rustdoc", "clippy-driver", "build-script-build", "cl", "link", "lld", "lld-link", "rust-lld", "clang", "clang-cl", "clang++", "gcc", "g++", "cc1", "cc1plus", "ld",
+    "make", "ninja", "cmake", "MSBuild", "csc", "VBCSCompiler", "go", "gradle", "esbuild", "bun", "deno", "npm", "git", "git-remote-https", "gh", "bash", "sh", "rg",
+    "ffmpeg", "7z", "7zG", "tar", "robocopy", "curl", "chromedriver", "msedgedriver", "chrome-headless-shell", "uv", "pip", "docker", "tsc",
+];
+/// Known by its name to be no game (`not_game`) or a work tool: nothing has to be waited for before it may be slowed.
+pub fn plain_program(exe: &str) -> bool {
+    let stem = exe_stem(exe);
+    not_game(exe) || WORK_TOOLS.iter().any(|n| n.eq_ignore_ascii_case(stem))
+}
 /// Why a name is never a game by default (None: it can be one): Paceline's own, one of our jobs
 /// or a desktop app (governor2's notGame), or a desktop app (DESKTOP_APPS).
 pub fn not_game_why(exe: &str) -> Option<&'static str> {

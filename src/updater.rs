@@ -464,7 +464,7 @@ pub const NO_KEY: &str = "no_key";
 pub const SAY_UNREACHABLE: &str = "Could not reach the update server";
 pub const SAY_REFUSED: &str = "The update did not pass its signature check, so it was not installed";
 pub const SAY_BETA: &str = "That version is a beta and this copy follows the stable channel, so it was not installed";
-pub const SAY_DISK: &str = "The update could not be saved on this PC, so it was not installed";
+pub const SAY_DISK: &str = "The update could not be saved. Check that the drive Paceline is on has free space";
 pub const SAY_INSTALLED: &str = "That version is already on this PC";
 pub const SAY_MOVED: &str = "Paceline changed its version during the download, so the download was dropped. The next check looks again";
 const INSTALLED: &str = "already installed: ";
@@ -666,6 +666,8 @@ fn clean_downloads(root: &Path) {
         }
     }
 }
+/// curl's exit code when it cannot write the file: the drive is full, or the folder refuses it. The network is fine then.
+const CURL_CANNOT_WRITE: i32 = 23;
 impl Net for Curl<'_> {
     fn get(&mut self, url: &str) -> Result<Vec<u8>, String> {
         self.fetch(url, "300", &mut |_| {})
@@ -684,13 +686,13 @@ impl Curl<'_> {
             .arg(url)
             .spawn()
             .map_err(|e| format!("{NET_ERR}: curl: {e}"))?;
-        let ok = loop {
+        let code = loop {
             match child.try_wait() {
-                Ok(Some(s)) => break s.success(),
+                Ok(Some(s)) => break s.code(),
                 Ok(None) if STOPPING.load(std::sync::atomic::Ordering::SeqCst) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break false;
+                    break None;
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -701,7 +703,11 @@ impl Curl<'_> {
             progress(fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0));
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
-        let b = if ok { fs::read(&tmp).map_err(|e| format!("{NET_ERR}: {e}")) } else { Err(format!("{NET_ERR}: {url}")) };
+        let b = match code {
+            Some(0) => fs::read(&tmp).map_err(|e| format!("{DISK_ERR}: {e}")),
+            Some(CURL_CANNOT_WRITE) => Err(format!("{DISK_ERR}: {url}")),
+            _ => Err(format!("{NET_ERR}: {url}")),
+        };
         let _ = fs::remove_file(&tmp);
         if let Ok(b) = &b {
             progress(b.len() as u64);
@@ -1386,6 +1392,20 @@ mod tests {
         let st = load_state(&root);
         assert_eq!((st.current.as_str(), st.previous.as_str()), ("1.1.0", "1.0.0"));
         assert_eq!(fs::read_dir(root.join("app")).unwrap().count(), 2, "nothing else is left in app");
+    }
+
+    /// A download curl cannot save (a full drive) is a disk error, not an unreachable server.
+    #[test]
+    fn a_file_that_cannot_be_saved_is_not_a_network_error() {
+        let root = crate::util::test_dir("updater-cannot-save");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("feed"), "x").unwrap();
+        let url = |f: &str| format!("file:///{}", root.join(f).to_string_lossy().replace('\\', "/"));
+        // no state folder: curl has nowhere to write
+        assert_eq!(say_error(&Curl(&root).get(&url("feed")).unwrap_err()), SAY_DISK);
+        fs::create_dir_all(root.join("state")).unwrap();
+        assert_eq!(Curl(&root).get(&url("feed")), Ok(b"x".to_vec()));
+        assert_eq!(say_error(&Curl(&root).get(&url("none")).unwrap_err()), SAY_UNREACHABLE);
     }
 
     /// A version put in by hand becomes the one in use; the app's own start takes only a newer one that was not given up.

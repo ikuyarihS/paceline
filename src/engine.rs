@@ -516,7 +516,7 @@ pub fn startup_replay<A: crate::actuate::Actuator>(
         if !running.is_empty() {
             later.insert(e.id);
         }
-        if g.young(e.pid, e.created, now) {
+        if g.young_row(e.pid, &e.exe, e.created, now) {
             later.insert(e.id);
             due = due.max(crate::safety::filetime_secs(e.created) + crate::safety::AC_GRACE_SECS);
         }
@@ -560,6 +560,8 @@ pub fn probe_choke(root: &Path) -> Option<(crate::pressure::Reading, serde_json:
         free_mb: n("free_mb"),
         total_mb: n("total_mb").unwrap_or(32_768.0),
         pageins: Some(n("pageins").unwrap_or(0.0)),
+        late_ms: n("late"),
+        late_now: None,
     };
     Some((r, v))
 }
@@ -584,11 +586,11 @@ pub fn deferred_replay<A: crate::actuate::Actuator>(enf: &mut crate::shadow::Enf
 
 /// When the stop (or restart) may undo every open row: once no open row's process is still
 /// young under the anti-cheat guard. Only a row reopened at start can be young
-/// (the loop never changes a young process), so this waits at most AC_GRACE_SECS, and only
+/// and still wait (the loop changes no young process but the plain ones, which need no wait), so this waits at most AC_GRACE_SECS, and only
 /// when a stop comes right after a restart; an undo then never fails for youth alone.
 pub fn undo_ready_at(open: &[crate::shadow::Entry], g: &crate::safety::AcGuard, now: u64) -> u64 {
     open.iter()
-        .filter(|e| g.young(e.pid, e.created, now))
+        .filter(|e| g.young_row(e.pid, &e.exe, e.created, now))
         .map(|e| crate::safety::filetime_secs(e.created) + crate::safety::AC_GRACE_SECS)
         .fold(now, u64::max)
 }
@@ -854,12 +856,13 @@ mod win {
         }
     }
     /// One look at what chokes a PC; two looks closer than this say nothing new.
-    fn look(root: &Path, g: &mut live::ChokeGauge, at: &mut u64, choke: &mut pressure::Choke, study: &mut crate::memory::CleanStudy, cfg: &crate::config::Config, ms: u64) {
+    fn look(root: &Path, g: &mut live::ChokeGauge, at: &mut u64, choke: &mut pressure::Choke, study: &mut crate::memory::CleanStudy, feel: &crate::feel::Feel, cfg: &crate::config::Config, ms: u64) {
         if ms.saturating_sub(*at) < 600 {
             return;
         }
         *at = ms;
-        let r = crate::engine::probe_choke(root).map(|p| p.0).unwrap_or_else(|| g.read());
+        // a probe that sets "real" keeps only its list of programs from the file, and is measured for real
+        let r = crate::engine::probe_choke(root).filter(|p| p.1["real"] != true).map(|p| p.0).unwrap_or_else(|| pressure::Reading { late_ms: feel.p95(5), late_now: feel.p95(2), ..g.read() });
         study.note(ms, r.pageins.unwrap_or(0.0), r.read_mb.unwrap_or(0.0));
         choke.det.note(&cfg.pressure, cfg.restraint.total_cpu_pct, &r, ms);
     }
@@ -897,10 +900,10 @@ mod win {
     }
     /// What the window and `paceline status` tell about choking.
     fn choke_json(c: &pressure::Choke, past: &[pressure::Episode], cfg: &crate::config::Config, late: Option<f64>, now: u64) -> Value {
-        let all: Vec<pressure::Episode> = past.iter().cloned().chain(c.now_ep.clone()).collect();
+        let all: Vec<pressure::Episode> = past.iter().chain(&c.now_ep).chain(c.game_now()).cloned().collect();
         let l = &c.det.last;
         json!({"on": cfg.pressure.enabled && cfg.restraint.enabled, "active": c.det.active(), "now": c.now_ep, "for_game": c.for_game,
-            "today": pressure::today(&all, &crate::util::local_day_string(now)), "past": past.iter().rev().take(8).collect::<Vec<_>>(),
+            "today": pressure::today(&all, &crate::util::local_day_string(now)), "past": past.iter().rev().filter(|e| !e.game()).take(8).collect::<Vec<_>>(),
             "late_ms": late.map(f64::round), "disk_queue": l.disk.as_ref().map(|d| d.queue.round()), "disk_wait_ms": l.disk.as_ref().map(|d| d.wait_ms().round()),
             "free_mb": l.free_mb.map(f64::round), "pageins": l.pageins.map(f64::round)})
     }
@@ -1044,7 +1047,7 @@ mod win {
         let mut game_judge = collectors::GameJudge::default();
         // what chokes the PC (src/pressure.rs), what the owner feels of it, and what a memory clean does
         let (mut gauge_now, mut gauge_ms, mut rates, feel) = (live::ChokeGauge::new(), 0u64, live::Rates::default(), crate::feel::Feel::start());
-        let mut chokes: Vec<pressure::Episode> = store.read_stored_since("chokes", (now0 / 86400) as i64 - 2).iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let mut chokes: Vec<pressure::Episode> = ["chokes", "covers"].iter().flat_map(|k| store.read_stored_since(k, (now0 / 86400) as i64 - 2)).filter_map(|l| serde_json::from_str(&l).ok()).collect();
         let mut study = crate::memory::CleanStudy::from_rows(store.read_stored("cleans").iter().filter_map(|l| serde_json::from_str(l).ok()).collect());
         // the last quarter of an hour in the window's own 20 s steps: what has not reached the disk yet
         let mut steps: VecDeque<Step20> = VecDeque::new();
@@ -1150,7 +1153,7 @@ mod win {
                 if let Some(row) = cmp.finish(now) {
                     store.push("sessions", &row);
                 }
-                choke.finish(now).iter().for_each(|e| store.push("chokes", e));
+                choke.finish(now).iter().for_each(|e| store.push(e.store(), e));
                 // journal rows were written as they were made (Enforcer::sink); synced before the stop is confirmed
                 let _ = enf.drain();
                 enf.j.sink = None;
@@ -1233,7 +1236,7 @@ mod win {
             }
             laps.lap("settings");
             let mono = (crate::util::awake_secs() * 1000.0) as u64;
-            look(root, &mut gauge_now, &mut gauge_ms, &mut choke, &mut study, &cfg, mono);
+            look(root, &mut gauge_now, &mut gauge_ms, &mut choke, &mut study, &feel, &cfg, mono);
             writer.slow.store(choke.det.disk_slow(&cfg.pressure), std::sync::atomic::Ordering::Relaxed);
             let snap = live::snapshot();
             let rated = rates.next(&snap, ncpu);
@@ -1473,7 +1476,7 @@ mod win {
                     pid,
                     same_user: my_sid.is_some() && live::user_sid(pid) == my_sid,
                     foreground_tree: fg_tree.contains(&pid),
-                    service: sess == Some(0),
+                    service: sess.map(|s| live::told_session(&exe, s)) == Some(0),
                     own_job: own_jobs.contains(&pid),
                     writable: may_write && check.is_ok(),
                     refused,
@@ -1539,7 +1542,7 @@ mod win {
                 let Some(rule) = governor::acting_rule(&cfg, &p.exe) else { continue };
                 // too new to tell whether it is a game while a kernel anti-cheat is installed:
                 // not marked applied, so the rule acts once the wait is over
-                if !ac.installed.is_empty() && ac.young(p.pid, live::created(p.pid), now) {
+                if !ac.installed.is_empty() && ac.young(p.pid, live::created(p.pid), now) && target(p.pid).refused.is_some() {
                     continue;
                 }
                 let (acts, notes) = governor::rule_actions(rule, &topo);
@@ -1845,6 +1848,10 @@ mod win {
                 if let Some(v) = &probed {
                     playing = procs.iter().filter(|p| v["game"].as_str().is_some_and(|g| g.eq_ignore_ascii_case(&p.exe))).map(|p| p.pid).collect();
                 }
+                let mut turns = feel.fresh();
+                if let Some(l) = probed.as_ref().and_then(|v| v["late"].as_f64()) {
+                    turns = vec![l; 10];
+                }
                 let late = probed.as_ref().map_or(late, |v| v["late"].as_f64());
                 let front = pressure::front_tree(fg, &rated, &fg_tree);
                 let cores = if pressure::steers(&cfg.pressure, goals.efficient_cores, &topo) { pressure::background_cores(&topo, cfg.pressure.reserve_cores) } else { None };
@@ -1868,10 +1875,11 @@ mod win {
                     jobs: &may_wait,
                     gov2: gov2.holds() || g2.releasing,
                     late_ms: late,
+                    turns: &turns,
                 };
                 choke.tick(&mut enf, &ctx);
                 for e in choke.ended.drain(..) {
-                    store.push("chokes", &e);
+                    store.push(e.store(), &e);
                     chokes.push(e);
                 }
                 chokes.retain(|e| e.ts + 2 * 86_400 >= now);
@@ -2176,7 +2184,7 @@ mod win {
                     take_young(&mut enf, &mut low, &names, &cfg.readonly, now);
                     let mut out = calm_off(&mut choke, &mut enf, &cfg, now, "restarting into the new version");
                     out.extend(enf.undo_all(now, "restarting into the new version"));
-                    choke.finish(now).iter().for_each(|e| store.push("chokes", e));
+                    choke.finish(now).iter().for_each(|e| store.push(e.store(), e));
                     out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "restarting into the new version"));
                     crate::engine::report_stranded(&mut store, &out, now);
                     close_frames(&mut frames, &mut store, ncpu);
@@ -2341,7 +2349,7 @@ mod win {
                     break;
                 }
                 let before = choke.det.active();
-                look(root, &mut gauge_now, &mut gauge_ms, &mut choke, &mut study, &cfg, (crate::util::awake_secs() * 1000.0) as u64);
+                look(root, &mut gauge_now, &mut gauge_ms, &mut choke, &mut study, &feel, &cfg, (crate::util::awake_secs() * 1000.0) as u64);
                 if choke.det.active() != before {
                     break;
                 }

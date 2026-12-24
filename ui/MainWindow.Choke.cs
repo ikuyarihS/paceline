@@ -47,7 +47,7 @@ namespace PacelineApp
         {
             var c = Names(e["calmed"]); long p = (long)(Num(e["paused"]) ?? 0);
             if (c.Count == 0) return "Nothing: " + (Str(e["nothing"]) ?? "no reason was stored") + ".";
-            return $"Slowed {AppsOf(c)}" + (p > 0 ? $", then paused {Format.Count(p, "of your job", "of your jobs")}" : "") + ".";
+            return (Bool(e["already"]) ? "Already slowed for your game: " : "Slowed ") + AppsOf(c) + (p > 0 ? $", then paused {Format.Count(p, "of your job", "of your jobs")}" : "") + ".";
         }
         static string DelayWords(JsonObject e)
         {
@@ -66,7 +66,8 @@ namespace PacelineApp
             string key = (cur?.ToJsonString() ?? "") + today?.ToJsonString() + string.Join("|", game) + past.Count + Str(c["on"]) + Bool(c["on"]) + Narrow + (cur == null ? 0 : Math.Floor(now / 5)) + Str(s["game"]);
             if (key == chokeKey) return;
             chokeKey = key;
-            long times = (long)(Num(today?["times"]) ?? 0), acted = (long)(Num(today?["acted"]) ?? 0), none = (long)(Num(today?["nothing"]) ?? 0);
+            long times = (long)(Num(today?["times"]) ?? 0), acted = (long)(Num(today?["acted"]) ?? 0), none = (long)(Num(today?["nothing"]) ?? 0), already = (long)(Num(today?["already"]) ?? 0), held = (long)(Num(today?["held"]) ?? 0);
+            acted = Math.Max(0, acted - held);
             double secs = Num(today?["secs"]) ?? 0; double? before = Num(today?["late_before"]), after = Num(today?["late_after"]);
             string role = cur != null ? "bad" : times > 0 ? "warn" : "acc";
             chokeDot.SetResourceReference(Shape.FillProperty, "c." + role);
@@ -77,7 +78,14 @@ namespace PacelineApp
             else if (cur != null) did = DidWords(cur) + (Num(cur["ts"]) is double t0 ? $" It started {Format.Dur(Math.Max(0, now - t0))} ago." : "");
             else if (times > 0)
             {
-                did = acted == 0 ? $"Paceline did nothing{(times > 1 ? $", all {times} times" : "")}: the list says why."
+                string N(long n) => n == 1 ? "once" : n + " times";
+                var said = new List<string>();
+                if (acted > 0) said.Add($"slowed background apps {N(acted)}");
+                if (held > 0) said.Add($"paused your jobs {N(held)}");
+                if (already > 0) said.Add($"found background apps already slowed for your game {N(already)}");
+                if (none > 0) said.Add($"did nothing {N(none)}");
+                did = already + held > 0 ? "Paceline " + (said.Count == 1 ? said[0] : string.Join(", ", said.Take(said.Count - 1)) + " and " + said[^1]) + "."
+                    : acted == 0 ? $"Paceline did nothing{(times > 1 ? $", all {times} times" : "")}: the list says why."
                     : none == 0 ? $"Paceline slowed background apps{(times > 1 ? " each time" : "")}." : $"Paceline slowed background apps {(acted == 1 ? "once" : acted + " times")} and did nothing {(none == 1 ? "once" : none + " times")}.";
                 if (acted > 0)
                     did += before == null || after == null ? " Whether it helped was not measured."
@@ -100,7 +108,7 @@ namespace PacelineApp
                     chokeList.Children.Add(ChokeRow(when, UpFirst(Str(e["words"])), DidWords(e), DelayWords(e), false));
                 }
             }
-            chokeHow.Text = "Choking means the CPU is full, disk requests wait, or memory ran out and is read back from disk. The delay is how late a normal program gets its turn (19 of 20 turns come sooner).";
+            chokeHow.Text = "Choking means the CPU is full or keeps programs waiting, disk requests wait, or memory ran out and is read back from disk. The delay is how late a normal program gets its turn (19 of 20 turns come sooner).";
         }
         FrameworkElement ChokeRow(string when, string what, string did, string delay, bool head)
         {

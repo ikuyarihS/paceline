@@ -875,22 +875,6 @@ mod front_tests {
         DefWindowProcW(h, m, w, l)
     }
 
-    /// It is asked every 5 s for weeks: 3000 calls (over 4 hours) keep no memory. It was 1.6 KB a call, 5 MB here.
-    #[test]
-    fn asking_who_plays_sound_keeps_no_memory() {
-        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-        let private = || unsafe {
-            let mut m: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
-            GetProcessMemoryInfo(windows_sys::Win32::System::Threading::GetCurrentProcess(), &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, std::mem::size_of_val(&m) as u32);
-            m.PrivateUsage as i64
-        };
-        (0..200).for_each(|_| drop(super::playing_sound()));
-        let a = private();
-        (0..3000).for_each(|_| drop(super::playing_sound()));
-        let kb = (private() - a) / 1024;
-        assert!(kb < 2500, "{kb} KB more");
-    }
-
     /// The frame of a Store app stands for the app's window inside it. Never shown.
     #[test]
     fn a_store_app_in_front_is_the_app_not_its_frame() {

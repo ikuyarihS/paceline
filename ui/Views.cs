@@ -410,7 +410,7 @@ namespace PacelineApp
         // a part in watch mode writes down what it would have done without doing it ("would do" was unclear): say
         // it in plain words, e.g. "would lower llama-server.exe to Below normal"
         public const string LoggedLong = "Only logged (watch mode, not done)";
-        public const string WatchHint = "A part in watch mode writes down what it would have done, without doing it. Learning turns on in Settings; Background calming and Game hold turn on in the settings file, or by themselves once the health checks are met.";
+        public const string WatchHint = "A part in watch mode writes down what it would have done, without doing it. Learning turns on in Settings; Background calming and Game hold turn on in the settings file.";
         static readonly Dictionary<string, int> PrioRank = new() { ["idle"] = 1, ["below_normal"] = 2, ["normal"] = 3, ["above_normal"] = 4, ["high"] = 5 };
         static readonly Dictionary<string, (string Word, int Rank)> Before = new() { ["0x40"] = ("Low", 1), ["0x4000"] = ("Below normal", 2), ["0x20"] = ("Normal", 3), ["0x8000"] = ("Above normal", 4), ["0x80"] = ("High", 5) };
         static string Cap(string s) => string.IsNullOrEmpty(s) ? s : char.ToUpperInvariant(s[0]) + s.Substring(1);

@@ -882,6 +882,59 @@ impl Drop for Gpu {
     }
 }
 
+/// Stops a Windows trace (ETW) by its name. True: one ran and is stopped.
+pub fn stop_trace(name: &str) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Etw::{ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES};
+    // the properties, then room for the name and the log file name Windows writes back
+    #[repr(C)]
+    struct Props {
+        p: EVENT_TRACE_PROPERTIES,
+        names: [u16; 2048],
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut b: Props = std::mem::zeroed();
+        b.p.Wnode.BufferSize = std::mem::size_of::<Props>() as u32;
+        b.p.LoggerNameOffset = std::mem::offset_of!(Props, names) as u32;
+        b.p.LogFileNameOffset = b.p.LoggerNameOffset + 2048;
+        let h: CONTROLTRACE_HANDLE = std::mem::zeroed();
+        ControlTraceW(h, wide.as_ptr(), &mut b.p, EVENT_TRACE_CONTROL_STOP) == 0
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use windows_sys::Win32::System::Diagnostics::Etw::*;
+
+    #[test]
+    fn a_trace_nobody_reads_is_stopped_by_its_name() {
+        let name = format!("paceline-test-{}", std::process::id());
+        assert!(!super::stop_trace(&name), "no such trace runs");
+        #[repr(C)]
+        struct Props {
+            p: EVENT_TRACE_PROPERTIES,
+            name: [u16; 1024],
+        }
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let rc = unsafe {
+            let mut b: Props = std::mem::zeroed();
+            b.p.Wnode.BufferSize = std::mem::size_of::<Props>() as u32;
+            b.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            b.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            b.p.LoggerNameOffset = std::mem::offset_of!(Props, name) as u32;
+            let mut h: CONTROLTRACE_HANDLE = std::mem::zeroed();
+            StartTraceW(&mut h, wide.as_ptr(), &mut b.p)
+        };
+        if rc == 5 {
+            eprintln!("not measured: this user may not start a trace");
+            return;
+        }
+        assert_eq!(rc, 0);
+        assert!(super::stop_trace(&name), "it runs without a reader and is stopped");
+        assert!(!super::stop_trace(&name), "and is gone");
+    }
+}
+
 #[cfg(test)]
 mod front_tests {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};

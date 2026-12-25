@@ -50,12 +50,7 @@ pub fn page(a: &App) -> Node {
     let mut v = vec![hero(a, &acts, &notes)];
     v.extend(choke(a, st));
     v.extend(paused(a, st));
-    let mut att = vec![items(notes, false)];
-    let l = learn_line(st);
-    if !l.is_empty() {
-        att.push(text(l, XS, C::T2).top(SP2));
-    }
-    v.push(two(0.5, card("Needs your action", vec![items(acts, true)]), card("Needs your attention", att)));
+    v.push(two(0.5, card("Needs your action", vec![items(acts, true)]), card("Needs your attention", vec![items(notes, false)])));
     v.push(busy::page(a));
     v.push(rules::overview_card(a));
     v.push(doing(a, st));
@@ -249,27 +244,6 @@ fn dismiss(a: &mut App, key: &str) {
             true
         })
     }, |_, _| {});
-}
-/// The health checks in one small line.
-fn learn_line(st: &Value) -> String {
-    let p = &st["promotion"];
-    let c = list(&p["conditions"]);
-    let met = c.iter().filter(|c| yes(&c["met"])).count();
-    let days = c.iter().find(|c| c["key"] == "days").or_else(|| c.iter().find(|c| s(&c["label"]).to_lowercase().contains("day")));
-    let of = days.and_then(|d| {
-        let w: Vec<&str> = s(&d["detail"]).split_whitespace().collect();
-        w.windows(3).find(|w| w[1] == "of" && w[0].chars().all(|c| c.is_ascii_digit()) && w[2].starts_with(|c: char| c.is_ascii_digit())).map(|w| (w[0].to_string(), w[2].trim_matches(|c: char| !c.is_ascii_digit()).to_string()))
-    });
-    let checks = format!("{met} of {} health checks met", c.len());
-    let mut t = match (of, c.is_empty()) {
-        (_, true) => return String::new(),
-        (Some((x, y)), _) => format!("Learning: {x} of {y} days ({checks})"),
-        _ => format!("Learning: {checks}"),
-    };
-    if st["modes"]["restraint"] == "shadow" && (yes(&p["auto"]) || yes(&p["forced_live"])) && met < c.len() {
-        t += ". Background calming turns on by itself once all are met.";
-    }
-    t
 }
 fn items(v: Vec<Item>, act: bool) -> Node {
     if v.is_empty() {

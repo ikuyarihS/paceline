@@ -680,6 +680,11 @@ mod win {
         game: String,
         child: std::process::Child,
         rx: mpsc::Receiver<f64>,
+        /// the Windows trace PresentMon opened: it outlives a killed PresentMon
+        trace: String,
+        /// our arguments take the trace's name over from whoever has it
+        claims: bool,
+        began: std::time::Instant,
         /// wall ms and PresentMon CPU time at start: its overhead is measured over the capture
         t0: (u64, u64),
     }
@@ -698,6 +703,22 @@ mod win {
         }
     }
 
+    /// The Windows trace these PresentMon arguments use, and whether they take the name over from whoever has it.
+    fn trace_of(args: &[String]) -> (String, bool) {
+        let is = |a: &str, n: &str| a.starts_with('-') && a.trim_start_matches('-') == n;
+        let name = args.iter().position(|a| is(a, "session_name")).and_then(|i| args.get(i + 1)).cloned();
+        (name.unwrap_or_else(|| "PresentMon".into()), args.iter().any(|a| is(a, "stop_existing_session")))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_trace_is_named_by_the_arguments() {
+        let t = |s: &str| trace_of(&s.split(' ').map(String::from).collect::<Vec<_>>());
+        assert_eq!(t("--process_id 5 --session_name paceline --stop_existing_session"), ("paceline".into(), true));
+        assert_eq!(t("-session_name mine -output_stdout"), ("mine".into(), false), "one dash works in PresentMon too");
+        assert_eq!(t("--output_stdout"), ("PresentMon".into(), false), "its own default name, not taken over");
+    }
+
     impl FrameSource {
         /// PresentMon for one game pid (our own child; killed when the game leaves the front).
         fn start(root: &Path, cfg: &crate::config::Config, pid: u32, game: &str) -> Result<FrameSource, String> {
@@ -711,6 +732,7 @@ mod win {
                 cfg.presentmon.args.clone()
             };
             let args: Vec<String> = base.iter().map(|a| a.replace("{pid}", &pid.to_string())).collect();
+            let (trace, claims) = trace_of(&args);
             let mut child = crate::util::hidden(&exe.to_string_lossy())
                 .args(args)
                 .stdout(std::process::Stdio::piped())
@@ -730,7 +752,7 @@ mod win {
                 }
             });
             let t0 = (now_ms(), live::usage(child.id()).map(|u| u.cpu_100ns).unwrap_or(0));
-            Ok(FrameSource { pid, game: game.to_string(), child, rx, t0 })
+            Ok(FrameSource { pid, game: game.to_string(), child, rx, trace, claims, began: std::time::Instant::now(), t0 })
         }
         fn drain(&self) -> Vec<f64> {
             self.rx.try_iter().collect()
@@ -739,8 +761,14 @@ mod win {
 
     impl Drop for FrameSource {
         fn drop(&mut self) {
+            // without --stop_existing_session PresentMon ends at once when the name is taken: that trace is another program's
+            let ran = matches!(self.child.try_wait(), Ok(None)) && self.began.elapsed().as_millis() > 2000;
             let _ = self.child.kill();
             let _ = self.child.wait();
+            // its trace would go on collecting graphics events with nobody reading them
+            if self.claims || ran {
+                live::stop_trace(&self.trace);
+            }
         }
     }
 

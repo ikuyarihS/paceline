@@ -1,7 +1,7 @@
 // The Overview, the first tab (what it is doing, what is affected, what needs your action), and
 // the Paceline on/off switch in the
 // header and the tray (PacelineSwitch.cs). Pictures, not a log: a status card with four counts, Needs your action (each
-// with its one-click button where one exists), Needs your attention (warnings, progress bars for health checks), What
+// with its one-click button where one exists), Needs your attention (warnings), What
 // it's doing now (a tile per part and plugin: state chip, the last hour's actions as bars), What's impacted (every
 // change in place now, a 24 h timeline of changes and undos) and Health at a glance (Paceline's own CPU and memory).
 // Data: the engine's /api/status while it answers, and the files on disk always (OverviewData.cs), so the page says
@@ -28,7 +28,6 @@ namespace PacelineApp
         // Key: an attention item's identity for its dismiss x (kept in data\app.json "dismissed", so a dismissed card stays
         // gone; a new cause has a new key and shows again)
         sealed class OvItem { public string Title, Detail, Button, Key; public Func<Task> Do; public bool Primary; }
-        readonly TextBlock learnLine = Txt("", Tokens.FsXs, "t2");
         static int PageOf(string name) => Math.Max(0, Array.IndexOf(PageNames, name));
 
         JsonNode ovStatus; string ovDataDir; bool? ovSwitch; OverviewData ovData;
@@ -127,8 +126,7 @@ namespace PacelineApp
 
             var row1 = new TwoCol { Ratio = 0.5, Margin = new Thickness(0, 0, 0, Tokens.Sp4) };
             row1.Children.Add(Card("Needs your action", actList));
-            learnLine.Margin = new Thickness(0, Tokens.Sp2, 0, 0);
-            row1.Children.Add(Card("Needs your attention", attList, learnLine));
+            row1.Children.Add(Card("Needs your attention", attList));
             page.Children.Add(row1);
             page.Children.Add(Gap((Border)BuildBusyCard()));
             page.Children.Add(BuildRulesCard());
@@ -283,26 +281,15 @@ namespace PacelineApp
             if (modes != null && Str(modes["hold"]) == "shadow")
                 acts.Add(new OvItem { Title = "Game hold is watching only", Detail = "It is turned off in Paceline's settings file (hold, enabled), so our own jobs keep running while you play.", Button = "Open the settings file", Do = OpenConfig });
             var prom = s?["promotion"] as JsonObject;
-            var conds = (prom?["conditions"] as JsonArray ?? new JsonArray()).OfType<JsonObject>().ToList();
-            int metN = conds.Count(c => Bool(c["met"]));
             if (modes != null && Str(modes["restraint"]) == "shadow")
             {
                 if (prom != null && !Bool(prom["auto"]) && !Bool(prom["forced_live"]))
                     acts.Add(new OvItem { Title = "Background calming is watching only", Detail = "It is turned off in the settings file (enforce), so it only logs which apps it would slow (watch mode, nothing done).", Button = "Open the settings file", Do = OpenConfig });
             }
-            // design gate J-D5: waiting for the health checks is nothing to act on, so it is no card: it is said on the
-            // one small progress line below (learnLine)
-            bool calmWaits = modes != null && Str(modes["restraint"]) == "shadow" && !(prom != null && !Bool(prom["auto"]) && !Bool(prom["forced_live"])) && conds.Count > 0;
-
             // needs your attention: only items you can act on, each with its
             // button; an item is rebuilt from its cause on every read, so it clears when the cause is gone; each has a
             // dismiss x. Old game sessions stay in history (the Games view, the Decisions log), never here. The health
-            // checks are one small progress line under the card, not cards.
-            var daysC = conds.FirstOrDefault(c => Str(c["key"]) == "days") ?? conds.FirstOrDefault(c => (Str(c["label"]) ?? "").Contains("day", StringComparison.OrdinalIgnoreCase));
-            var dm = Regex.Match(Str(daysC?["detail"]) ?? "", @"(\d+) of (\d+)");
-            learnLine.Text = (dm.Success ? $"Learning: {dm.Groups[1].Value} of {dm.Groups[2].Value} days" + (conds.Count > 0 ? $" ({metN} of {conds.Count} health checks met)" : "") : conds.Count > 0 ? $"Learning: {metN} of {conds.Count} health checks met" : "")
-                + (calmWaits && metN < conds.Count ? ". Background calming turns on by itself once all are met." : "");
-            learnLine.Visibility = learnLine.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            // checks are on the Details page.
             if (s != null && Bool(s["over_budget"]))
                 notes.Add(new OvItem { Key = "budget", Title = "Paceline is over its own budget now", Detail = "It already samples less often to get back under.", Button = "See what Paceline costs", Do = () => { ShowPage(PageOf("Details")); return Task.CompletedTask; } });
             // the game hold paused your jobs for a program that is not a game: mark it Never a game (gone once marked)

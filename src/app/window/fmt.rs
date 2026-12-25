@@ -112,7 +112,7 @@ pub fn what(a: &Value) -> String {
     }
 }
 pub const LOGGED_LONG: &str = "Only logged (watch mode, not done)";
-pub const WATCH_HINT: &str = "A part in watch mode writes down what it would have done, without doing it. Learning turns on in Settings; Background calming and Game hold turn on in the settings file, or by themselves once the health checks are met.";
+pub const WATCH_HINT: &str = "A part in watch mode writes down what it would have done, without doing it. Learning turns on in Settings; Background calming and Game hold turn on in the settings file.";
 /// "would lower llama-server.exe to Below normal": what a part in watch mode wrote down.
 pub fn would(a: &Value, exe: &str, was: Option<&str>) -> String {
     let app = if exe.is_empty() || exe == "system" { "the whole PC" } else { exe };

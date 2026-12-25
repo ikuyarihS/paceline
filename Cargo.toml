@@ -1,6 +1,6 @@
 [package]
 name = "paceline"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 license = "MIT"
 description = "Paceline: adaptive process control for Windows with a learning core"
@@ -61,6 +61,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_ProcessStatus",
   # no Windows error box in the launcher: util::no_error_boxes
   "Win32_System_Diagnostics_Debug",
+  # the trace a killed PresentMon leaves behind: live::stop_trace
+  "Win32_System_Diagnostics_Etw",
   "Win32_System_SystemInformation",
   "Win32_System_Power",
   "Win32_System_Performance",

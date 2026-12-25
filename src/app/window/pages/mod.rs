@@ -45,6 +45,12 @@ fn connection(a: &App) -> (C, String, String) {
     if d.tried { (C::Bad, "Not reachable".into(), age) } else { (C::Warn, "Connecting".into(), String::new()) }
 }
 
+/// How long the Overview's header shows what a click did.
+const SAID: std::time::Duration = std::time::Duration::from_secs(20);
+/// The Overview's header counts what needs the owner, where it has the room.
+fn says_acts(a: &App) -> bool {
+    a.page == OVERVIEW && a.w >= 760.0
+}
 fn header(a: &App) -> Node {
     let (role, word, age) = connection(a);
     let mark = draw(24.0, |c, r, _| {
@@ -54,7 +60,21 @@ fn header(a: &App) -> Node {
     })
     .w(24.0)
     .mid();
-    let left = row(SP3, vec![mark, text("Paceline", LG, C::T1).strong().one().mid(), row(SP2, vec![dot(role, 8.0).mid(), text(word, SM, C::T2).one().live().mid()]).mid().m(SP1, 0.0, 0.0, 0.0), text(age, SM, C::T3).one().mid()]).min(42.0);
+    // the cards that say it stand under the busy card
+    let acts = if says_acts(a) { overview::actions(a).len() } else { 0 };
+    let mut tail = vec![text(age, SM, C::T3).one().mid()];
+    if says_acts(a) && a.l.said.is_some_and(|t| t.elapsed() < SAID) {
+        // what a click did, for a while beside the switch: its card is far below. The header's height holds
+        // two lines; longer words show their start, and all of them in the status card and the tooltip
+        let room = (a.w - 2.0 * SP4).min(PAGE_MAX) - 430.0;
+        let words = text(a.l.say.clone(), SM, C::T1).live().star().mid();
+        tail = vec![if measure(&a.g, &a.l.say, SM, false).0 > 1.7 * room { words.one().tip(&a.l.say) } else { words }];
+    } else if acts > 0 {
+        tail.push(text(format!("{} your action", if acts == 1 { "1 thing needs".into() } else { format!("{acts} things need") }), SM, C::Warn).strong().one().mid());
+    }
+    let mut left = vec![mark, text("Paceline", LG, C::T1).strong().one().mid(), row(SP2, vec![dot(role, 8.0).mid(), text(word, SM, C::T2).one().live().mid()]).mid().m(SP1, 0.0, 0.0, 0.0)];
+    left.extend(tail);
+    let left = row(SP3, left).min(42.0);
     let busy = a.busy("switch");
     let on = a.d.on;
     let word = if busy { if on { "Turning on" } else { "Turning off" } } else if on { "Paceline on" } else { "Paceline off" };
@@ -103,7 +123,8 @@ fn banners(a: &App) -> Vec<Node> {
         v.push(banner(C::Bad, words, start.then(|| start_button(a, "banner-start", "Start Paceline"))));
     }
     let n = list(&d.st()["could_not_undo"]).len();
-    if n > 0 {
+    // a banner would push the chart down; the header and a card say it there
+    if n > 0 && !says_acts(a) {
         v.push(banner(C::Warn, format!("{} could not be undone by Paceline. {}", count(n, "change"), if a.page == DETAILS { "Each one below says how to fix it by hand." } else { "Details says how to fix each one by hand." }), (a.page != DETAILS).then(|| secondary("banner-stuck", "See how to fix", |a| a.show_page(DETAILS)))));
     }
     v
@@ -115,10 +136,9 @@ pub fn set_paceline(a: &mut App, on: bool) {
         return;
     }
     a.d.on = on;
-    a.l.ov_say = if on { "Turning Paceline on." } else { "Turning Paceline off: it undoes every change it made." }.into();
-    a.l.say = a.l.ov_say.clone();
+    say(a, if on { "Turning Paceline on." } else { "Turning Paceline off: it undoes every change it made." });
     a.act("switch", move || if on { switch::turn_on() } else { switch::turn_off() }, |a, (_, words)| {
-        (a.l.ov_say, a.l.say) = (words.clone(), words);
+        say(a, words);
         crate::hub::tell(crate::hub::WM_NUDGE);
     });
 }
@@ -131,6 +151,7 @@ pub fn row2(k: &str, v: String) -> Node {
 pub fn say(a: &mut App, words: impl Into<String>) {
     a.l.say = words.into();
     a.l.ov_say = a.l.say.clone();
+    a.l.said = Some(std::time::Instant::now());
 }
 pub fn set_boot(a: &mut App, on: bool) {
     a.act("boot", move || crate::hub::set_boot(on), |a, (now, words)| {

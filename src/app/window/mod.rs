@@ -49,6 +49,7 @@ const WM_DO: u32 = WM_APP + 30;
 pub struct Local {
     /// words under the header after an action
     pub say: String,
+    pub said: Option<Instant>,
     pub busy: Vec<String>,
     pub range: usize,
     pub open: std::collections::HashSet<String>,
@@ -204,6 +205,7 @@ impl App {
         if i != self.page {
             (self.page, self.scroll) = (i, 0.0);
             self.l.say.clear();
+            self.l.said = None;
             data::look_now(i);
         }
     }

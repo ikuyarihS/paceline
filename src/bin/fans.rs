@@ -7,6 +7,7 @@ fn main() {
     let dir = paceline::plugins::fans::find_dir();
     paceline::plugins::run_adapter("fans", 5, || match &dir {
         Some(d) => paceline::plugins::fans::read(d),
-        None => serde_json::json!({"fans.app_running": false, "fans.warnings": [{"level": "warn", "message": "The fan app's folder was not found."}]}),
+        // a PC without the fan app is no fault: the Plugins page says it, nothing asks for attention
+        None => serde_json::json!({"fans.app_running": null, "fans.warnings": []}),
     });
 }

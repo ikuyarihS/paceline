@@ -324,6 +324,7 @@ fn main_states(s: &mut Set, fdir: &Path) {
         a.l.open.insert("proc:python.exe".into());
     });
     s.four("overview-attention-clear", OVERVIEW, &|a| a.l.hide_notes = true);
+    s.four("overview-switched", OVERVIEW, &|a| super::pages::say(a, "Paceline is on: it watches your PC and acts again. Data shows here in a few seconds."));
     // every range pill in each of its looks: chosen, under the pointer, with the keyboard, plain
     for r in 0..4 {
         let looks = move |a: &mut App| a.look(&format!("range-{}", (r + 1) % 4), &format!("range-{}", (r + 2) % 4));
@@ -409,4 +410,56 @@ fn main_states(s: &mut Set, fdir: &Path) {
     s.import = full.1;
     let first_tip = |a: &mut App| a.look("on-off", "");
     s.shot(Shot { name: "hover-switch", page: SETTINGS, dark: false, w: WIN_W, dpi: 96.0, range: 1, off: false, tweak: Some(&first_tip) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The top of the load chart.
+    fn chart(n: &Node, found: &mut Option<f32>) {
+        if found.is_none() && n.name.starts_with("Whole PC CPU load") {
+            *found = Some(n.r.y);
+        }
+        n.kids.iter().for_each(|k| chart(k, found));
+    }
+    #[test]
+    fn the_busy_chart_comes_first_and_never_moves() {
+        let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/fixtures");
+        let look = |f: &str, choke: bool, w: f32, range: usize| {
+            let file = ui.join(f);
+            let dir = file.parent().unwrap().to_path_buf();
+            let mut reply = read(&file).expect("the fixture");
+            if choke {
+                reply["status"]["choke"] = read(&ui.join("choke.json")).expect("choke.json")["now"]["choke"].clone();
+            }
+            let mut s = Set { out: PathBuf::new(), stem: String::new(), reply: Some(reply), dir: dir.join("data"), bus: None, rules: None, games: None, memory: None, procs: Usage::default(), import: None, n: 0, bad: 0, store: Store::default() };
+            let mut a = s.app(&Shot { name: "", page: 0, dark: false, w, dpi: 96.0, range, off: false, tweak: None });
+            let mut y = None;
+            // whatever a click on the switch said
+            for n in if choke { 0..25 } else { 0..1 } {
+                if n > 0 {
+                    super::pages::say(&mut a, "word ".repeat(2 * n));
+                }
+                a.build();
+                let was = y.take();
+                chart(&a.root, &mut y);
+                assert!(was.is_none() || was == y, "at {w} {n} the switch's words move the chart: {was:?} {y:?}");
+            }
+            y.unwrap_or_else(|| panic!("{f}: no chart"))
+        };
+        for w in [NARROW, 760.0, 850.0, WIN_W, 1600.0] {
+            for range in 0..RANGES.len() {
+                let y = look("status.json", false, w, range);
+                assert_eq!(y, look("status.json", false, w, 0), "at {w} another range moves the chart");
+                assert!(y < 360.0, "at {w} the chart starts at {y}: something stands above its card");
+                for (f, choke) in [("status.json", true), ("status-day.json", false), ("ram-close/status-ram-close.json", false), ("jobs/status-jobs.json", false), ("status-stuck.json", false)] {
+                    if f == "status-stuck.json" && w < 760.0 {
+                        continue; // no room in the header: the banner says it
+                    }
+                    let z = look(f, choke, w, range);
+                    assert!((z - y).abs() < 0.5, "{f} at {w}: the chart moved from {y} to {z}");
+                }
+            }
+        }
+    }
 }

@@ -10,7 +10,7 @@ use crate::plugins::{all, is_on};
 use std::sync::Arc;
 
 type Do = Box<dyn Fn(&mut App)>;
-struct Item {
+pub struct Item {
     title: String,
     detail: String,
     button: Option<(String, Do)>,
@@ -47,11 +47,11 @@ pub fn open_now(a: &App) -> Vec<Arc<JRow>> {
 pub fn page(a: &App) -> Node {
     let st = status(a);
     let (acts, notes) = (actions(a), notes(a));
-    let mut v = vec![hero(a, &acts, &notes)];
+    // first: only the banners stand above it (a lost engine; in a narrow window also a change that could not be undone)
+    let mut v = vec![busy::page(a), hero(a, &acts, &notes)];
     v.extend(choke(a, st));
     v.extend(paused(a, st));
     v.push(two(0.5, card("Needs your action", vec![items(acts, true)]), card("Needs your attention", vec![items(notes, false)])));
-    v.push(busy::page(a));
     v.push(rules::overview_card(a));
     v.push(doing(a, st));
     v.push(two(0.5, impacted(a), day_card(a)));
@@ -147,7 +147,7 @@ fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
 // ---------- what needs the owner ----------
 
 /// Only the owner can do these.
-fn actions(a: &App) -> Vec<Item> {
+pub fn actions(a: &App) -> Vec<Item> {
     let (d, st) = (&a.d, status(a));
     let mut v = Vec::new();
     if !d.on {
@@ -218,7 +218,8 @@ fn notes(a: &App) -> Vec<Item> {
         v.push(Item::new(t, format!("{}: {}.", day_hm(r.ts), plain_why(&r.feature, &r.reason)), "See the Decisions log", |a| a.show_page(LOG)).key(format!("memory:{}:{}:{}", r.kind, r.exe, r.id)));
     }
     if let Some(b) = &d.bus {
-        for w in list(&b["signals"]["fans.warnings"]["value"]).iter().filter_map(|x| x["message"].as_str()) {
+        let on = all().iter().any(|p| p.name == "fans" && is_on(p));
+        for w in fan_warnings(b, on) {
             v.push(Item::new("Fans", w, "Open Plugins", |a| a.show_page(PLUGINS)).key(format!("fans:{w}")));
         }
     }
@@ -228,6 +229,11 @@ fn notes(a: &App) -> Vec<Item> {
     }
     v.retain(|i| i.key.as_ref().is_none_or(|k| !a.l.hide_notes && !d.dismissed.contains(k)));
     v
+}
+/// The fan app's own warnings: none once the plugin is off or has stopped, as the bus keeps the last thing it sent.
+fn fan_warnings(bus: &Value, on: bool) -> Vec<&str> {
+    let v = paceline::bus::fresh(bus, "fans.warnings", 90.0).filter(|_| on);
+    v.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|x| x["message"].as_str()).collect()
 }
 fn dismiss(a: &mut App, key: &str) {
     a.d.dismissed.push(key.to_string());
@@ -639,4 +645,17 @@ fn legend() -> Node {
         v.extend(l.into_iter().map(|(r, w, s)| swatch(r, w, s).bot(SP1)));
         col(v)
     }).collect())])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_old_fan_warning_goes_with_its_plugin() {
+        let bus = |age: f64| serde_json::json!({"signals": {"fans.warnings": {"value": [{"level": "warn", "message": "hot"}], "from": "fans", "age_s": age}}});
+        assert_eq!(fan_warnings(&bus(5.0), true), ["hot"]);
+        assert!(fan_warnings(&bus(5.0), false).is_empty(), "the plugin is off");
+        assert!(fan_warnings(&bus(91.0), true).is_empty(), "the plugin has stopped");
+        assert!(fan_warnings(&serde_json::json!({"signals": {}}), true).is_empty());
+    }
 }

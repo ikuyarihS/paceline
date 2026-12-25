@@ -111,11 +111,13 @@ pub fn page(a: &App) -> Node {
         marks.splice(5..6, [(CARDS[0].0, a.as_str(), "dots"), (CARDS[1].0, b.as_str(), "far dots")]);
     }
     let mut v = vec![
-        text(reading(a), MD, C::T1).strong().live().m(0.0, -SP1, 0.0, SP3),
         wrap(SP1, SP1, pills).bot(SP2),
-        text(SUBS[i].1, SM, C::T2).bot(SP2),
+        // two lines in a narrow window, whatever the range: the chart stays where it is
+        text(SUBS[i].1, SM, C::T2).min(if a.w < 600.0 { 2.0 * measure(&a.g, "X", SM, false).1 } else { 0.0 }).bot(SP2),
         c.node(name),
-        wrap(SP4, SP1, marks.into_iter().map(|(r, w, s)| overview::swatch(r, w, s).hug_text()).collect()).m(0.0, SP2, 0.0, SP2),
+        wrap(SP4, SP1, marks.into_iter().map(|(r, w, s)| overview::swatch(r, w, s).hug_text()).collect()).m(0.0, SP2, 0.0, SP3),
+        // under the chart, as its length changes all the time; with room for two lines, so what is below seldom moves
+        text(reading(a), MD, C::T1).strong().live().min(2.0 * measure(&a.g, "X", MD, true).1).bot(SP2),
         if bold.is_empty() { text(rest, SM, C::T1) } else { said(&bold, &rest, SM, C::T1) }.bot(SP3),
     ];
     if i == 3 {

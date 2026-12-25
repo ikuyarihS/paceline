@@ -23,6 +23,7 @@ pub fn signal(name: &str, v: &Value) -> Option<(String, String)> {
                 n => format!("{n}: {}", w[0]),
             })
         }
+        "fans.app_running" if v.is_null() => ("Fan app", "Not found on this PC".into()),
         "fans.app_running" => ("Fan app", is("Running", "Not seen in the last 2 minutes")),
         "fans.control" => ("Fan speed set by", fan_control(v).unwrap_or("Not known".into())),
         "game.active" => ("Game in front", or(v, "None").into()),

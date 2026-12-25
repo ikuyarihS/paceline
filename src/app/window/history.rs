@@ -121,13 +121,14 @@ struct Agg {
     max: f64,
     ram: f64,
     gpu: f64,
+    cards: [(f64, u32); 2],
     n: u32,
     sat: u32,
     ram_n: u32,
     gpu_n: u32,
     games: u32,
 }
-const NONE: Agg = Agg { sum: 0.0, min: f64::MAX, max: f64::MIN, ram: 0.0, gpu: 0.0, n: 0, sat: 0, ram_n: 0, gpu_n: 0, games: 0 };
+const NONE: Agg = Agg { sum: 0.0, min: f64::MAX, max: f64::MIN, ram: 0.0, gpu: 0.0, cards: [(0.0, 0); 2], n: 0, sat: 0, ram_n: 0, gpu_n: 0, games: 0 };
 pub const STEP: i64 = 20;
 pub const SATURATED: f64 = 85.0;
 
@@ -140,7 +141,10 @@ pub struct Step {
     pub max: f64,
     pub sat: f64,
     pub ram: Option<f64>,
+    /// all graphics cards together
     pub gpu: Option<f64>,
+    /// each of two graphics cards; none with one card, and in samples from before 0.4.5
+    pub cards: [Option<f64>; 2],
     /// seconds the PC had been awake (a live sample only)
     pub awake: Option<f64>,
     /// how many samples it holds
@@ -273,7 +277,7 @@ impl Store {
             }
             let part = |x: Option<f64>| x.map_or((0.0, 0), |x| (x * n as f64, n));
             let ((ram, ram_n), (gpu, gpu_n)) = (part(v(4)), part(v(5)));
-            st.push((k, Agg { sum: avg * n as f64, min: v(2).unwrap_or(avg), max: v(3).unwrap_or(avg), ram, gpu, n, sat: v(7).unwrap_or(0.0) as u32, ram_n, gpu_n, games: 0 }));
+            st.push((k, Agg { sum: avg * n as f64, min: v(2).unwrap_or(avg), max: v(3).unwrap_or(avg), ram, gpu, cards: [part(v(8)), part(v(9))], n, sat: v(7).unwrap_or(0.0) as u32, ram_n, gpu_n, games: 0 }));
         }
         let mut out: Vec<(i64, Agg)> = Vec::new();
         for (k, a) in st {
@@ -282,10 +286,10 @@ impl Store {
                 out.push((k, NONE));
             }
             let c = &mut out.last_mut().unwrap().1;
-            *c = Agg { sum: c.sum + a.sum, min: c.min.min(a.min), max: c.max.max(a.max), ram: c.ram + a.ram, gpu: c.gpu + a.gpu, n: c.n + a.n, sat: c.sat + a.sat, ram_n: c.ram_n + a.ram_n, gpu_n: c.gpu_n + a.gpu_n, games: c.games + a.games };
+            *c = Agg { sum: c.sum + a.sum, min: c.min.min(a.min), max: c.max.max(a.max), ram: c.ram + a.ram, gpu: c.gpu + a.gpu, cards: [0, 1].map(|i| (c.cards[i].0 + a.cards[i].0, c.cards[i].1 + a.cards[i].1)), n: c.n + a.n, sat: c.sat + a.sat, ram_n: c.ram_n + a.ram_n, gpu_n: c.gpu_n + a.gpu_n, games: c.games + a.games };
         }
         let mean = |x: f64, n: u32| (n > 0).then(|| x / n as f64);
-        out.into_iter().map(|(k, a)| Step { t0: (k * step) as f64, avg: a.sum / a.n as f64, min: a.min, max: a.max, sat: a.sat as f64 / a.n as f64, ram: mean(a.ram, a.ram_n), gpu: mean(a.gpu, a.gpu_n), awake: None, n: a.n }).collect()
+        out.into_iter().map(|(k, a)| Step { t0: (k * step) as f64, avg: a.sum / a.n as f64, min: a.min, max: a.max, sat: a.sat as f64 / a.n as f64, ram: mean(a.ram, a.ram_n), gpu: mean(a.gpu, a.gpu_n), cards: a.cards.map(|c| mean(c.0, c.1)), awake: None, n: a.n }).collect()
     }
 
     /// One row per local day for the last `days` days, oldest first.
@@ -356,6 +360,11 @@ fn sample(b: &[u8], to: &mut BTreeMap<i64, Agg>) {
     if let Some(g) = value(b, b"\"gpu\":") {
         (a.gpu, a.gpu_n) = (a.gpu + g, a.gpu_n + 1);
     }
+    for (c, key) in a.cards.iter_mut().zip([&b"\"gpu_a\":"[..], b"\"gpu_b\":"]) {
+        if let Some(g) = value(b, key) {
+            *c = (c.0 + g, c.1 + 1);
+        }
+    }
     if find(b, b"\"games\":[").is_some_and(|i| b.get(i).is_some_and(|c| *c != b']')) {
         a.games += 1;
     }
@@ -406,6 +415,11 @@ mod tests {
         let r = s.range(&d, t0 as f64 - 60.0, t0 as f64 + 60.0, 20, &live);
         assert_eq!(r.iter().map(|x| x.avg).collect::<Vec<_>>(), [65.0, 30.0, 20.0], "the half stored step gives way to the engine's, an older one does not");
         assert_eq!(s.range(&d, t0 as f64, t0 as f64 + 59.0, 60, &live).len(), 1);
+        assert_eq!(r[0].cards, [None; 2], "one card, or a sample from before two were told apart");
+        let live = json!([[t0 + 40, 20.0, 20.0, 20.0, 71.0, 14.0, 2, 0, 4.0, 10.0], [t0 + 60, 20.0, 20.0, 20.0, 71.0, 4.0, 2, 0, null, null]]);
+        std::fs::write(d.join("store").join(format!("samples-{}.jsonl", paceline::util::day_string(t0 + 86400))), line(t0 + 86400, 1.0, ",\"gpu\":7,\"gpu_a\":2,\"gpu_b\":5")).unwrap();
+        assert_eq!(s.range(&d, t0 as f64 + 40.0, t0 as f64 + 70.0, 20, &live).iter().map(|x| x.cards).collect::<Vec<_>>(), [[Some(4.0), Some(10.0)], [None; 2]]);
+        assert_eq!(s.range(&d, t0 as f64 + 86390.0, t0 as f64 + 86410.0, 20, &Value::Null).iter().map(|x| (x.gpu, x.cards)).collect::<Vec<_>>(), [(Some(7.0), [Some(2.0), Some(5.0)])]);
         assert!(!s.any_before(&d, t0 as f64 - 1.0) && s.any_before(&d, t0 as f64 + 30.0));
     }
     #[test]

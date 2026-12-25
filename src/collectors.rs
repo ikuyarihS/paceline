@@ -41,6 +41,60 @@ pub fn sum_3d(samples: &[(String, f64)]) -> BTreeMap<u32, f64> {
     m
 }
 
+/// A graphics card Windows has now (live::gpu_cards).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct GpuCard {
+    pub luid: u64,
+    pub vendor: u32,
+    pub name: String,
+    pub vram: u64,
+}
+impl GpuCard {
+    /// "Intel(R) Iris(R) Xe Graphics" -> "Intel Iris Xe", "NVIDIA GeForce RTX 3060 Laptop GPU" -> "NVIDIA GeForce RTX 3060".
+    pub fn short(&self) -> String {
+        let n = self.name.replace("(R)", "").replace("(TM)", "");
+        let w: Vec<&str> = n.split_whitespace().collect();
+        let end = w.iter().rposition(|x| !matches!(*x, "Laptop" | "GPU" | "Graphics")).map_or(w.len(), |i| i + 1);
+        // "AMD Radeon Graphics" and "Intel UHD Graphics" would say too little without it
+        w[..if end < 3 { w.len() } else { end }].join(" ")
+    }
+    fn maker(&self) -> &'static str {
+        match self.vendor {
+            0x10de => "NVIDIA",
+            0x8086 => "Intel",
+            0x1002 | 0x1022 => "AMD",
+            _ => "",
+        }
+    }
+}
+/// The two cards worth a line each, the one with the most memory of its own first (the other is most often the one
+/// built into the CPU). None: one card, so one number says it all. Windows' own software renderer (Microsoft) is no card.
+pub fn two_cards(mut v: Vec<GpuCard>) -> Option<[GpuCard; 2]> {
+    v.retain(|c| c.vendor != 0x1414 && c.luid != 0);
+    v.sort_by(|a, b| b.vram.cmp(&a.vram).then(a.luid.cmp(&b.luid)));
+    let mut i = v.into_iter();
+    Some([i.next()?, i.next()?])
+}
+/// What each of two cards is called on the chart: its maker, or a number when that does not tell them apart.
+pub fn card_labels(c: &[GpuCard; 2]) -> [&'static str; 2] {
+    let m = [c[0].maker(), c[1].maker()];
+    if m[0] == m[1] || m.contains(&"") { ["GPU 1", "GPU 2"] } else { m }
+}
+/// The card of a GPU Engine counter instance: `pid_1_luid_0x00000000_0x00013DDA_phys_0_...` -> 0x13dda.
+pub fn gpu_luid(name: &str) -> Option<u64> {
+    let l = name.to_ascii_lowercase();
+    let mut p = l.split_once("luid_")?.1.split('_').map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16));
+    Some(p.next()?.ok()? << 32 | p.next()?.ok()?)
+}
+/// Loads put together, 0 to 100%. Not `sum()`: that of no load at all is -0.0, which reads "-0%".
+pub fn load_sum(v: impl Iterator<Item = f64>) -> f64 {
+    v.fold(0.0, |a, b| a + b).clamp(0.0, 100.0)
+}
+/// 3D use of one card, 0 to 100%.
+pub fn card_3d(samples: &[(String, f64)], luid: u64) -> f64 {
+    load_sum(samples.iter().filter(|(n, v)| v.is_finite() && *v > 0.0 && parse_gpu_instance(n).is_some_and(|p| p.1) && gpu_luid(n) == Some(luid)).map(|s| s.1))
+}
+
 /// governor2 v2.4's `$notGame` regex, copied exactly (governor2.ps1, live 2026-12-21 14:53):
 /// matched case-insensitively against the process name without ".exe", as governor2's
 /// `-notmatch`. Desktop shell, browsers playing video, Discord, editors, Windows Settings,
@@ -1255,6 +1309,22 @@ mod tests {
     #[test]
     fn gpu_instances_and_game_detection() {
         assert_eq!(parse_gpu_instance("pid_1234_luid_0x00000000_0x0000D1B2_phys_0_eng_0_engtype_3D"), Some((1234, true)));
+        // two cards, as a laptop lists them
+        let card = |luid, vendor, name: &str, vram| GpuCard { luid, vendor, name: name.into(), vram };
+        let all = vec![card(0x13d3e, 0x1414, "Microsoft Basic Render Driver", 0), card(0x132de, 0x8086, "Intel(R) Iris(R) Xe Graphics", 128 << 20), card(0x13dda, 0x10de, "NVIDIA GeForce RTX 3060 Laptop GPU", 6 << 30)];
+        let two = two_cards(all.clone()).unwrap();
+        assert_eq!(two.each_ref().map(GpuCard::short), ["NVIDIA GeForce RTX 3060", "Intel Iris Xe"]);
+        assert_eq!(card_labels(&two), ["NVIDIA", "Intel"]);
+        assert_eq!(two_cards(all[..2].to_vec()), None, "one card and the software renderer");
+        let amd = two_cards(vec![card(1, 0x1002, "AMD Radeon(TM) Graphics", 1), card(2, 0x1002, "AMD Radeon RX 7800 XT", 9)]).unwrap();
+        assert_eq!((card_labels(&amd), amd[1].short()), (["GPU 1", "GPU 2"], "AMD Radeon Graphics".into()));
+        let use3d = [("pid_4_luid_0x00000000_0x00013DDA_phys_0_eng_0_engtype_3D".to_string(), 1.5), ("pid_5_luid_0x00000000_0x000132DE_phys_0_eng_0_engtype_3D".to_string(), 9.0),
+            ("pid_6_luid_0x00000000_0x000132DE_phys_0_eng_0_engtype_3D".to_string(), 95.0), ("pid_5_luid_0x00000000_0x00013DDA_phys_0_eng_2_engtype_VideoDecode".to_string(), 50.0)];
+        assert_eq!(two.each_ref().map(|c| card_3d(&use3d, c.luid)), [1.5, 100.0], "3D only, each card its own, never over 100");
+        for idle in [&use3d[1..3], &[("pid_4_luid_0x00000000_0x00013DDA_phys_0_eng_0_engtype_3D".to_string(), 0.0)], &[]] {
+            assert_eq!(format!("{:.0}% {:.0}%", card_3d(idle, two[0].luid), load_sum(sum_3d(&[]).into_values())), "0% 0%", "an idle or sleeping card is never -0%");
+        }
+        assert_eq!((gpu_luid("pid_4_luid_0x00000001_0x00000002_phys_0"), gpu_luid("pid_4")), (Some(0x1_0000_0002), None));
         assert_eq!(parse_gpu_instance("pid_99_luid_0x0_0x1_phys_0_eng_3_engtype_VideoDecode"), Some((99, false)));
         assert_eq!(parse_gpu_instance("_Total"), None);
         let s = vec![

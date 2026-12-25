@@ -798,6 +798,42 @@ pub struct Gpu {
     ok: bool,
 }
 
+/// The graphics cards Windows uses now, from its own DirectX list. Asking DirectX itself could wake a sleeping card.
+/// A card that is gone keeps its entry with an older LastSeen.
+pub fn gpu_cards() -> Vec<crate::collectors::GpuCard> {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ};
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let mut out = vec![];
+    unsafe {
+        let mut k: HKEY = std::mem::zeroed();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, w("SOFTWARE\\Microsoft\\DirectX").as_ptr(), 0, KEY_READ, &mut k) != 0 {
+            return out;
+        }
+        let num = |sub: *const u16, v: &str| {
+            let (mut n, mut len) = (0u64, 8u32);
+            (RegGetValueW(k, sub, w(v).as_ptr(), RRF_RT_REG_DWORD | RRF_RT_REG_QWORD, std::ptr::null_mut(), &mut n as *mut u64 as _, &mut len) == 0).then_some(n)
+        };
+        let seen = num(std::ptr::null(), "LastSeen");
+        for i in 0..64 {
+            let (mut sub, mut len) = ([0u16; 256], 256u32);
+            if RegEnumKeyExW(k, i, sub.as_mut_ptr(), &mut len, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                break;
+            }
+            let s = sub.as_ptr();
+            if seen.is_none() || num(s, "LastSeen") != seen {
+                continue;
+            }
+            let (mut name, mut bytes) = ([0u16; 256], 512u32);
+            if RegGetValueW(k, s, w("Description").as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), name.as_mut_ptr() as _, &mut bytes) != 0 {
+                continue;
+            }
+            out.push(crate::collectors::GpuCard { luid: num(s, "AdapterLuid").unwrap_or(0), vendor: num(s, "VendorId").unwrap_or(0) as u32, name: crate::collectors::wide_to_string(&name), vram: num(s, "DedicatedVideoMemory").unwrap_or(0) });
+        }
+        RegCloseKey(k);
+    }
+    out
+}
+
 /// disk0's idle share (governor2.ps1 `idle`: `\PhysicalDisk(0*)\% Idle Time`, capped at 100).
 pub const DISK0_IDLE: &str = "\\PhysicalDisk(0*)\\% Idle Time";
 
@@ -963,5 +999,20 @@ mod front_tests {
         assert!(!core.is_null() && !other.is_null());
         assert_eq!((super::app_window(frame), super::app_window(plain)), (core, plain));
         unsafe { (DestroyWindow(frame), DestroyWindow(plain)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn windows_lists_its_graphics_cards() {
+        let v = gpu_cards();
+        println!("cards {v:?}\ntwo {:?}", crate::collectors::two_cards(v.clone()));
+        assert!(v.iter().all(|c| !c.name.is_empty()), "{v:?}");
+        let mut g = Gpu::new();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let s = g.sample();
+        v.iter().for_each(|c| println!("{} {:.1}%", c.short(), crate::collectors::card_3d(&s, c.luid)));
     }
 }

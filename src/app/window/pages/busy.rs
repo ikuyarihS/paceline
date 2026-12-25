@@ -80,6 +80,7 @@ pub fn page(a: &App) -> Node {
         undos: at("undo"),
         now: [num(&st["cpu_total"]), num(&st["ram"]["pct"]), num(&st["gpu"])],
         temps: [num(&st["temp_cpu"]), num(&st["temp_gpu"])],
+        cards: list(&st["gpus"]).iter().take(2).map(|g| (g["label"].as_str().unwrap_or("GPU").to_string(), num(&g["pct"]))).collect(),
         older: i != 0 && l.older,
         empty: if i != 0 { "No samples stored for this range yet. Paceline stores one about every 2 seconds while it runs." } else if d.up { "Collecting: the chart fills in as Paceline takes samples, one every 1 to 2 seconds." } else { "No live samples: Paceline's engine is not running. Pick 1h, 24h or 7d to see what it stored." }.into(),
         steps,
@@ -102,7 +103,11 @@ pub fn page(a: &App) -> Node {
         a.l.range = k;
         data::set_range(k);
     }).on(k == i).name(format!("Show {}", SUBS[k].0))).collect();
-    let marks = [(C::Calm, "Calm (under 50%)", "box"), (C::Warn, "Busy (50 to 85%)", "box"), (C::Bad, "Maxed out (over 85%)", "box"), (C::Pc, "Low to high range", "box"), (C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change", "up"), (C::T3, "Paceline undo", "down")];
+    let mut marks = vec![(C::Calm, "Calm (under 50%)", "box"), (C::Warn, "Busy (50 to 85%)", "box"), (C::Bad, "Maxed out (over 85%)", "box"), (C::Pc, "Low to high range", "box"), (C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change", "up"), (C::T3, "Paceline undo", "down")];
+    let names: Vec<String> = list(&st["gpus"]).iter().take(2).map(|g| g["name"].as_str().unwrap_or("GPU").to_string()).collect();
+    if let [a, b] = &names[..] {
+        marks.splice(5..6, [(CARDS[0].0, a.as_str(), "dots"), (CARDS[1].0, b.as_str(), "far dots")]);
+    }
     let mut v = vec![
         text(reading(a), MD, C::T1).strong().live().m(0.0, -SP1, 0.0, SP3),
         wrap(SP1, SP1, pills).bot(SP2),

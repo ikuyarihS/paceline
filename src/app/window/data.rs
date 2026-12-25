@@ -72,7 +72,7 @@ pub fn load(store: &mut Store, dir: &std::path::Path, range: usize, now: f64, re
     let from = now - secs;
     let steps = if range == 0 {
         let n = |v: &Value| v.as_f64();
-        super::fmt::list(&reply["history"]).iter().filter_map(|h| Some(Step { t0: n(&h["ts"])?, avg: n(&h["cpu"])?, min: n(&h["cpu"])?, max: n(&h["cpu"])?, sat: (n(&h["cpu"])? > history::SATURATED) as u8 as f64, ram: n(&h["mem"]), gpu: n(&h["gpu"]), awake: n(&h["awake"]), n: 1 })).filter(|s| s.t0 >= from).collect()
+        super::fmt::list(&reply["history"]).iter().filter_map(|h| Some(Step { t0: n(&h["ts"])?, avg: n(&h["cpu"])?, min: n(&h["cpu"])?, max: n(&h["cpu"])?, sat: (n(&h["cpu"])? > history::SATURATED) as u8 as f64, ram: n(&h["mem"]), gpu: n(&h["gpu"]), cards: [n(&h["gpu_a"]), n(&h["gpu_b"])], awake: n(&h["awake"]), n: 1 })).filter(|s| s.t0 >= from).collect()
     } else {
         store.range(dir, from, now, step, &reply["status"]["steps"])
     };

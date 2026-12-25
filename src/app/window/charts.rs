@@ -219,7 +219,7 @@ pub fn key(role: C, word: &str) -> Node {
 }
 
 /// The load over a range: calm, busy and maxed-out zones, game time, the lowest to highest sample of each step as a shade
-/// with the average as the line (broken where there are no samples, each gap with its reason), RAM dashed, GPU dotted,
+/// with the average as the line (broken where there are no samples, each gap with its reason), RAM dashed, each GPU dotted,
 /// Paceline's changes and undos under the axis, and the readings of this moment (with the temperatures) at the right end.
 #[derive(Clone, Default)]
 pub struct Range {
@@ -235,13 +235,18 @@ pub struct Range {
     pub now: [Option<f64>; 3],
     /// CPU and graphics card temperature now, from the fan app; none = not said
     pub temps: [Option<f64>; 2],
+    /// two graphics cards: what each is called and its load now, the one the temperature belongs to first; empty with one
+    pub cards: Vec<(String, Option<f64>)>,
     /// samples older than the range are there: a gap at its start is "Paceline was not running"
     pub older: bool,
     pub empty: String,
 }
 const RANGE_H: f32 = 230.0;
-/// room for "GPU 100% 100 °C"
+/// room for "GPU 100% 100 °C", and for "NVIDIA 100% 100 °C" with two cards
 const RANGE_R: f32 = 116.0;
+const RANGE_R2: f32 = 140.0;
+/// the colour of each card's line and the space between its dots
+pub const CARDS: [(C, f32); 2] = [(C::Gpu, 2.0), (C::Gpu2, 4.5)];
 /// One reading at the right end: its words, its temperature, its dot, and the y of its value and of its box.
 #[derive(Clone, Debug)]
 pub struct End {
@@ -257,6 +262,13 @@ impl End {
     }
 }
 impl Range {
+    fn room(&self) -> f32 {
+        if self.cards.is_empty() { RANGE_R } else { RANGE_R2 }
+    }
+    /// The graphics lines of a step: one, or one for each of two cards.
+    fn gpus(&self, s: &Step) -> [Option<f64>; 2] {
+        if self.cards.is_empty() { [s.gpu, None] } else { s.cards }
+    }
     fn gap_secs(&self) -> f64 {
         if self.live { 15.0 } else { self.step * 1.5 }
     }
@@ -312,11 +324,17 @@ impl Range {
     pub fn ends(&self) -> Vec<End> {
         const H: f32 = 16.0;
         let y = |v: f64| 8.0 + (1.0 - (v.clamp(0.0, 100.0) / 100.0) as f32) * (self.plot() - 8.0);
-        let mut e: Vec<End> = [("CPU", self.now[0], self.temps[0]), ("RAM", self.now[1], None), ("GPU", self.now[2], self.temps[1])]
+        let mut all = vec![("CPU", self.now[0], self.temps[0], None), ("RAM", self.now[1], None, Some(C::CatSystem))];
+        if self.cards.is_empty() {
+            all.push(("GPU", self.now[2], self.temps[1], Some(C::Gpu)));
+        }
+        // the fan app reads the stronger card's temperature
+        all.extend(self.cards.iter().zip(CARDS).enumerate().map(|(i, (c, k))| (c.0.as_str(), c.1, self.temps[1].filter(|_| i == 0), Some(k.0))));
+        let mut e: Vec<End> = all
             .into_iter()
-            .filter_map(|(n, v, t)| {
+            .filter_map(|(n, v, t, role)| {
                 let v = v?;
-                let role = match n { "CPU" => load_role(v), "RAM" => C::CatSystem, _ => C::Gpu };
+                let role = role.unwrap_or(load_role(v));
                 Some(End { words: format!("{n} {v:.0}%"), temp: t.map(|t| (format!("{t:.0} °C"), temp_role(t.round()))), role, y: y(v), top: 0.0 })
             })
             .collect();
@@ -372,7 +390,7 @@ impl Range {
     fn tell(&self, g: &Gfx, r: R) -> String {
         let e: Vec<(String, R)> = self.ends().into_iter().map(|e| {
             let s = measure(g, &e.all(), XS, true);
-            (e.all(), R::new(r.right() - RANGE_R + GAP, r.y + e.top, s.0, s.1))
+            (e.all(), R::new(r.right() - self.room() + GAP, r.y + e.top, s.0, s.1))
         }).collect();
         let mut o = String::new();
         for (i, (w, b)) in e.iter().enumerate() {
@@ -389,11 +407,11 @@ impl Range {
         o
     }
     fn x(&self, r: R, t: f64) -> f32 {
-        let (x0, x1) = (r.x + PAD_L, r.right() - RANGE_R);
+        let (x0, x1) = (r.x + PAD_L, r.right() - self.room());
         x0 + ((t - self.from) / (self.to - self.from).max(1.0)) as f32 * (x1 - x0)
     }
     fn paint(&self, c: &Canvas, r: R, mouse: Option<(f32, f32)>) {
-        let (x0, x1, pt, pb) = (r.x + PAD_L, r.right() - RANGE_R, r.y + 8.0, r.y + self.plot());
+        let (x0, x1, pt, pb) = (r.x + PAD_L, r.right() - self.room(), r.y + 8.0, r.y + self.plot());
         if x1 - x0 < 40.0 {
             return;
         }
@@ -443,8 +461,11 @@ impl Range {
                         c.area(&run.iter().map(|s| (x(mid(s)), y(s.max))).chain(run.iter().rev().map(|s| (x(mid(s)), y(s.min)))).collect::<Vec<_>>(), C::Pc, 0.28);
                     }
                 }
-                for gpu in run.chunk_by(|a, b| a.gpu.is_some() == b.gpu.is_some()).filter(|v| v.len() > 1 && v[0].gpu.is_some()) {
-                    dashes(&gpu.iter().map(|s| (x(mid(s)), y(s.gpu.unwrap()))).collect::<Vec<_>>(), 2.0, 2.0).iter().for_each(|d| c.poly(d, C::Gpu, 1.75));
+                for (i, (role, off)) in CARDS.into_iter().enumerate().rev() {
+                    let v = |s: &Step| self.gpus(s)[i];
+                    for gpu in run.chunk_by(|a, b| v(a).is_some() == v(b).is_some()).filter(|r| r.len() > 1 && v(&r[0]).is_some()) {
+                        dashes(&gpu.iter().map(|s| (x(mid(s)), y(v(s).unwrap()))).collect::<Vec<_>>(), 2.0, off).iter().for_each(|d| c.poly(d, role, 1.75));
+                    }
                 }
                 if run.len() == 1 {
                     c.dot(x(mid(&run[0])), y(run[0].avg), 2.0, C::T1);
@@ -506,8 +527,10 @@ impl Range {
         if let Some(v) = s.ram {
             t += &format!(", RAM {v:.0}% in use");
         }
-        if let Some(v) = s.gpu {
-            t += &format!(", GPU {v:.0}%");
+        for (i, v) in self.gpus(s).iter().enumerate() {
+            if let Some(v) = v {
+                t += &format!(", {} {v:.0}%", self.cards.get(i).map_or("GPU", |c| c.0.as_str()));
+            }
         }
         tip(c, r, &t, x(mid(s)) - r.x, y(s.max) - r.y);
     }
@@ -548,7 +571,7 @@ fn dashes(p: &[(f32, f32)], on: f32, off: f32) -> Vec<Vec<(f32, f32)>> {
 mod tests {
     use super::*;
     fn at(t0: f64, awake: Option<f64>) -> Step {
-        Step { t0, avg: 10.0, min: 5.0, max: 20.0, sat: 0.0, ram: None, gpu: None, awake, n: 1 }
+        Step { t0, avg: 10.0, min: 5.0, max: 20.0, sat: 0.0, ram: None, gpu: None, cards: [None; 2], awake, n: 1 }
     }
     #[test]
     fn the_end_labels_never_touch_or_leave_the_plot() {
@@ -564,12 +587,18 @@ mod tests {
         assert_eq!(Range { now: [Some(12.4), None, None], ..Default::default() }.ends()[0].all(), "CPU 12%", "no fan app: no temperature");
         let e = Range { now: [Some(12.4), Some(60.0), Some(0.0)], temps: [Some(70.4), Some(40.6)], ..Default::default() }.ends();
         assert_eq!(e.iter().map(End::all).collect::<Vec<_>>(), ["RAM 60%", "CPU 12% 70 °C", "GPU 0% 41 °C"]);
+        let two = |a, b| Range { now: [Some(12.4), Some(60.0), Some(19.0)], temps: [Some(70.4), Some(45.0)], cards: vec![("NVIDIA".into(), Some(a)), ("Intel".into(), Some(b))], ..Default::default() }.ends();
+        assert_eq!(two(10.0, 9.0).iter().map(End::all).collect::<Vec<_>>(), ["RAM 60%", "CPU 12% 70 °C", "NVIDIA 10% 45 °C", "Intel 9%"], "each card by name, the temperature with its own");
+        for (a, b) in [(0.0, 0.0), (100.0, 100.0), (60.0, 60.0), (12.0, 12.0)] {
+            let e = two(a, b);
+            assert!(e.len() == 4 && e[0].top >= 0.0 && e[3].top + 16.0 <= 196.0 && e.windows(2).all(|w| w[1].top - w[0].top >= 18.0 - 0.01), "{e:?}");
+        }
         let hot = Range { now: [Some(1.0), None, None], temps: [Some(84.6), None], ..Default::default() }.ends();
         assert_eq!(hot[0].temp, Some(("85 °C".into(), C::Bad)), "the colour goes by the number shown");
         assert_eq!([49.9, 50.0, 84.9, 85.0].map(temp_role), [C::Cool, C::Warn, C::Warn, C::Bad]);
         for dark in [false, true] {
             assert!([C::Cool, C::Warn, C::Bad].iter().all(|r| contrast(r.rgb(dark), C::S1.rgb(dark)) >= 4.5), "the temperature reads as text");
-            assert!(contrast(C::Gpu.rgb(dark), C::S1.rgb(dark)) >= 3.0);
+            assert!(CARDS.iter().all(|k| contrast(k.0.rgb(dark), C::S1.rgb(dark)) >= 3.0));
         }
     }
     #[test]

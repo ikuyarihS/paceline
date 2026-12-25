@@ -67,7 +67,7 @@ pub mod fans {
 
     /// The signals from the fan app's files (contents, so tests feed real shapes):
     /// temps.cpu / temps.gpu (C), fans.speeds (header name -> rpm, headers in use), fans.profile,
-    /// fans.warnings (the fan app's own health messages), fans.app_running (status file fresh).
+    /// fans.warnings (the fan app's own health messages), fans.app_running (its status file, log or csv fresh).
     /// Temps come from fan-live.json when present, else fan-status.json, else the newest
     /// thermal-log.csv row; a status file that is not fresh gives none (read() leaves out the other two when old).
     pub fn signals(status: Option<&str>, auto: Option<&str>, live: Option<&str>, csv: Option<&str>, status_fresh: bool) -> Value {

@@ -856,31 +856,37 @@ mod win {
         out
     }
 
-    /// The samples of 20 s put together: [start, average, low, high, RAM %, GPU %, samples, samples over 85%].
+    /// The samples of 20 s put together: [start, average, low, high, RAM %, GPU %, samples, samples over 85%, and
+    /// with two graphics cards the GPU % of each].
     struct Step20 {
         k: u64,
         cpu: (f64, f64, f64),
         ram: (f64, u32),
         gpu: f64,
+        cards: ([f64; 2], u32),
         n: u32,
         full: u32,
     }
     impl Step20 {
-        fn add(v: &mut VecDeque<Step20>, now: u64, cpu: f64, ram: Option<f64>, gpu: f64) {
+        fn add(v: &mut VecDeque<Step20>, now: u64, cpu: f64, ram: Option<f64>, gpu: f64, cards: Option<[f64; 2]>) {
             let k = now / 20;
             if v.back().is_none_or(|s| s.k != k) {
-                v.push_back(Step20 { k, cpu: (0.0, f64::MAX, 0.0), ram: (0.0, 0), gpu: 0.0, n: 0, full: 0 });
+                v.push_back(Step20 { k, cpu: (0.0, f64::MAX, 0.0), ram: (0.0, 0), gpu: 0.0, cards: ([0.0; 2], 0), n: 0, full: 0 });
                 v.retain(|s| s.k + 45 > k && s.k <= k);
             }
             let Some(s) = v.back_mut() else { return };
             s.cpu = (s.cpu.0 + cpu, s.cpu.1.min(cpu), s.cpu.2.max(cpu));
             s.ram = (s.ram.0 + ram.unwrap_or(0.0), s.ram.1 + ram.is_some() as u32);
             (s.gpu, s.n, s.full) = (s.gpu + gpu, s.n + 1, s.full + (cpu > 85.0) as u32);
+            if let Some(c) = cards {
+                s.cards = ([s.cards.0[0] + c[0], s.cards.0[1] + c[1]], s.cards.1 + 1);
+            }
         }
         fn json(&self) -> Value {
             let r = |x: f64| (x * 10.0).round() / 10.0;
             let n = self.n.max(1) as f64;
-            json!([self.k * 20, r(self.cpu.0 / n), r(self.cpu.1), r(self.cpu.2), if self.ram.1 > 0 { Some(r(self.ram.0 / self.ram.1 as f64)) } else { None }, r(self.gpu / n), self.n, self.full])
+            let card = |i: usize| (self.cards.1 > 0).then(|| r(self.cards.0[i] / self.cards.1 as f64));
+            json!([self.k * 20, r(self.cpu.0 / n), r(self.cpu.1), r(self.cpu.2), if self.ram.1 > 0 { Some(r(self.ram.0 / self.ram.1 as f64)) } else { None }, r(self.gpu / n), self.n, self.full, card(0), card(1)])
         }
     }
     /// One look at what chokes a PC; two looks closer than this say nothing new.
@@ -1022,6 +1028,8 @@ mod win {
         let mut learner = Learner::new(cfg.learner.clone(), models, now0 ^ 0x5eed_5eed);
         let mut priors: Option<Pack> = load_json(&data.join("priors.json"));
         let mut gpu = live::Gpu::new();
+        // read again every minute: a card can come, go, or get a new number (a driver update)
+        let (mut cards, mut cards_at) = (None, 0u64);
         // the hold's staged release (governor2 v2.3: a batch per 5 s, sized by disk0 idle)
         let (mut release, mut disk0) = (crate::governor::Release::default(), live::Gpu::with_path(live::DISK0_IDLE));
         // a hold a crash left behind is let go staged, as at the end of a game (startup_replay),
@@ -1313,9 +1321,14 @@ mod win {
                 tree
             };
             laps.lap("programs");
-            let per3d = collectors::sum_3d(&gpu.sample());
+            let sample3d = gpu.sample();
+            let per3d = collectors::sum_3d(&sample3d);
+            if now.abs_diff(cards_at) >= 60 {
+                (cards, cards_at) = (collectors::two_cards(live::gpu_cards()), now);
+            }
+            let card_pct = cards.as_ref().map(|c: &[collectors::GpuCard; 2]| [collectors::card_3d(&sample3d, c[0].luid), collectors::card_3d(&sample3d, c[1].luid)]);
             laps.lap("graphics load");
-            let gpu_pct = per3d.values().sum::<f64>().clamp(0.0, 100.0);
+            let gpu_pct = collectors::load_sum(per3d.values().copied());
             // game detection with real evidence and the owner's games list (collectors::GameJudge)
             let overrides = collectors::GameOverrides { always: cfg.games.always.clone(), never: cfg.games.never.clone() };
             let running: Vec<u32> = procs.iter().map(|p| p.pid).collect();
@@ -1476,13 +1489,17 @@ mod win {
             }
             let late = feel.p95(10);
             let ram_pct = ram_now.filter(|m| m.total_mb > 0.0).map(|m| crate::memory::ram_pct(&m));
-            store.push("samples", &json!({"ts": now, "total": total, "ac": on_ac, "fg": exe_of.get(&fg),
+            let mut line = json!({"ts": now, "total": total, "ac": on_ac, "fg": exe_of.get(&fg),
                 "games": games.iter().map(|g| exe_of.get(g)).collect::<Vec<_>>(),
                 "ram": ram_pct, "ram_mb": ram_now.filter(|m| m.total_mb > 0.0).map(|m| m.used_mb.round()),
                 "gpu": gpu_pct.round(), "late": late.map(f64::round), "disk_q": choke.det.last.disk.as_ref().map(|d| d.queue.round()), "wait_ms": choke.det.last.disk.as_ref().map(|d| d.wait_ms().round()),
                 "pagein": choke.det.last.pageins.map(f64::round),
-                "top": top.iter().map(|(p, c)| json!([exe_of.get(p), c])).collect::<Vec<_>>()}));
-            Step20::add(&mut steps, now, total, ram_pct, gpu_pct);
+                "top": top.iter().map(|(p, c)| json!([exe_of.get(p), c])).collect::<Vec<_>>()});
+            if let Some(c) = card_pct {
+                (line["gpu_a"], line["gpu_b"]) = (json!(c[0].round()), json!(c[1].round()));
+            }
+            store.push("samples", &line);
+            Step20::add(&mut steps, now, total, ram_pct, gpu_pct, card_pct);
             // never claude.exe or a Claude session tree (hold_targets)
             let hold_jobs = crate::engine::hold_targets_with(cfg.hold.claude_jobs, &jobs, &job_pairs, &exe_of);
             let own_jobs = &hold_jobs;
@@ -2297,9 +2314,14 @@ mod win {
                     "root": root.to_string_lossy(), "pid": std::process::id()});
                 // (one more key inside is over the macro's recursion limit)
                 v.status["temp_gpu"] = json!(temp_gpu);
+                // two graphics cards: each by name, the stronger one first ("gpu" stays both together)
+                v.status["gpus"] = json!(cards.as_ref().zip(card_pct).map(|(c, p)| {
+                    let l = collectors::card_labels(c);
+                    [0, 1].map(|i| json!({"label": l[i], "name": if l[i].starts_with("GPU") { format!("{}: {}", l[i], c[i].short()) } else { c[i].short() }, "pct": p[i].round()}))
+                }));
                 v.status["pressure_warning"] = json!(pressure_warning);
                 v.recent = recent.iter().cloned().collect();
-                v.push_history(json!({"ts": now, "cpu": total, "self": last_meter["cpu_pct_1m"], "ram": last_meter["ram_mb"], "mem": ram_pct, "gpu": gpu_pct.round(), "game": !games.is_empty(), "awake": crate::util::awake_secs()}));
+                v.push_history(json!({"ts": now, "cpu": total, "self": last_meter["cpu_pct_1m"], "ram": last_meter["ram_mb"], "mem": ram_pct, "gpu": gpu_pct.round(), "gpu_a": card_pct.map(|c| c[0].round()), "gpu_b": card_pct.map(|c| c[1].round()), "game": !games.is_empty(), "awake": crate::util::awake_secs()}));
             }
             // the Memory plugin (src/memory.rs): the standby list cleaner's rule, through the admin helper
             laps.lap("learning and updates");

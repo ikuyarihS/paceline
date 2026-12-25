@@ -79,6 +79,7 @@ pub fn page(a: &App) -> Node {
         changes: at("live"),
         undos: at("undo"),
         now: [num(&st["cpu_total"]), num(&st["ram"]["pct"]), num(&st["gpu"])],
+        temps: [num(&st["temp_cpu"]), num(&st["temp_gpu"])],
         older: i != 0 && l.older,
         empty: if i != 0 { "No samples stored for this range yet. Paceline stores one about every 2 seconds while it runs." } else if d.up { "Collecting: the chart fills in as Paceline takes samples, one every 1 to 2 seconds." } else { "No live samples: Paceline's engine is not running. Pick 1h, 24h or 7d to see what it stored." }.into(),
         steps,
@@ -95,12 +96,13 @@ pub fn page(a: &App) -> Node {
         let sat = c.steps.iter().map(|s| s.sat * s.n as f64).sum::<f64>() / n * 100.0;
         (format!("Average {avg:.0}% ({}),", load_word(avg)), format!("maxed out (over 85%) {sat:.0}% of the time. {tail}{}", c.gap_words()))
     };
-    let name = format!("Whole PC CPU load and RAM in use over {}. {bold} {rest}", SUBS[i].0);
+    let now_words = c.ends().iter().map(End::all).collect::<Vec<_>>().join(", ");
+    let name = format!("Whole PC CPU load, RAM in use and GPU load over {}. {bold} {rest} Now: {now_words}.", SUBS[i].0);
     let pills = RANGES.iter().enumerate().map(|(k, r)| ctl(Look::Pill, &format!("range-{k}"), r.0, move |a| {
         a.l.range = k;
         data::set_range(k);
     }).on(k == i).name(format!("Show {}", SUBS[k].0))).collect();
-    let marks = [(C::Calm, "Calm (under 50%)", "box"), (C::Warn, "Busy (50 to 85%)", "box"), (C::Bad, "Maxed out (over 85%)", "box"), (C::Pc, "Low to high range", "box"), (C::CatSystem, "RAM in use", "dash"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change", "up"), (C::T3, "Paceline undo", "down")];
+    let marks = [(C::Calm, "Calm (under 50%)", "box"), (C::Warn, "Busy (50 to 85%)", "box"), (C::Bad, "Maxed out (over 85%)", "box"), (C::Pc, "Low to high range", "box"), (C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change", "up"), (C::T3, "Paceline undo", "down")];
     let mut v = vec![
         text(reading(a), MD, C::T1).strong().live().m(0.0, -SP1, 0.0, SP3),
         wrap(SP1, SP1, pills).bot(SP2),

@@ -2,7 +2,7 @@
 # defects in the same screenshot. Renders ui/fixtures/ram-close/status-ram-close.json (CPU and RAM 2 points apart at the
 # end, the first 40 samples with no RAM reading; its procs.json has programs under 0.1 cores) with PACELINE_RENDER_TEXT=1
 # (every text with its box, CUT when clipped; the chart's end labels; the two columns' boxes) and reads the dumps.
-# row 1: the Live chart names both values now, "CPU <n>% now" and "RAM <n>% now" at the fixture's last values, and
+# row 1: the Live chart names both values now, "CPU <n>%" and "RAM <n>%" at the fixture's last values, and
 #        the two labels neither touch (OVERLAP) nor leave the chart (CUT), light and dark, wide and narrow.
 # row 2: the memory block: "What uses the memory now" once, the RAM reading once on the page (moved, not shown twice),
 #        the bar's rest of what is in use as its own part ("Other in use") and "Free and standby".
@@ -52,8 +52,8 @@ foreach ($v in 'light-1040', 'dark-1040', 'light-420', 'dark-420') {
     $f = Join-Path $dir "status-ram-close-overview-live6m-$v.png.txt"
     if (-not (Test-Path $f)) { Test-Row $false "row 1 ${v}: no Live render of the close-values fixture"; continue }
     $labs = @(Get-Content $f | Where-Object { $_ -like 'CHART-LABEL*' })
-    $cpu = @($labs | Where-Object { $_ -match "\| CPU $wantCpu% now$" }); $ram = @($labs | Where-Object { $_ -match "\| RAM $wantRam% now$" })
-    Test-Row ($cpu.Count -eq 1 -and $ram.Count -eq 1) "row 1 ${v}: labels 'CPU $wantCpu% now' and 'RAM $wantRam% now' ($($labs.Count) end labels)"
+    $cpu = @($labs | Where-Object { $_ -match "\| CPU $wantCpu%( \d+ .C)?$" }); $ram = @($labs | Where-Object { $_ -match "\| RAM $wantRam%( \d+ .C)?$" })
+    Test-Row ($cpu.Count -eq 1 -and $ram.Count -eq 1) "row 1 ${v}: labels 'CPU $wantCpu%' and 'RAM $wantRam%' ($($labs.Count) end labels)"
     Test-Row (@($labs | Where-Object { $_ -match 'OVERLAP|CUT' }).Count -eq 0 -and $labs.Count -gt 0) "row 1 ${v}: the end labels do not touch and stay inside the chart"
 }
 # rows 2 to 5: every Overview render of the fixture (all ranges)
@@ -134,7 +134,7 @@ foreach ($ends in @(@(1, 99), @(99, 1))) {
         $f = Join-Path $xr "status-ram-close-overview-live6m-$v.png.txt"
         if ($xp.ExitCode -ne 0 -or -not (Test-Path $f)) { Test-Row $false "row 11 CPU $($ends[0]) RAM $($ends[1]) ${v}: no render"; continue }
         $labs = @(Get-Content $f | Where-Object { $_ -like 'CHART-LABEL*' })
-        Test-Row ($labs.Count -eq 2 -and @($labs | Where-Object { $_ -match 'OVERLAP|CUT' }).Count -eq 0 -and @($labs | Where-Object { $_ -match "\| CPU $($ends[0])% now$" }).Count -eq 1 -and @($labs | Where-Object { $_ -match "\| RAM $($ends[1])% now$" }).Count -eq 1) "row 11 CPU $($ends[0]) RAM $($ends[1]) ${v}: both end labels inside the chart, not touching"
+        Test-Row ($labs.Count -eq 2 -and @($labs | Where-Object { $_ -match 'OVERLAP|CUT' }).Count -eq 0 -and @($labs | Where-Object { $_ -match "\| CPU $($ends[0])%( \d+ .C)?$" }).Count -eq 1 -and @($labs | Where-Object { $_ -match "\| RAM $($ends[1])%( \d+ .C)?$" }).Count -eq 1) "row 11 CPU $($ends[0]) RAM $($ends[1]) ${v}: both end labels inside the chart, not touching"
     }
 }if ($fail.Count) { "FAIL: $($fail.Count) row(s)"; exit 1 }
 "PASS"; exit 0

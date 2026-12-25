@@ -599,10 +599,11 @@ fn health(a: &App) -> Node {
 
 /// A legend's mark: a box, a dot, a dash, or the up and down marks of the charts.
 pub fn swatch(role: C, word: &str, shape: &'static str) -> Node {
-    let w = if shape == "dash" { 14.0 } else { 12.0 };
+    let w = if matches!(shape, "dash" | "dots") { 14.0 } else { 12.0 };
     row(SP2, vec![draw(12.0, move |c, r, _| match shape {
         "dot" => c.dot(r.x + 6.0, r.y + 6.0, 5.0, role),
         "dash" => c.fill(R::new(r.x, r.y + 4.5, 14.0, 3.0), role),
+        "dots" => (0..3).for_each(|i| c.fill(R::new(r.x + 5.0 * i as f32, r.y + 4.5, 3.0, 3.0), role)),
         "up" => c.area(&[(r.x + 6.0, r.y + 1.0), (r.x + 1.0, r.y + 10.0), (r.x + 11.0, r.y + 10.0)], role, 1.0),
         "down" => c.area(&[(r.x + 1.0, r.y + 1.0), (r.x + 11.0, r.y + 1.0), (r.x + 6.0, r.y + 10.0)], role, 1.0),
         _ => c.round(r, 2.0, role),
@@ -613,8 +614,9 @@ fn legend() -> Node {
         ("Parts and plugins", vec![(C::Acc, "Acting: changes how apps run", "dot"), (C::Pc, "Watching only: logs, changes nothing", "dot"), (C::Warn, "Not running or not responding", "dot"), (C::Ctrl, "Off", "dot")]),
         ("Lists", vec![(C::Warn, "Needs your action (!)", "dot"), (C::Pc, "Needs your attention (i)", "dot"), (C::Acc, "Fine (check mark)", "dot")]),
         ("How busy", vec![(C::Calm, "Calm: under 50%", "box"), (C::Warn, "Busy: 50 to 85%", "box"), (C::Bad, "Maxed out: over 85%", "box")]),
+        ("Temperatures", vec![(C::Cool, "Cool: under 50 °C", "box"), (C::Warn, "Warm: 50 to 85 °C", "box"), (C::Bad, "Hot: 85 °C or more", "box")]),
         ("Kinds of process", CATS.iter().map(|c| (c.1, c.2, "box")).collect()),
-        ("On the timelines", vec![(C::CatGames, "Game running", "box"), (C::Acc, "Paceline change (done)", "up"), (C::T3, "Paceline undo", "down"), (C::Pc, LOGGED_LONG, "box")]),
+        ("On the timelines", vec![(C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change (done)", "up"), (C::T3, "Paceline undo", "down"), (C::Pc, LOGGED_LONG, "box")]),
     ];
     card("What the colours mean", vec![tiles(280.0, SP4, groups.into_iter().map(|(h, l)| {
         let mut v = vec![text(h, SM, C::T2).strong().bot(SP2)];

@@ -39,8 +39,14 @@ pub mod fans {
         }
         let o = crate::util::hidden("reg.exe").args(["query", crate::startup::RUN_KEY, "/v", "FanCurveApp"]).output().ok()?;
         let out = String::from_utf8_lossy(&o.stdout).to_string();
-        let from_run = out.lines().find_map(|l| l.trim_start().strip_prefix("FanCurveApp").map(|r| r.trim_start().trim_start_matches("REG_SZ").trim().to_string())).and_then(|v| dir_of_command(&v));
+        let from_run = out.lines().find_map(|l| l.trim_start().strip_prefix("FanCurveApp").map(|r| r.trim_start().trim_start_matches("REG_SZ").trim().to_string())).and_then(|v| dir_of_command(&v)).map(home);
         from_run.or_else(|| crate::util::fixed_drives().into_iter().flat_map(|d| ["Program Files (x86)", "Program Files"].map(|f| d.join(f).join("auto-fan-curve"))).find(|p| p.exists()))
+    }
+
+    /// The Rust fan app sits in a folder of its own (`rust`) inside the one with the settings and status files.
+    pub fn home(dir: PathBuf) -> PathBuf {
+        let up = dir.parent().filter(|p| !dir.join("fan-curve.json").exists() && p.join("fan-curve.json").exists()).map(Path::to_path_buf);
+        up.unwrap_or(dir)
     }
 
     /// `"<dir>\FanCurveApp.exe" --tray` -> `<dir>`.
@@ -63,12 +69,12 @@ pub mod fans {
     /// temps.cpu / temps.gpu (C), fans.speeds (header name -> rpm, headers in use), fans.profile,
     /// fans.warnings (the fan app's own health messages), fans.app_running (status file fresh).
     /// Temps come from fan-live.json when present, else fan-status.json, else the newest
-    /// thermal-log.csv row.
+    /// thermal-log.csv row; a status file that is not fresh gives none (read() leaves out the other two when old).
     pub fn signals(status: Option<&str>, auto: Option<&str>, live: Option<&str>, csv: Option<&str>, status_fresh: bool) -> Value {
         let parse = |s: Option<&str>| s.and_then(|x| serde_json::from_str::<Value>(crate::util::strip_bom(x)).ok());
         let (st, au, lv) = (parse(status), parse(auto), parse(live));
-        let mut cpu = lv.as_ref().and_then(|d| temp_of(d, "cpu")).or_else(|| st.as_ref().and_then(|d| temp_of(d, "cpu")));
-        let mut gpu = lv.as_ref().and_then(|d| temp_of(d, "gpu")).or_else(|| st.as_ref().and_then(|d| temp_of(d, "gpu")));
+        let mut cpu = lv.as_ref().and_then(|d| temp_of(d, "cpu")).or_else(|| st.as_ref().filter(|_| status_fresh).and_then(|d| temp_of(d, "cpu")));
+        let mut gpu = lv.as_ref().and_then(|d| temp_of(d, "gpu")).or_else(|| st.as_ref().filter(|_| status_fresh).and_then(|d| temp_of(d, "gpu")));
         if cpu.is_none() || gpu.is_none() {
             if let Some((h, row)) = csv.map(crate::util::strip_bom).and_then(|c| Some((c.lines().next()?, c.lines().rev().find(|l| !l.trim().is_empty())?))) {
                 let cols: Vec<&str> = h.split(',').collect();
@@ -100,7 +106,7 @@ pub mod fans {
     }
 
     /// Who sets the fan speed: `{"by":"app","rpm":N}` when the fan app wrote a target in its
-    /// log's last line (fresh: written in the last 2 minutes) or pinned one in fan-control.json,
+    /// log's last line (fresh: it or the csv written in the last 2 minutes) or pinned one in fan-control.json,
     /// `{"by":"firmware"}` when it wrote none (the PC's firmware then runs the fan), null when
     /// there is no fan app log at all. Log lines look like
     /// `... avg=46.3 -> 2200 rpm | ...` or `... target=2300 unchanged | ...`.
@@ -127,9 +133,12 @@ pub mod fans {
     /// Reads the files of `dir` now. Never writes there.
     pub fn read(dir: &Path) -> Value {
         let rd = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
-        let fresh = std::fs::metadata(dir.join("fan-status.json")).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).map(|e| e.as_secs() < 120).unwrap_or(false);
+        // each file by its own age: they keep the last values after the app stopped, and the log can be quiet for
+        // minutes while the app runs (it gets a line only when something changes, the csv one every few seconds)
+        let new = |n: &str| std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).is_ok_and(|m| m.elapsed().map_or(true, |e| e.as_secs() < 120));
+        let (fresh, csv_fresh) = (new("fan-status.json"), new("thermal-log.csv"));
         // the csv grows to MBs: only its header and its last 4 KB
-        let csv = std::fs::File::open(dir.join("thermal-log.csv")).ok().and_then(|mut f| {
+        let csv = std::fs::File::open(dir.join("thermal-log.csv")).ok().filter(|_| csv_fresh).and_then(|mut f| {
             use std::io::{Read, Seek, SeekFrom};
             let mut head = String::new();
             let mut first = [0u8; 256];
@@ -142,10 +151,10 @@ pub mod fans {
             let last = tail.lines().rev().find(|l| !l.trim().is_empty())?.to_string();
             Some(format!("{head}\n{last}"))
         });
-        let mut s = signals(rd("fan-status.json").as_deref(), rd("fan-auto.json").as_deref(), rd("fan-live.json").as_deref(), csv.as_deref(), fresh);
+        let mut s = signals(rd("fan-status.json").as_deref(), rd("fan-auto.json").as_deref(), rd("fan-live.json").filter(|_| new("fan-live.json")).as_deref(), csv.as_deref(), fresh);
         // the log grows too: its last 8 KB
         let log = dir.join("fan-curve.log");
-        let log_fresh = std::fs::metadata(&log).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).map(|e| e.as_secs() < 120).unwrap_or(false);
+        let log_fresh = new("fan-curve.log");
         let tail = std::fs::File::open(&log).ok().and_then(|mut f| {
             use std::io::{Read, Seek, SeekFrom};
             let len = f.metadata().ok()?.len();
@@ -154,9 +163,9 @@ pub mod fans {
             f.read_to_end(&mut b).ok()?;
             Some(String::from_utf8_lossy(&b).into_owned())
         });
-        s["fans.control"] = control(tail.as_deref(), log_fresh, rd("fan-control.json").as_deref());
-        // a fan app that writes only its log (no fan-status.json, as on a laptop) is running too
-        if log_fresh {
+        s["fans.control"] = control(tail.as_deref(), log_fresh || csv_fresh, rd("fan-control.json").as_deref());
+        // a fan app that writes only its logs (no fan-status.json, as on a laptop) is running too
+        if log_fresh || csv_fresh {
             s["fans.app_running"] = json!(true);
         }
         s
@@ -276,6 +285,38 @@ mod tests {
         assert!(s["temps.cpu"].is_null() && s["fans.warnings"].as_array().unwrap().is_empty());
     }
     #[test]
+    fn fans_temperatures_come_only_from_files_written_lately() {
+        let d = std::env::temp_dir().join(format!("paceline-fans-age-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let put = |n: &str, t: &str, age: u64| {
+            std::fs::write(d.join(n), t).unwrap();
+            let f = std::fs::File::options().write(true).open(d.join(n)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        };
+        let see = || {
+            let s = fans::read(&d);
+            (s["temps.cpu"].as_f64(), s["temps.gpu"].as_f64(), s["fans.app_running"] == true)
+        };
+        assert_eq!(see(), (None, None, false), "no fan app");
+        // a laptop: only the two logs, and the fan's target has not changed for 5 minutes
+        put("fan-curve.log", "2026-12-21 16:05:04 cpu=95 -> 5000 rpm | final=5000\n", 300);
+        put("thermal-log.csv", CSV, 5);
+        assert_eq!(see(), (Some(79.0), Some(42.6), true), "a quiet log is not a stopped app");
+        assert_eq!(fans::read(&d)["fans.control"], json!({"by": "app", "rpm": 5000}), "its last target still stands");
+        put("thermal-log.csv", CSV, 300);
+        assert_eq!(see(), (None, None, false), "stopped");
+        // a log that goes on beside an old csv gives no old temperature
+        put("fan-curve.log", "x\n", 5);
+        assert_eq!(see(), (None, None, true));
+        // a desktop
+        put("fan-status.json", STATUS, 5);
+        assert_eq!(see(), (Some(82.8), Some(42.8), true));
+        put("fan-status.json", STATUS, 300);
+        put("fan-live.json", STATUS, 300);
+        assert_eq!(see(), (None, None, true));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
     fn fans_control_says_when_the_firmware_runs_the_fan() {
         let log = "2026-12-21 16:05:01 cpu=43 gpu=44 avg=44.0 target=2300 unchanged | curve=2200 final=2300\n\
                    2026-12-21 16:05:04 cpu=53 gpu=44 avg=46.3 -> 2200 rpm | curve=2200 final=2200 profile=Balanced\n\
@@ -291,6 +332,14 @@ mod tests {
     fn fans_dir_comes_from_the_fan_apps_run_value() {
         assert_eq!(fans::dir_of_command(r#""C:\Program Files (x86)\auto-fan-curve\FanCurveApp.exe" --tray"#), Some(PathBuf::from(r"C:\Program Files (x86)\auto-fan-curve")));
         assert_eq!(fans::dir_of_command(r"D:\Apps\FanCurveApp.exe --tray"), Some(PathBuf::from(r"D:\Apps")));
+        // the Rust app's folder has no settings file, the one above has
+        let d = std::env::temp_dir().join(format!("paceline-fans-home-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("rust")).unwrap();
+        assert_eq!(fans::home(d.join("rust")), d.join("rust"), "none there either: as it is");
+        std::fs::write(d.join("fan-curve.json"), "{}").unwrap();
+        assert_eq!(fans::home(d.join("rust")), d);
+        assert_eq!(fans::home(d.clone()), d);
+        std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]
     fn recbox_records_while_it_writes_to_disk() {

@@ -1385,7 +1385,9 @@ mod win {
                 // before anything is held or raised
                 .filter(|p| exe_of.get(p).is_some_and(|x| crate::plugins::recbox::NAMES.iter().any(|n| n.eq_ignore_ascii_case(x))))
                 .filter(|p| live::exe_path(*p).is_some_and(|path| crate::plugins::recbox::is_recbox(&path)));
-            let temp_cpu = crate::bus::fresh(&bus_all, "temps.cpu", 30.0).and_then(|v| v.as_f64());
+            // the fan app's temperatures (the Fans plugin sends none from files older than 2 minutes)
+            let temp = |k: &str| crate::bus::fresh(&bus_all, k, 30.0).and_then(|v| v.as_f64());
+            let (temp_cpu, temp_gpu) = (temp("temps.cpu"), temp("temps.gpu"));
             // the anti-cheat guard (safety::AcGuard), one predicate for
             // the target check and the actuator's write open. Services are read every 30 s
             // (query-status rights only). While one is installed a new process waits
@@ -2293,6 +2295,8 @@ mod win {
                         "paused": jobs::paused(enf.open()), "low_priority": lows.len(), "governor2_runs": g2.running, "disk_ms": disk_now.map(|d| (d.ms * 10.0).round() / 10.0), "disk_queue": disk_now.map(|d| d.queue), "free_ram_mb": free_now.map(|f| f.round())},
                     // whose engine this is: the app tells its own from one of another folder on the same port
                     "root": root.to_string_lossy(), "pid": std::process::id()});
+                // (one more key inside is over the macro's recursion limit)
+                v.status["temp_gpu"] = json!(temp_gpu);
                 v.status["pressure_warning"] = json!(pressure_warning);
                 v.recent = recent.iter().cloned().collect();
                 v.push_history(json!({"ts": now, "cpu": total, "self": last_meter["cpu_pct_1m"], "ram": last_meter["ram_mb"], "mem": ram_pct, "gpu": gpu_pct.round(), "game": !games.is_empty(), "awake": crate::util::awake_secs()}));

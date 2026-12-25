@@ -13,6 +13,10 @@ pub fn load_role(p: f64) -> C {
 pub fn load_word(p: f64) -> &'static str {
     if p > MAXED { "maxed out" } else if p >= BUSY { "busy" } else { "calm" }
 }
+/// A CPU's or graphics card's temperature: cool, warm from 50, hot from 85 degrees.
+pub fn temp_role(t: f64) -> C {
+    if t >= MAXED { C::Bad } else if t >= BUSY { C::Warn } else { C::Cool }
+}
 /// One colour and one word per kind of process: (key, colour, word, what it is).
 pub const CATS: [(&str, C, &str, &str); 6] = [
     ("system", C::CatSystem, "Windows", "Windows and its services"),
@@ -215,8 +219,8 @@ pub fn key(role: C, word: &str) -> Node {
 }
 
 /// The load over a range: calm, busy and maxed-out zones, game time, the lowest to highest sample of each step as a shade
-/// with the average as the line (broken where there are no samples, each gap with its reason), RAM dashed, Paceline's
-/// changes and undos under the axis, and the readings of this moment named at the right end.
+/// with the average as the line (broken where there are no samples, each gap with its reason), RAM dashed, GPU dotted,
+/// Paceline's changes and undos under the axis, and the readings of this moment (with the temperatures) at the right end.
 #[derive(Clone, Default)]
 pub struct Range {
     pub steps: Vec<Step>,
@@ -229,12 +233,29 @@ pub struct Range {
     pub undos: Vec<f64>,
     /// CPU, RAM and graphics now, from the engine's status: never a stored step, which reaches the disk a minute late
     pub now: [Option<f64>; 3],
+    /// CPU and graphics card temperature now, from the fan app; none = not said
+    pub temps: [Option<f64>; 2],
     /// samples older than the range are there: a gap at its start is "Paceline was not running"
     pub older: bool,
     pub empty: String,
 }
 const RANGE_H: f32 = 230.0;
-const RANGE_R: f32 = 96.0;
+/// room for "GPU 100% 100 °C"
+const RANGE_R: f32 = 116.0;
+/// One reading at the right end: its words, its temperature, its dot, and the y of its value and of its box.
+#[derive(Clone, Debug)]
+pub struct End {
+    pub words: String,
+    pub temp: Option<(String, C)>,
+    pub role: C,
+    pub y: f32,
+    pub top: f32,
+}
+impl End {
+    pub fn all(&self) -> String {
+        self.temp.as_ref().map_or(self.words.clone(), |t| format!("{} {}", self.words, t.0))
+    }
+}
 impl Range {
     fn gap_secs(&self) -> f64 {
         if self.live { 15.0 } else { self.step * 1.5 }
@@ -287,24 +308,30 @@ impl Range {
             format!(" {} {}: {w}.", if no.len() == 1 { "Gap" } else { "Gaps" }, no.join(", "))
         }).collect()
     }
-    /// The end labels: (words, dot, y of its value, y of its box). Never on each other, never out of the plot.
-    pub fn ends(&self) -> Vec<(String, C, f32, f32)> {
+    /// The end labels. Never on each other, never out of the plot.
+    pub fn ends(&self) -> Vec<End> {
         const H: f32 = 16.0;
         let y = |v: f64| 8.0 + (1.0 - (v.clamp(0.0, 100.0) / 100.0) as f32) * (self.plot() - 8.0);
-        let word = |n: &str, v: f64| format!("{n} {v:.0}% now");
-        let mut e: Vec<(String, C, f32, f32)> = [("CPU", self.now[0]), ("RAM", self.now[1]), ("GPU", self.now[2])].into_iter().filter_map(|(n, v)| v.map(|v| (word(n, v), match n { "CPU" => load_role(v), "RAM" => C::CatSystem, _ => C::T2 }, y(v), 0.0))).collect();
+        let mut e: Vec<End> = [("CPU", self.now[0], self.temps[0]), ("RAM", self.now[1], None), ("GPU", self.now[2], self.temps[1])]
+            .into_iter()
+            .filter_map(|(n, v, t)| {
+                let v = v?;
+                let role = match n { "CPU" => load_role(v), "RAM" => C::CatSystem, _ => C::Gpu };
+                Some(End { words: format!("{n} {v:.0}%"), temp: t.map(|t| (format!("{t:.0} °C"), temp_role(t.round()))), role, y: y(v), top: 0.0 })
+            })
+            .collect();
         if e.is_empty() {
-            return vec![("no live reading".into(), C::S1, 16.0, 8.0)];
+            return vec![End { words: "no live reading".into(), temp: None, role: C::S1, y: 16.0, top: 8.0 }];
         }
-        e.sort_by(|a, b| a.2.total_cmp(&b.2));
+        e.sort_by(|a, b| a.y.total_cmp(&b.y));
         // from the highest value down, each beside its dot, or 2 px under the one above when they would touch; what then runs
         // out at the bottom moves the ones above it up
         for i in 0..e.len() {
-            e[i].3 = (e[i].2 - H / 2.0).max(if i == 0 { 0.0 } else { e[i - 1].3 + H + 2.0 });
+            e[i].top = (e[i].y - H / 2.0).max(if i == 0 { 0.0 } else { e[i - 1].top + H + 2.0 });
         }
         for i in (0..e.len()).rev() {
-            let floor = if i + 1 == e.len() { self.plot() } else { e[i + 1].3 - 2.0 };
-            e[i].3 = e[i].3.min(floor - H);
+            let floor = if i + 1 == e.len() { self.plot() } else { e[i + 1].top - 2.0 };
+            e[i].top = e[i].top.min(floor - H);
         }
         e
     }
@@ -343,9 +370,9 @@ impl Range {
     }
     /// The end labels and the gaps' labels as they are drawn: OVERLAP, CUT and OUTSIDE name a fault.
     fn tell(&self, g: &Gfx, r: R) -> String {
-        let e: Vec<(String, R)> = self.ends().into_iter().map(|(w, _, _, top)| {
-            let s = measure(g, &w, XS, true);
-            (w, R::new(r.right() - RANGE_R + GAP, r.y + top, s.0, s.1))
+        let e: Vec<(String, R)> = self.ends().into_iter().map(|e| {
+            let s = measure(g, &e.all(), XS, true);
+            (e.all(), R::new(r.right() - RANGE_R + GAP, r.y + e.top, s.0, s.1))
         }).collect();
         let mut o = String::new();
         for (i, (w, b)) in e.iter().enumerate() {
@@ -416,6 +443,9 @@ impl Range {
                         c.area(&run.iter().map(|s| (x(mid(s)), y(s.max))).chain(run.iter().rev().map(|s| (x(mid(s)), y(s.min)))).collect::<Vec<_>>(), C::Pc, 0.28);
                     }
                 }
+                for gpu in run.chunk_by(|a, b| a.gpu.is_some() == b.gpu.is_some()).filter(|v| v.len() > 1 && v[0].gpu.is_some()) {
+                    dashes(&gpu.iter().map(|s| (x(mid(s)), y(s.gpu.unwrap()))).collect::<Vec<_>>(), 2.0, 2.0).iter().for_each(|d| c.poly(d, C::Gpu, 1.75));
+                }
                 if run.len() == 1 {
                     c.dot(x(mid(&run[0])), y(run[0].avg), 2.0, C::T1);
                 } else {
@@ -432,12 +462,16 @@ impl Range {
             c.layout(&l, b.x + pad, b.y + 1.0, C::T2);
         }
         // the readings now
-        for (w, role, vy, top) in self.ends() {
-            if role != C::S1 {
-                c.dot(x1, r.y + vy, 4.5, C::S1);
-                c.dot(x1, r.y + vy, 3.5, role);
+        for e in self.ends() {
+            if e.role != C::S1 {
+                c.dot(x1, r.y + e.y, 4.5, C::S1);
+                c.dot(x1, r.y + e.y, 3.5, e.role);
             }
-            c.text(&w, x1 + GAP, r.y + top, XS, if matches!(role, C::Warn | C::Bad) { role } else if role == C::S1 { C::T2 } else { C::T1 }, true);
+            c.text(&e.words, x1 + GAP, r.y + e.top, XS, if matches!(e.role, C::Warn | C::Bad) { e.role } else if e.role == C::S1 { C::T2 } else { C::T1 }, true);
+            if let Some((t, role)) = &e.temp {
+                let all = measure(c.g, &e.all(), XS, true).0;
+                c.text(t, x1 + GAP + all - measure(c.g, t, XS, true).0, r.y + e.top, XS, *role, true);
+            }
         }
         // Paceline's changes (up) and undos (down) under the axis
         let my = pb + 3.0;
@@ -519,15 +553,24 @@ mod tests {
     #[test]
     fn the_end_labels_never_touch_or_leave_the_plot() {
         for now in [[100.0, 100.0, 100.0], [0.0, 0.0, 0.0], [50.0, 51.0, 52.0], [3.0, 90.0, 4.0], [85.4, 85.6, 7.0]] {
-            let e = Range { now: now.map(Some), ..Default::default() }.ends();
+            let e = Range { now: now.map(Some), temps: [Some(70.4), Some(100.0)], ..Default::default() }.ends();
             assert_eq!(e.len(), 3);
             for w in e.windows(2) {
-                assert!(w[1].3 - w[0].3 >= 18.0 - 0.01, "{now:?} {e:?}");
+                assert!(w[1].top - w[0].top >= 18.0 - 0.01, "{now:?} {e:?}");
             }
-            assert!(e[0].3 >= 0.0 && e[2].3 + 16.0 <= 196.0, "{now:?} {e:?}");
+            assert!(e[0].top >= 0.0 && e[2].top + 16.0 <= 196.0, "{now:?} {e:?}");
         }
-        assert_eq!(Range::default().ends()[0].0, "no live reading");
-        assert_eq!(Range { now: [Some(12.4), None, None], ..Default::default() }.ends()[0].0, "CPU 12% now");
+        assert_eq!(Range::default().ends()[0].words, "no live reading");
+        assert_eq!(Range { now: [Some(12.4), None, None], ..Default::default() }.ends()[0].all(), "CPU 12%", "no fan app: no temperature");
+        let e = Range { now: [Some(12.4), Some(60.0), Some(0.0)], temps: [Some(70.4), Some(40.6)], ..Default::default() }.ends();
+        assert_eq!(e.iter().map(End::all).collect::<Vec<_>>(), ["RAM 60%", "CPU 12% 70 °C", "GPU 0% 41 °C"]);
+        let hot = Range { now: [Some(1.0), None, None], temps: [Some(84.6), None], ..Default::default() }.ends();
+        assert_eq!(hot[0].temp, Some(("85 °C".into(), C::Bad)), "the colour goes by the number shown");
+        assert_eq!([49.9, 50.0, 84.9, 85.0].map(temp_role), [C::Cool, C::Warn, C::Warn, C::Bad]);
+        for dark in [false, true] {
+            assert!([C::Cool, C::Warn, C::Bad].iter().all(|r| contrast(r.rgb(dark), C::S1.rgb(dark)) >= 4.5), "the temperature reads as text");
+            assert!(contrast(C::Gpu.rgb(dark), C::S1.rgb(dark)) >= 3.0);
+        }
     }
     #[test]
     fn a_gap_says_why() {

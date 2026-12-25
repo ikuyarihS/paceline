@@ -78,7 +78,7 @@ foreach ($v in 'light-1040', 'light-420') {
     $bmp = [Drawing.Bitmap]::FromFile((Join-Path $dir "status-ram-close-overview-live6m-$v.png"))
     foreach ($n in 'CPU 67', 'RAM 30') {
         # the end label is level with its line; the plot starts 34 px (Tokens.ChartPadL) into the chart, left of it is only the card
-        $y = 0; if ((@($L -match "^CHART-LABEL.*\| $n% now$") + '')[0] -match ' \d+,(\d+) w\d+ h(\d+)') { $y = [int]$Matches[1] + [int][math]::Floor([int]$Matches[2] / 2) }
+        $y = 0; if ((@($L -match "^CHART-LABEL.*\| $n%( \d+ .C)?$") + '')[0] -match ' \d+,(\d+) w\d+ h(\d+)') { $y = [int]$Matches[1] + [int][math]::Floor([int]$Matches[2] / 2) }
         $bg = $bmp.GetPixel($left - 8, $y).ToArgb(); $hit = 0
         if ($y -gt 0) { foreach ($x in $left..($left + 30)) { foreach ($yy in ($y - 2)..($y + 2)) { if ($bmp.GetPixel($x, $yy).ToArgb() -ne $bg) { $hit++ } } } }
         Test-Row ($left -gt 0 -and $y -gt 0 -and $hit -eq 0) "row 5 ${v}: the $($n.Substring(0, 3)) line ends at the plot's left edge ($hit pixels past it)"

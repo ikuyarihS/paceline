@@ -29,7 +29,7 @@ pub const TWO_COL_MIN: f32 = 760.0;
 /// The colour roles (scripts/palette.json, DESIGN.md Tokens).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[rustfmt::skip]
-pub enum C { Bg, S1, S2, S3, Line, Ctrl, T1, T2, T3, Acc, OnAcc, Watch, Warn, Bad, Pc, Calm, CatSystem, CatSecurity, CatJobs, CatGames }
+pub enum C { Bg, S1, S2, S3, Line, Ctrl, T1, T2, T3, Acc, OnAcc, Watch, Warn, Bad, Pc, Calm, Cool, Gpu, CatSystem, CatSecurity, CatJobs, CatGames }
 impl C {
     #[rustfmt::skip]
     pub fn rgb(self, dark: bool) -> u32 {
@@ -38,6 +38,8 @@ impl C {
             C::Line => (0xd6dce0, 0x2c3339), C::Ctrl => (0x8a959e, 0x5f6b75), C::T1 => (0x13181c, 0xe8ebee), C::T2 => (0x4a5560, 0xa7b0b9),
             C::T3 => (0x5f6a74, 0x8a949e), C::Acc => (0x0a6f6a, 0x3fb8c8), C::OnAcc => (0xffffff, 0x062a30), C::Watch => (0x2f3a46, 0xd0d8e8),
             C::Warn => (0x7a5200, 0xf0b84a), C::Bad => (0xc2185b, 0xf56b6b), C::Pc => (0x6b7883, 0x8f9daa), C::Calm => (0x739a75, 0xc0dfbb),
+            // calm as words, and the graphics card's line
+            C::Cool => (0x3f7a44, 0xc0dfbb), C::Gpu => (0xa33a93, 0xe39bd6),
             C::CatSystem => (0x5886cd, 0x4287c6), C::CatSecurity => (0xb3781b, 0xd29559), C::CatJobs => (0x6e3015, 0xb05424), C::CatGames => (0x572b83, 0xbebde8),
         };
         if dark { d } else { l }

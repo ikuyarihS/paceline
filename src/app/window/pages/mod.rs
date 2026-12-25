@@ -5,6 +5,7 @@ mod overview;
 pub mod plugins;
 pub mod rules;
 mod settings;
+pub use settings::read_limits;
 
 use super::fmt::*;
 use super::ui::*;

@@ -8,6 +8,7 @@
   "paused_by_learner": false,
   "standby_min_mb": 1024,
   "standby_mb": 5210,
+  "used_mb": 23624,
   "helper_status": {
     "manual": 2,
     "auto": 35,

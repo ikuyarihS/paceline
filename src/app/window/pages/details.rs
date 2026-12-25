@@ -90,7 +90,7 @@ fn series(h: &Value, k: &str) -> Vec<(f64, f64)> {
 fn meter(label: &str, v: f64, max: f64, budget: f64, unit: &str, shown: String, bs: &str) -> Node {
     let name = format!("{label} {shown}{unit}, budget {bs}{unit}{}", if v > budget { ", over budget" } else { "" });
     col(vec![
-        row(SP2, vec![text(label, SM, C::T2).one().star(), runs(vec![Run { text: format!("{shown}{unit}"), strong: true, role: Some(C::T1) }, Run { text: format!(" of {bs}{unit} budget"), strong: false, role: None }], SM, C::T2).one().tab()]),
+        row(SP2, vec![text(label, SM, C::T2).one().star(), runs(vec![Run { text: format!("{shown}{unit}"), strong: true, role: Some(budget_ink(v, budget)) }, Run { text: format!(" of {bs}{unit} budget"), strong: false, role: None }], SM, C::T2).one().tab()]),
         budget_bar(v, max, budget, name).top(SP1),
     ]).bot(SP3)
 }

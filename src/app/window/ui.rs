@@ -409,7 +409,35 @@ pub fn two(ratio: f32, a: Node, b: Node) -> Node {
 pub fn text(s: impl Into<String>, size: f32, role: C) -> Node {
     runs(vec![Run { text: s.into(), strong: false, role: None }], size, role)
 }
+/// Words in a colour of their own inside a text: text(format!("RAM {}", ink(C::Bad, "91%")), ..). Names and tips drop it.
+pub fn ink(role: C, t: impl std::fmt::Display) -> String {
+    let k = match role { C::Cool => 'c', C::Warn => 'w', C::Bad => 'b', _ => return t.to_string() };
+    format!("\u{2}{k}{t}\u{3}")
+}
+fn inked(r: Run) -> Vec<Run> {
+    if !r.text.contains('\u{2}') {
+        return vec![r];
+    }
+    let mut v = Vec::new();
+    for (i, p) in r.text.split('\u{2}').enumerate() {
+        let (role, on, rest) = match p.split_once('\u{3}').filter(|_| i > 0) {
+            Some((on, rest)) => (match on.chars().next() { Some('c') => C::Cool, Some('w') => C::Warn, _ => C::Bad }, on.get(1..).unwrap_or(""), rest),
+            None => (C::T1, "", p),
+        };
+        v.extend([(on, Some(role)), (rest, r.role)].into_iter().filter(|x| !x.0.is_empty()).map(|(t, role)| Run { text: t.into(), strong: r.strong, role }));
+    }
+    v
+}
+/// The runs of a text with inked words.
+pub fn pieces(t: &str) -> Vec<Run> {
+    inked(Run { text: t.into(), strong: false, role: None })
+}
+/// The same text without its colours: for names, tips and screen readers.
+pub fn plain(t: String) -> String {
+    if t.contains('\u{2}') { pieces(&t).into_iter().map(|r| r.text).collect() } else { t }
+}
 pub fn runs(runs: Vec<Run>, size: f32, role: C) -> Node {
+    let runs = runs.into_iter().flat_map(inked).collect();
     node(K::Text { runs, font: Font { size, role, strong: false, wrap: true, al: Al::Left, tab: false }, lay: None, asked: -1.0 }, vec![])
 }
 /// "**Bold** rest", as the notes under a panel are.
@@ -522,11 +550,11 @@ impl Node {
         self
     }
     pub fn name(mut self, n: impl Into<String>) -> Node {
-        self.name = n.into();
+        self.name = plain(n.into());
         self
     }
     pub fn tip(mut self, t: impl Into<String>) -> Node {
-        self.tip = t.into();
+        self.tip = plain(t.into());
         self
     }
     pub fn click(mut self, act: impl Fn(&mut super::App) + 'static) -> Node {

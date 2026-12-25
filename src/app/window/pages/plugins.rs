@@ -11,8 +11,8 @@ pub fn signal(name: &str, v: &Value) -> Option<(String, String)> {
     let is = |y: &str, n: &str| v.as_bool().map_or("-".into(), |b| if b { y.to_string() } else { n.to_string() });
     let known = |t: String| if v.is_null() { "Not known".into() } else { t };
     let (k, t) = match name {
-        "temps.cpu" => ("CPU temperature", known(format!("{} C", n0()))),
-        "temps.gpu" => ("GPU temperature", known(format!("{} C", n0()))),
+        "temps.cpu" => ("CPU temperature", known(num(v).map_or("-".into(), |t| ink(charts::temp_role(t), format!("{t:.0} °C"))))),
+        "temps.gpu" => ("GPU temperature", known(num(v).map_or("-".into(), |t| ink(charts::temp_role(t), format!("{t:.0} °C"))))),
         "fans.profile" => ("Fan profile", or(v, "Not known").into()),
         "fans.speeds" => ("Fan speeds", v.as_object().filter(|o| !o.is_empty()).map_or("None reported".into(), |o| o.iter().map(|(k, x)| format!("{k} {} rpm", num(x).map_or("-".into(), |r| format!("{r:.0}")))).collect::<Vec<_>>().join(", "))),
         "fans.warnings" => {
@@ -26,7 +26,7 @@ pub fn signal(name: &str, v: &Value) -> Option<(String, String)> {
         "fans.app_running" => ("Fan app", is("Running", "Not seen in the last 2 minutes")),
         "fans.control" => ("Fan speed set by", fan_control(v).unwrap_or("Not known".into())),
         "game.active" => ("Game in front", or(v, "None").into()),
-        "load" => ("PC load", format!("{}%", n0())),
+        "load" => ("PC load", num(v).map_or("-%".into(), charts::load_pct)),
         "recording.active" => ("Recording", is("Yes", "No")),
         "recording.write_kbps" => ("Writing to disk", if v.is_null() { "-".into() } else { format!("{} KB/s", n0()) }),
         "recbox.running" => ("RecBox", is("Running", "Not running")),
@@ -71,7 +71,7 @@ pub fn page(a: &App) -> Node {
             sees.push(text(if on { "Nothing yet." } else { "Nothing: it is off." }, SM, C::T2));
         }
         let me = &bus["plugins"][p.name.as_str()];
-        let cost = if up { format!("Costs {}% CPU and {} MB of memory.", num(&me["cpu_pct"]).map_or("-".into(), |x| format!("{x:.2}")), num(&me["ram_mb"]).map_or("-".into(), |x| format!("{x:.0}"))) } else { "Costs nothing while it is not running.".into() };
+        let cost = if up { format!("Costs {} CPU and {} of memory.", num(&me["cpu_pct"]).map_or("-".into(), |x| ink(charts::budget_ink(x, overview::BUDGET_CPU), format!("{x:.2}%"))), num(&me["ram_mb"]).map_or("-".into(), |x| ink(charts::budget_ink(x, overview::BUDGET_RAM), format!("{x:.0} MB")))) } else { "Costs nothing while it is not running.".into() };
         let (q, key) = (p.clone(), format!("plug-{}", p.name));
         v.push(plugin_card(&p.title, tag, ctl(Look::Switch, &key.clone(), &p.title, move |a| set_plugin(a, &key, q.clone(), !on)).on(on).off(a.busy(&format!("plug-{}", p.name))), vec![], &p.description, sees, cost, &format!("{}.", p.changes), &format!("{}.", p.undo), vec![]));
     }
@@ -216,7 +216,7 @@ fn memory_card(a: &App) -> Node {
             sees.push(row2("Standby list", mb(x)));
         }
         if let Some(x) = num(&m["free_mb"]) {
-            sees.push(row2("Free memory", num(&m["total_mb"]).filter(|t| *t > 0.0).map_or(mb(x), |t| format!("{} of {}", mb(x), mb(t)))));
+            sees.push(row2("Free memory", num(&m["total_mb"]).filter(|t| *t > 0.0).map_or(mb(x), |t| format!("{} of {}", ink(num(&m["used_mb"]).map_or(C::T1, |u| charts::ram_ink(u / t * 100.0)), mb(x)), mb(t)))));
         }
         if helper {
             let man = f(&h["manual"]) as usize;
@@ -244,7 +244,7 @@ fn memory_card(a: &App) -> Node {
     if sees.is_empty() {
         sees.push(text(if off { "Nothing: it is off." } else { "Nothing yet." }, SM, C::T2));
     }
-    let cost = if !there || off { String::new() } else { format!("Costs {:.2}% CPU and {:.0} MB of memory. Budget: {:.2}% CPU; it checks less often if it goes over.{}", f(&m["cost_pct"]), if helper { f(&h["ram_mb"]) } else { 0.0 }, num(&m["budget_pct"]).unwrap_or(0.5), if yes(&m["paused_by_learner"]) { " Paused now: Learning is testing this game without it." } else { "" }) };
+    let cost = if !there || off { String::new() } else { format!("Costs {} CPU and {} of memory. Budget: {:.2}% CPU; it checks less often if it goes over.{}", ink(charts::budget_ink(f(&m["cost_pct"]), num(&m["budget_pct"]).unwrap_or(0.5)), format!("{:.2}%", f(&m["cost_pct"]))), { let x = if helper { f(&h["ram_mb"]) } else { 0.0 }; ink(charts::budget_ink(x, overview::BUDGET_RAM), format!("{x:.0} MB")) }, num(&m["budget_pct"]).unwrap_or(0.5), if yes(&m["paused_by_learner"]) { " Paused now: Learning is testing this game without it." } else { "" }) };
     let mut btns = Vec::new();
     // an older helper answers but does not measure what it releases: setting up again installs this version
     if !(helper && !old_helper || old) {

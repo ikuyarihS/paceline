@@ -303,6 +303,10 @@ fn apps_of(l: &[String]) -> String {
     }
     if n.len() <= 2 { n.join(" and ") } else { format!("{}, {} and {}", n[0], n[1], count(n.len() - 2, "more app")) }
 }
+/// A delay in the colour of how much it is felt.
+fn late(v: f64) -> String {
+    ink(delay_ink(v), ms(v))
+}
 fn did_words(e: &Value) -> String {
     let (c, p) = (names(&e["calmed"]), f(&e["paused"]) as usize);
     if c.is_empty() {
@@ -354,9 +358,9 @@ fn choke(a: &App, st: &Value) -> Option<Node> {
         }
         if acted > 0 {
             w += &match (before, after) {
-                (Some(b), Some(x)) if x <= b * 0.8 => format!(" The wait fell: a normal program waited up to {} for its turn before, and {} after.", ms(b), ms(x)),
-                (Some(b), Some(x)) if b < 15.0 && x < 15.0 => format!(" There was little to gain: a normal program got its turn within {} before and after.", ms(b.max(x))),
-                (Some(b), Some(x)) => format!(" The wait did not fall: a normal program waited up to {} for its turn before, and {} after.", ms(b), ms(x)),
+                (Some(b), Some(x)) if x <= b * 0.8 => format!(" The wait fell: a normal program waited up to {} for its turn before, and {} after.", late(b), late(x)),
+                (Some(b), Some(x)) if b < 15.0 && x < 15.0 => format!(" There was little to gain: a normal program got its turn within {} before and after.", late(b.max(x))),
+                (Some(b), Some(x)) => format!(" The wait did not fall: a normal program waited up to {} for its turn before, and {} after.", late(b), late(x)),
                 _ => " Whether it helped was not measured.".into(),
             };
         }
@@ -396,7 +400,7 @@ fn choke(a: &App, st: &Value) -> Option<Node> {
             let (t0, end) = (ts(e), num(&e["end"]).unwrap_or(ts(e)));
             let same = now - t0 < 86400.0 && local(t0).day == local(now).day;
             let when = format!("{}{}, {}", if same { String::new() } else { format!("{} ", weekday(t0)) }, hm(t0), dur((end - t0).max(1.0)));
-            let delay = num(&e["late_before"]).zip(num(&e["late_after"])).map_or("not measured".into(), |(b, x)| format!("{} to {}", ms(b), ms(x)));
+            let delay = num(&e["late_before"]).zip(num(&e["late_after"])).map_or("not measured".into(), |(b, x)| format!("{} to {}", late(b), late(x)));
             l.push(line([when, cap(s(&e["words"])), did_words(e), delay], false));
         }
         v.push(col(l).top(SP3));
@@ -588,7 +592,7 @@ fn health(a: &App) -> Node {
     let sub = match m.last() {
         Some((_, c, r)) => {
             let over = m.iter().filter(|x| x.1 > BUDGET_CPU || x.2 > BUDGET_RAM).count();
-            format!("Paceline itself uses {c:.2}% CPU and {r:.0} MB, against a budget of 0.5% and 80 MB. {}", if over == 0 { "Inside its budget for the last hour.".into() } else { format!("Over budget in {} of the last hour.", count(over, "reading")) })
+            format!("Paceline itself uses {} CPU and {} MB, against a budget of 0.5% and 80 MB. {}", ink(budget_ink(*c, BUDGET_CPU), format!("{c:.2}%")), ink(budget_ink(*r, BUDGET_RAM), format!("{r:.0}")), if over == 0 { "Inside its budget for the last hour.".into() } else { format!("Over budget in {} of the last hour.", count(over, "reading")) })
         }
         None if on => "Paceline's own cost shows here once it has run for a minute.".into(),
         None => "Paceline is off, so it costs nothing.".into(),
@@ -616,11 +620,17 @@ pub fn swatch(role: C, word: &str, shape: &'static str) -> Node {
     }).w(w).mid(), text(word, SM, C::T2).star().mid()])
 }
 fn legend() -> Node {
+    let bands = |b: &charts::Band, w: [&str; 3]| b.words().into_iter().zip(w).map(|(t, w)| format!("{w}: {t}")).collect::<Vec<_>>();
+    let (load, temp, ram) = (bands(&charts::LOAD, ["Light", "Medium", "Busy"]), bands(&charts::TEMP, ["Cool", "Warm", "Hot"]), bands(&charts::RAM, ["Fine", "Filling up", "Nearly full"]));
     let groups: Vec<(&str, Vec<(C, &str, &'static str)>)> = vec![
         ("Parts and plugins", vec![(C::Acc, "Acting: changes how apps run", "dot"), (C::Pc, "Watching only: logs, changes nothing", "dot"), (C::Warn, "Not running or not responding", "dot"), (C::Ctrl, "Off", "dot")]),
         ("Lists", vec![(C::Warn, "Needs your action (!)", "dot"), (C::Pc, "Needs your attention (i)", "dot"), (C::Acc, "Fine (check mark)", "dot")]),
-        ("How busy", vec![(C::Calm, "Calm: under 50%", "box"), (C::Warn, "Busy: 50 to 85%", "box"), (C::Bad, "Maxed out: over 85%", "box")]),
-        ("Temperatures", vec![(C::Cool, "Cool: under 50 °C", "box"), (C::Warn, "Warm: 50 to 85 °C", "box"), (C::Bad, "Hot: 85 °C or more", "box")]),
+        ("How busy", vec![(C::Calm, &load[0], "box"), (C::Warn, &load[1], "box"), (C::Bad, &load[2], "box")]),
+        ("Temperatures", vec![(C::Cool, &temp[0], "box"), (C::Warn, &temp[1], "box"), (C::Bad, &temp[2], "box")]),
+        ("Memory in use", vec![(C::Cool, &ram[0], "box"), (C::Warn, &ram[1], "box"), (C::Bad, &ram[2], "box")]),
+        ("One program's part of the PC", vec![(C::Cool, "Small: under 10%", "box"), (C::Warn, "Large: 10 to 30%", "box"), (C::Bad, "Very large: 30% or more", "box")]),
+        ("Delay before a turn", vec![(C::Cool, "Not felt: under 15 ms", "box"), (C::Warn, "Felt: 15 to 100 ms", "box"), (C::Bad, "Stuck: 100 ms or more", "box")]),
+        ("Paceline's own cost", vec![(C::Cool, "Inside its budget", "box"), (C::Warn, "Close to it: from 80%", "box"), (C::Bad, "Over it", "box")]),
         ("Kinds of process", CATS.iter().map(|c| (c.1, c.2, "box")).collect()),
         ("On the timelines", vec![(C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::Gpu2, "Second GPU", "far dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change (done)", "up"), (C::T3, "Paceline undo", "down"), (C::Pc, LOGGED_LONG, "box")]),
     ];

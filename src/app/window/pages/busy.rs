@@ -95,7 +95,7 @@ pub fn page(a: &App) -> Node {
     } else {
         let avg = c.steps.iter().map(|s| s.avg * s.n as f64).sum::<f64>() / n;
         let sat = c.steps.iter().map(|s| s.sat * s.n as f64).sum::<f64>() / n * 100.0;
-        (format!("Average {avg:.0}% ({}),", load_word(avg)), format!("maxed out (over 85%) {sat:.0}% of the time. {tail}{}", c.gap_words()))
+        (format!("Average {} ({}),", load_pct(avg), load_word(avg)), format!("maxed out (over 85%) {} of the time. {tail}{}", ink(if sat >= 10.0 { C::Bad } else if sat.round() >= 1.0 { C::Warn } else { C::Cool }, format!("{sat:.0}%")), c.gap_words()))
     };
     let now_words = c.ends().iter().map(End::all).collect::<Vec<_>>().join(", ");
     let name = format!("Whole PC CPU load, RAM in use and GPU load over {}. {bold} {rest} Now: {now_words}.", SUBS[i].0);
@@ -103,7 +103,9 @@ pub fn page(a: &App) -> Node {
         a.l.range = k;
         data::set_range(k);
     }).on(k == i).name(format!("Show {}", SUBS[k].0))).collect();
-    let mut marks = vec![(C::Calm, "Calm (under 50%)", "box"), (C::Warn, "Busy (50 to 85%)", "box"), (C::Bad, "Maxed out (over 85%)", "box"), (C::Pc, "Low to high range", "box"), (C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change", "up"), (C::T3, "Paceline undo", "down")];
+    let [l, m, h] = LOAD.words();
+    let (l, m, h) = (format!("Light ({l})"), format!("Medium ({m})"), format!("Busy ({h})"));
+    let mut marks = vec![(C::Calm, l.as_str(), "box"), (C::Warn, m.as_str(), "box"), (C::Bad, h.as_str(), "box"), (C::Pc, "Low to high range", "box"), (C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change", "up"), (C::T3, "Paceline undo", "down")];
     let names: Vec<String> = list(&st["gpus"]).iter().take(2).map(|g| g["name"].as_str().unwrap_or("GPU").to_string()).collect();
     if let [a, b] = &names[..] {
         marks.splice(5..6, [(CARDS[0].0, a.as_str(), "dots"), (CARDS[1].0, b.as_str(), "far dots")]);
@@ -147,14 +149,15 @@ fn reading(a: &App) -> String {
         return "Looking at what runs on your PC...".into();
     }
     let total = p.total_pct * p.cores as f64 / 100.0;
-    let state = if p.total_pct > MAXED { "PC maxed out" } else if p.total_pct >= BUSY { "PC busy" } else if p.total_pct >= 15.0 { "PC lightly used" } else { "PC mostly idle" };
-    let mut t = format!("{state} ({:.0}%, {} of {} cores). ", p.total_pct, cores(total), p.cores);
+    let state = if p.total_pct > MAXED { "PC maxed out" } else if load_ink(p.total_pct) == C::Bad { "PC busy" } else if load_ink(p.total_pct) == C::Warn { "PC at a medium load" } else if p.total_pct >= 10.0 { "PC lightly used" } else { "PC mostly idle" };
+    let mine = |c: f64| ink(part_ink(c, p.cores as f64), cores(c));
+    let mut t = format!("{state} ({}, {} of {} cores). ", load_pct(p.total_pct), ink(load_ink(p.total_pct), cores(total)), p.cores);
     let Some(top) = p.groups.first().filter(|_| total >= 0.05) else { return t + "Nothing stands out." };
     if p.other_cores >= top.cores && p.other_cores >= 0.5 {
-        t += &format!("{} short-lived processes that start and end within seconds, such as builds and compilers ({} cores); of the rest, {} uses the most ({} cores).", if p.other_cores >= total / 2.0 { "Most of it is" } else { "The largest share is" }, cores(p.other_cores), nice(top), cores(top.cores));
+        t += &format!("{} short-lived processes that start and end within seconds, such as builds and compilers ({} cores); of the rest, {} uses the most ({} cores).", if p.other_cores >= total / 2.0 { "Most of it is" } else { "The largest share is" }, mine(p.other_cores), nice(top), mine(top.cores));
     } else {
-        t += &format!("{} uses the most ({} of {} cores)", nice(top), cores(top.cores), p.cores);
-        t += &p.groups.get(1).filter(|g| g.cores >= 0.1).map_or(".".into(), |g| format!(", then {} ({}).", nice(g), cores(g.cores)));
+        t += &format!("{} uses the most ({} of {} cores)", nice(top), mine(top.cores), p.cores);
+        t += &p.groups.get(1).filter(|g| g.cores >= 0.1).map_or(".".into(), |g| format!(", then {} ({}).", nice(g), mine(g.cores)));
     }
     if let Some(r) = overview::open_now(a).iter().rev().find(|r| r.exe.eq_ignore_ascii_case(&top.name)) {
         t += &format!(" Paceline has {} at {} now.", top.name, what(&r.action).to_lowercase());
@@ -193,7 +196,7 @@ fn programs(a: &App) -> Node {
     }
     let (n, games) = (p.cores, game_names(a));
     let total = p.total_pct * n as f64 / 100.0;
-    v.push(text(format!("Over the last {:.0} s: {} of {n} cores in use ({:.0}%). Programs are grouped by name with how many copies run. Click one to see what Paceline did to it.", p.secs.max(1.0), cores(total), p.total_pct), SM, C::T2).m(0.0, SP1, 0.0, SP3));
+    v.push(text(format!("Over the last {:.0} s: {} of {n} cores in use ({}). Programs are grouped by name with how many copies run. Click one to see what Paceline did to it.", p.secs.max(1.0), ink(load_ink(p.total_pct), cores(total)), load_pct(p.total_pct)), SM, C::T2).m(0.0, SP1, 0.0, SP3));
     let kinds: Vec<(C, &str, f64)> = CATS.iter().map(|c| (c.1, c.2, if c.0 == "other" { p.other_cores } else { p.groups.iter().filter(|g| kind_of(g, &games) == c.0).map(|g| g.cores).sum() })).collect();
     v.push(share_bar(kinds.iter().map(|k| (k.0, k.2)).collect(), n as f64, 14.0).name("CPU in use by kind of process, out of all cores").bot(SP2));
     let mut keys: Vec<Node> = kinds.iter().filter(|k| k.2 >= 0.05).map(|k| overview::swatch(k.0, &format!("{}: {} cores", k.1, cores(k.2)), "box").hug_text()).collect();
@@ -219,9 +222,10 @@ fn programs(a: &App) -> Node {
             r.push(Run { text: "  changed now".into(), strong: true, role: Some(C::Acc) });
         }
         let mem = format!("{:.0} MB", g.ram_mb);
+        let mem = ink(part_ink(g.ram_mb, num(&status(a)["ram"]["total_mb"]).unwrap_or(0.0)), mem);
         let where_ = g.path.clone().unwrap_or_else(|| if g.path_why.is_empty() { "Path unknown".into() } else { g.path_why.clone() });
         let is_open = a.l.open.contains(&format!("proc:{}", g.name.to_lowercase()));
-        let mut inner = vec![line(a, role, runs(r, SM, C::T1).one(), Some(share_bar(vec![(role, g.cores)], max, 6.0)), format!("{} of {n}", cores(g.cores)), mem.clone(), if g.priority.starts_with("Mixed") { "Mixed".into() } else { g.priority.clone() }, false)];
+        let mut inner = vec![line(a, role, runs(r, SM, C::T1).one(), Some(share_bar(vec![(role, g.cores)], max, 6.0)), format!("{} of {n}", ink(part_ink(g.cores, n as f64), cores(g.cores))), mem.clone(), if g.priority.starts_with("Mixed") { "Mixed".into() } else { g.priority.clone() }, false)];
         if a.narrow() {
             inner.push(text(format!("{}  |  {mem}", prio_words(&g.priority)), XS, C::T2).m(18.0, -SP1, 0.0, SP1));
         }
@@ -239,7 +243,7 @@ fn programs(a: &App) -> Node {
     }
     let plain = |role, title: &str, sub: String, c: f64| {
         let name = runs(vec![Run { text: title.into(), strong: true, role: None }], SM, C::T1).one();
-        col(vec![line(a, role, name, Some(share_bar(vec![(role, c)], max, 6.0)), format!("{} of {n}", cores(c)), String::new(), String::new(), false), text(sub, XS, C::T3).m(18.0, -SP1, 0.0, SP1)])
+        col(vec![line(a, role, name, Some(share_bar(vec![(role, c)], max, 6.0)), format!("{} of {n}", ink(part_ink(c, n as f64), cores(c))), String::new(), String::new(), false), text(sub, XS, C::T3).m(18.0, -SP1, 0.0, SP1)])
     };
     if !rest.is_empty() {
         let lim = show.last().map(|g| cores(g.cores)).unwrap_or_default();
@@ -332,7 +336,8 @@ fn timeline(a: &App, g: &Group, open: &[Arc<JRow>], where_: &str) -> Node {
 fn ram_words(ram: &Value, up: bool) -> String {
     let g = |v: f64| if v >= 10240.0 { format!("{:.0} GB", v / 1024.0) } else { format!("{:.1} GB", v / 1024.0) };
     let (Some(u), Some(t)) = (num(&ram["used_mb"]), num(&ram["total_mb"]).filter(|t| *t > 0.0)) else { return if up { "RAM: no reading yet.".into() } else { String::new() } };
-    let mut w = format!("RAM: {} of {} in use ({:.0}%)", g(u), g(t), u / t * 100.0);
+    let role = ram_ink(u / t * 100.0);
+    let mut w = format!("RAM: {} of {} in use ({})", ink(role, g(u)), g(t), ink(role, format!("{:.0}%", u / t * 100.0)));
     for (k, n) in [("standby_mb", "standby"), ("free_mb", "free")] {
         if let Some(v) = num(&ram[k]) {
             w += &format!(", {n} {}", g(v));
@@ -344,11 +349,11 @@ fn side(a: &App) -> Node {
     let p = &a.d.procs;
     let mut v = vec![text("Cores", MD, C::T1).strong().head(2)];
     if p.cores > 0 {
-        let (b, m) = (p.core_pct.iter().filter(|c| **c >= BUSY).count(), p.core_pct.iter().filter(|c| **c > MAXED).count());
-        let w = format!("{b} of {} cores busy (over 50%), {m} maxed out (over 85%).", p.core_pct.len());
+        let (b, m) = (p.core_pct.iter().filter(|c| load_ink(**c) == C::Bad).count(), p.core_pct.iter().filter(|c| **c > MAXED).count());
+        let w = format!("{} of {} cores busy ({}), {} maxed out (over 85%).", ink(if b > 0 { C::Warn } else { C::Cool }, b), p.core_pct.len(), LOAD.words()[2], ink(if m > 0 { C::Bad } else { C::Cool }, m));
         v.push(text(w.clone(), SM, C::T1).m(0.0, SP1, 0.0, SP3));
         v.push(core_bars(p.core_pct.clone(), format!("Load of each core. {w}")));
-        v.push(wrap(SP4, SP1, [(C::Calm, "Calm"), (C::Warn, "Busy"), (C::Bad, "Maxed out")].into_iter().map(|(r, w)| overview::swatch(r, w, "box").hug_text()).collect()).top(SP2));
+        v.push(wrap(SP4, SP1, [(C::Calm, "Light"), (C::Warn, "Medium"), (C::Bad, "Busy")].into_iter().map(|(r, w)| overview::swatch(r, w, "box").hug_text()).collect()).top(SP2));
     }
     v.push(text("What uses the memory now", MD, C::T1).strong().head(2).top(SP5));
     let (ram, games) = (&status(a)["ram"], game_names(a));
@@ -385,7 +390,7 @@ fn side(a: &App) -> Node {
         if g.count > 1 {
             r.push(Run { text: format!(" x{}", g.count), strong: false, role: None });
         }
-        row(0.0, vec![col(vec![dot(role, 10.0)]).w(18.0).mid(), runs(r, SM, C::T1).star().mid(), share_bar(vec![(role, g.ram_mb)], max, 6.0).w(48.0).m(SP2, 0.0, 0.0, 0.0).mid(), text(gb(g.ram_mb), SM, C::T2).one().tab().al(Al::Right).w(64.0).m(SP2, 0.0, 0.0, 0.0).mid()]).min(24.0)
+        row(0.0, vec![col(vec![dot(role, 10.0)]).w(18.0).mid(), runs(r, SM, C::T1).star().mid(), share_bar(vec![(role, g.ram_mb)], max, 6.0).w(48.0).m(SP2, 0.0, 0.0, 0.0).mid(), text(ink(part_ink(g.ram_mb, num(&ram["total_mb"]).unwrap_or(0.0)), gb(g.ram_mb)), SM, C::T2).one().tab().al(Al::Right).w(64.0).m(SP2, 0.0, 0.0, 0.0).mid()]).min(24.0)
     }).collect();
     v.push(col(l).tag("fit"));
     col(v).tag("box cores-column")
@@ -411,11 +416,11 @@ fn days(a: &App) -> Node {
             c.push(text(if all.iter().any(|x| x.day < d.day && x.n > 0) { "Paceline was not running" } else { "no data yet" }, SM, C::T3));
             c.extend((2..heads.len()).map(|_| text("-", SM, C::T3)));
         } else {
-            c.push(row(SP2, vec![share_bar(vec![(load_role(d.avg), d.avg)], 100.0, 10.0).name(format!("Average load {:.0} percent, {}", d.avg, load_word(d.avg))).star().mid(), text(format!("{:.0}%", d.avg), SM, C::T1).strong().one().tab().al(Al::Right).w(36.0).mid()]).pad(0.0, 0.0, SP3, 0.0));
+            c.push(row(SP2, vec![share_bar(vec![(load_role(d.avg), d.avg)], 100.0, 10.0).name(format!("Average load {:.0} percent, {}", d.avg, load_word(d.avg))).star().mid(), text(load_pct(d.avg), SM, C::T1).strong().one().tab().al(Al::Right).w(36.0).mid()]).pad(0.0, 0.0, SP3, 0.0));
             if !narrow {
-                c.push(text(if d.hour_avg < 0.0 { "-".into() } else { format!("{:02}:00 ({:.0}%)", d.hour, d.hour_avg) }, SM, C::T1).one());
+                c.push(text(if d.hour_avg < 0.0 { "-".into() } else { format!("{:02}:00 ({})", d.hour, load_pct(d.hour_avg)) }, SM, C::T1).one());
             }
-            c.push(text(mins(d.maxed_min), SM, if d.maxed_min >= 60.0 { C::Bad } else { C::T1 }).one());
+            c.push(text(mins(d.maxed_min), SM, if d.maxed_min >= 60.0 { C::Bad } else if d.maxed_min >= 1.0 { C::Warn } else { C::Cool }).one());
             if !narrow {
                 let g: Vec<_> = a.d.ov.sessions.iter().filter(|x| x.a >= t0 && x.a < t1).collect();
                 c.push(text(if g.is_empty() { "none".into() } else { format!("{} ({})", g.len(), mins(g.iter().map(|x| x.b - x.a).sum::<f64>() / 60.0)) }, SM, C::T1).one());

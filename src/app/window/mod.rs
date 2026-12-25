@@ -783,6 +783,7 @@ pub fn run() -> i32 {
         }
         HWND_.store(h as isize, SeqCst);
         let dpi = GetDpiForWindow(h) as f32;
+        pages::read_limits();
         let mut a = App::new(false, system_dark(), WIN_W);
         (a.hwnd, a.dpi) = (h as isize, dpi);
         a.access = Some(access::Access::new(h as isize));

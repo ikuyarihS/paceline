@@ -27,7 +27,57 @@ pub fn page(a: &App) -> Node {
         crate::hub::tell(crate::hub::WM_EXIT);
     }).top(SP3));
     v.push(text("Exit undoes every change Paceline made, stops its engine and closes this app. Closing the window keeps Paceline running in the tray.", SM, C::T2).top(SP2));
-    colg(SP4, vec![card("Settings", v), updates_card(a)])
+    colg(SP4, vec![card("Settings", v), limits_card(), updates_card(a)])
+}
+
+/// Where a number changes its colour: two limits each for load, temperatures and memory. A press acts and is saved at once.
+fn limits_card() -> Node {
+    use charts::{Band, LOAD, RAM, TEMP};
+    fn put(a: &mut App, b: &'static Band, v: (u32, u32)) {
+        let was = b.get();
+        b.set(v);
+        if !crate::base::update_app_json(|o| {
+            if !o["colourLimits"].is_object() {
+                o["colourLimits"] = serde_json::json!({});
+            }
+            o["colourLimits"][b.key] = serde_json::json!([v.0, v.1]);
+            true
+        }) {
+            b.set(was);
+            say(a, "Could not save the colour limit: app.json cannot be read or written.");
+        }
+    }
+    let one = |b: &'static Band, high: bool, word: &str| {
+        let v = b.get();
+        let n = if high { v.1 } else { v.0 };
+        let press = |up: bool| {
+            let to = b.moved(v, high, up);
+            ctl(Look::Secondary, &format!("limit-{}-{high}-{up}", b.key), if up { "+" } else { "\u{2212}" }, move |a| {
+                if let Some(v) = to {
+                    put(a, b, v);
+                }
+            }).off(to.is_none()).name(format!("{word} {n}{}: {}", b.unit, if up { "higher" } else { "lower" }))
+        };
+        row(SP2, vec![text(word, SM, C::T2).one().w(92.0).mid(), press(false).mid(), text(ink(if high { C::Bad } else { C::Warn }, format!("{n}{}", b.unit)), MD, C::T1).strong().one().tab().al(Al::Center).w(56.0).mid().live(), press(true).mid()])
+    };
+    let line = |b: &'static Band, name: &str, desc: &str, mid: &str, high: &str| col(vec![text(name, MD, C::T1).strong(), text(desc, SM, C::T2), wrap(SP5, SP2, vec![one(b, false, mid), one(b, true, high)]).top(SP2)]).bot(SP4);
+    let all: [&'static Band; 3] = [&LOAD, &TEMP, &RAM];
+    let std = all.iter().all(|b| b.get() == b.std);
+    card("Colour limits", vec![
+        text("Numbers are green at first, orange from the first limit and red from the second. Only the colours change, not what Paceline does.", SM, C::T2).m(0.0, -SP2, 0.0, SP4),
+        line(&TEMP, "Temperatures", "CPU and graphics cards.", "Warm from", "Hot from"),
+        line(&LOAD, "Load", "CPU, cores and graphics cards. The chart's zones move too.", "Medium from", "Busy from"),
+        line(&RAM, "Memory in use", "Part of the PC's memory.", "Filling from", "Full from"),
+        secondary("limits-std", "Use the standard limits", move |a| all.iter().for_each(|b| put(a, b, b.std))).off(std),
+    ])
+}
+/// The saved limits, when the window opens.
+pub fn read_limits() {
+    if let Some(o) = crate::base::app_json() {
+        for b in [&charts::LOAD, &charts::TEMP, &charts::RAM] {
+            b.set(b.read(&o));
+        }
+    }
 }
 
 /// What's new: its first lines while it is longer; nothing is dropped without the button that shows it.

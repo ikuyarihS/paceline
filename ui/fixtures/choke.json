@@ -25,6 +25,7 @@
    "today": {
     "times": 4,
     "secs": 280,
+    "slowed_secs": 248,
     "acted": 3,
     "nothing": 1,
     "games": 2,
@@ -102,6 +103,7 @@
    "today": {
     "times": 3,
     "secs": 270,
+    "slowed_secs": 238,
     "acted": 2,
     "nothing": 1,
     "paused": 0,
@@ -171,6 +173,7 @@
    "today": {
     "times": 1,
     "secs": 190,
+    "slowed_secs": 190,
     "acted": 1,
     "nothing": 0,
     "paused": 0,
@@ -209,6 +212,7 @@
    "today": {
     "times": 1,
     "secs": 32,
+    "slowed_secs": 0,
     "acted": 0,
     "nothing": 1,
     "paused": 0,
@@ -248,6 +252,7 @@
    "today": {
     "times": 0,
     "secs": 0,
+    "slowed_secs": 0,
     "acted": 0,
     "nothing": 0,
     "paused": 0,
@@ -267,6 +272,7 @@
    "today": {
     "times": 1,
     "secs": 32,
+    "slowed_secs": 0,
     "acted": 0,
     "nothing": 1,
     "paused": 0,

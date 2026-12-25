@@ -324,7 +324,7 @@ fn choke(a: &App, st: &Value) -> Option<Node> {
     let acted = acted.saturating_sub(held);
     let (before, after) = (num(&t["late_before"]), num(&t["late_after"]));
     let role = if cur.is_object() { C::Bad } else if times > 0 { C::Warn } else { C::Acc };
-    let lead = if cur.is_object() { format!("Your PC is choking now: {}.", s(&cur["words"])) } else if times == 0 { "No, nothing has choked your PC so far today.".into() } else { format!("Yes, {} today, {} in all.", if times == 1 { "once".into() } else { format!("{times} times") }, dur(f(&t["secs"]))) };
+    let lead = if cur.is_object() { format!("Your PC is choking now: {}.", s(&cur["words"])) } else if times == 0 { "No, nothing has choked your PC so far today.".into() } else { format!("Yes, {} today.", if times == 1 { "once".into() } else { format!("{times} times") }) };
     let mut did = if !yes(&c["on"]) {
         "Paceline only watches: background calming is switched off in the settings file (restraint or pressure, enabled), so it slows nothing.".to_string()
     } else if cur.is_object() {
@@ -347,6 +347,11 @@ fn choke(a: &App, st: &Value) -> Option<Node> {
             let n = |n: usize| if n == 1 { "once".to_string() } else { format!("{n} times") };
             format!("Paceline slowed background apps {} and did nothing {}.", n(acted), n(none))
         };
+        // how long apps stayed slowed, not how long the PC choked: slowing goes on after the PC is fast again
+        let slowed = f(&t["slowed_secs"]);
+        if slowed > 0.0 {
+            w += &format!(" Apps stayed slowed for {}{}.", dur(slowed), if times > 1 { " in all" } else { "" });
+        }
         if acted > 0 {
             w += &match (before, after) {
                 (Some(b), Some(x)) if x <= b * 0.8 => format!(" The wait fell: a normal program waited up to {} for its turn before, and {} after.", ms(b), ms(x)),

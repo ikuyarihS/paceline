@@ -17,6 +17,7 @@
 #   both     governor2's light hold and staged release beside the pause file: no job is ever paused by both
 #   never    an app on Never touch is let go while the pause file holds the rest
 #   stop     state\stop: every priority back, nothing paused, the engine gone
+#   log      all of it in the file of hold.log_file, in the lines other tools read
 #   late     the same with 40 jobs and three that keep starting programs: what they start during the undo is put back too
 # A tool that pauses this probe's engine from outside (governor2, or a job runner on a busy PC: up to a minute each time) makes
 # rows fail that say nothing about the engine: look in that tool's log for the time of the row, then run it again.
@@ -92,7 +93,7 @@ $root = [regex]::Escape("s38-$id") + '[\\\\/]jobs[\\\\/]'
 $file = "$R\HOLD-NOW"
 @"
 {"view":{"port":$Port},"bus":{"port":$Bus},"restraint":{"enabled":false},"power":{"enabled":false},"learner":{"enabled":false},"memory":{"enabled":false},"update":{"auto":false},"collective":{"download_packs":false},"rules":[{"name":"plrule.exe","priority":"above_normal"}],
-"hold":{"enabled":true,"job_roots":["$root"],"pause_file":"$($file.Replace('\', '\\'))","claude_jobs":true,"disk":true,"memory":true,"low_priority":true}}
+"hold":{"enabled":true,"job_roots":["$root"],"pause_file":"$($file.Replace('\', '\\'))","log_file":"$("$R\holds.log".Replace('\', '\\'))","claude_jobs":true,"disk":true,"memory":true,"low_priority":true}}
 "@ | Set-Content -Encoding ascii "$R\data\config.json"
 Set-Readings 0.5 0 9000
 $gov = $null
@@ -228,6 +229,11 @@ try {
   Set-Content "$R\state\stop" 'stop'
   Test-Row ($e.WaitForExit(30000)) 'stop: the engine ends'
   Test-Row (-not (Test-Paused $idle) -and -not (Test-Paused $io) -and -not (Test-Paused $child)) 'stop: nothing stays paused'
+  # log: hold.log_file, what the other tools read. The killed engine wrote no end: the next start line closes its pause
+  $log = @(Get-Content "$R\holds.log" | ForEach-Object { $_.Substring(9) })
+  Test-Row ($log[0] -match '^governor paceline \S+ start pid=\d+$' -and $log[-1] -eq 'governor paceline stop' -and @($log | Where-Object { $_ -match '^governor paceline \S+ start' }).Count -ge 2) "log: starts '$($log[0])', ends '$($log[-1])'"
+  Test-Row (@($log | Where-Object { $_ -match '^SUSPEND \d procs GAME \(paceline flag=True game=\)$' }).Count -ge 2 -and @($log | Where-Object { $_ -match '^RESUME \d procs GAME over \(paceline, held \d+s\)$' }).Count -ge 1) 'log: the pause file, on and over'
+  Test-Row (@($log | Where-Object { $_ -match "^SUSPEND disk0 \(paceline, busy disk\): .*\b$io \S+ <=30s" }).Count -ge 1 -and @($log | Where-Object { $_ -match "^SUSPEND disk0 \(paceline, low memory\): .*\b$grow \S+ <=600s" }).Count -ge 1 -and @($log | Where-Object { $_ -match '0 still held\)$' }).Count -ge 1) 'log: the disk and memory pauses by pid, and their end'
   Test-Row ((Get-Prio $idle) -eq $before -and (Get-Prio $io) -eq $before -and (Get-Prio $child) -eq 'Normal/2') "stop: priorities back ($(Get-Prio $idle), $(Get-Prio $io), $(Get-Prio $child))"
   $other2 = @(Read-Journal | Where-Object { $_.exe -eq 'plother.exe' -or ($_.exe -eq 'claude.exe' -and $_.action -eq 'suspend') })
   Test-Row ($other2.Count -eq 0) 'the journal never names the program that is no job, nor a pause of claude.exe'

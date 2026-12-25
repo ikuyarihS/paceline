@@ -79,6 +79,7 @@
         "skip": { "type": "array", "description": "command-line regexes: a process that matches one is no job root", "items": { "type": "string", "minLength": 1 } },
         "exempt": { "type": "array", "description": "never paused by disk and memory below, with everything they start: exe names (* and ? allowed) or command-line regexes with a path in them; the game hold still covers them", "items": { "type": "string", "minLength": 1 } },
         "pause_file": { "type": "string", "description": "full path: while this file exists your jobs are held as if a game ran (empty = none)" },
+        "log_file": { "type": "string", "description": "full path: each pause of your jobs and its end is written into this text file for other tools to read (empty = none)" },
         "claude_jobs": { "type": "boolean", "description": "also hold jobs that a claude.exe started, never claude.exe itself (default false)" },
         "disk": { "type": "boolean", "description": "pause disk-heavy jobs while the disk is slow: over 5 ms per transfer or 8 transfers waiting (default false)" },
         "memory": { "type": "boolean", "description": "under 2 GB of free RAM: new job starts wait and the largest job still growing is paused; a job shell over 4 GB that keeps growing is ended (default false)" },

@@ -462,6 +462,11 @@ fn gov2_log_path() -> Option<std::path::PathBuf> {
         _ => newest(gov2_dirs().iter().map(|d| d.join("governor.log"))),
     }
 }
+/// governor2 writes into this file too (`hold.log_file` may name another one: then the two never meet).
+pub fn is_gov2_log(file: &std::path::Path) -> bool {
+    let plain = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.into()).to_string_lossy().replace('/', "\\").to_lowercase();
+    gov2_log_path().is_some_and(|g| plain(&g) == plain(file))
+}
 /// The job patterns of this PC's governor2 (its `$root = '<regex>'` line): what the hold used before its
 /// default became empty (engine::keep_job_roots). None without governor2.
 pub fn governor2_root() -> Option<String> {
@@ -672,7 +677,8 @@ fn governor2_log_text(max_age_secs: Option<u64>) -> Option<String> {
         let cut = b.iter().position(|c| *c == b'\n').map_or(b.len(), |i| i + 1);
         b.drain(..cut);
     }
-    Some(String::from_utf8_lossy(&b).into_owned())
+    // Paceline may write its own pauses into the same log (hold.log_file)
+    crate::holdlog::without_ours(&String::from_utf8_lossy(&b))
 }
 /// A game session needs at least this long of game 3D, sample after sample.
 /// Measured on the laptop: its 61 false sessions (desktop apps on an Intel iGPU) lasted 1 to 58 s,
@@ -1039,6 +1045,13 @@ mod undo_tests {
 
     /// governor2's verdict is re-run on the same sample and compared per session;
     /// one disagreeing sample marks the whole session as a disagreement.
+    #[test]
+    fn governor2s_log_is_known_by_any_spelling() {
+        let Some(g) = gov2_log_path() else { return };
+        let s = g.to_string_lossy().to_uppercase().replace('\\', "/");
+        assert!(is_gov2_log(&g) && is_gov2_log(std::path::Path::new(&s)) && !is_gov2_log(&g.with_file_name("holds.log")));
+    }
+
     #[test]
     fn governor2_verdict_and_session_comparison() {
         let names: BTreeMap<u32, &str> = [(1, "game.exe"), (2, "chrome.exe"), (3, "job.exe"), (4, "paceline.exe"), (5, "slow.exe")].into_iter().collect();

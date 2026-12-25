@@ -8,6 +8,7 @@ pub mod engine;
 pub mod feel;
 pub mod governor;
 pub mod helper_install;
+pub mod holdlog;
 pub mod import;
 pub mod jobs;
 pub mod kin;

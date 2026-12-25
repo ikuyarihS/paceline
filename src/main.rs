@@ -362,7 +362,8 @@ fn status(root: &Path) -> Result<(), String> {
     let h = &cfg.hold;
     let on = |b: bool| if b && h.enabled && !h.roots().is_empty() { "on" } else { "off" };
     let file = if h.pause_file.is_empty() { "none" } else if paceline::engine::pause_file_name(&h.pause_file).is_some() { "there: jobs are held" } else { "not there" };
-    println!("your jobs: {} job patterns, busy-disk hold {}, memory rule {}, low priority {}, jobs under claude.exe {}, pause file {file}", h.roots().len(), on(h.disk), on(h.memory), on(h.low_priority), if h.claude_jobs { "held too" } else { "left out" });
+    let log = if h.log_file.is_empty() { "none" } else { &h.log_file };
+    println!("your jobs: {} job patterns, busy-disk hold {}, memory rule {}, low priority {}, jobs under claude.exe {}, pause file {file}, log {log}", h.roots().len(), on(h.disk), on(h.memory), on(h.low_priority), if h.claude_jobs { "held too" } else { "left out" });
     let journal: Vec<paceline::shadow::Entry> = store.read_stored("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let closed: std::collections::HashSet<u64> = journal.iter().filter_map(|e| e.undo_of).collect();
     let open: Vec<_> = journal

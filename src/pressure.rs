@@ -1106,7 +1106,8 @@ pub fn today(eps: &[Episode], local_day: &str) -> serde_json::Value {
     let nothing = v.iter().filter(|e| e.calmed.is_empty()).count();
     let pair: Vec<(f64, f64)> = acted.iter().filter_map(|e| Some((e.late_before?, e.late_after?))).collect();
     let med = |f: fn(&(f64, f64)) -> f64| crate::util::median(&pair.iter().map(f).collect::<Vec<_>>()).map(f64::round);
-    serde_json::json!({"times": v.len(), "secs": v.iter().map(|e| e.end.saturating_sub(e.ts)).sum::<u64>(), "acted": acted.len(), "nothing": nothing, "held": held, "already": v.len() - acted.len() - nothing, "games": games.iter().filter(|e| !e.already).count(),
+    let secs = |all: bool| v.iter().filter(|e| all || !e.calmed.is_empty()).map(|e| e.end.saturating_sub(e.ts)).sum::<u64>();
+    serde_json::json!({"times": v.len(), "secs": secs(true), "slowed_secs": secs(false), "acted": acted.len(), "nothing": nothing, "held": held, "already": v.len() - acted.len() - nothing, "games": games.iter().filter(|e| !e.already).count(),
         "paused": v.iter().filter(|e| e.paused > 0).count(), "measured": pair.len(), "late_before": med(|p| p.0), "late_after": med(|p| p.1)})
 }
 
@@ -1793,6 +1794,7 @@ mod tests {
         let t = today(&[e(T0 - 3 * 86_400, true, 1.0, 1.0), e(T0, true, 80.0, 10.0), e(T0 + 1, false, 60.0, 60.0)], &day);
         assert_eq!((t["times"].as_u64(), t["acted"].as_u64(), t["nothing"].as_u64()), (Some(2), Some(1), Some(1)));
         assert_eq!((t["late_before"].as_f64(), t["late_after"].as_f64()), (Some(80.0), Some(10.0)), "only where something was done");
+        assert_eq!((t["secs"].as_u64(), t["slowed_secs"].as_u64()), (Some(40), Some(20)), "a choke with nothing slowed adds no slowed time");
         assert_eq!(today(&[], &day)["late_before"], serde_json::Value::Null);
     }
 }

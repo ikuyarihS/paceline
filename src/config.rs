@@ -350,6 +350,9 @@ pub struct HoldCfg {
     /// While this file exists your jobs are held as if a game ran. Full path; empty = none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub pause_file: String,
+    /// Paceline writes each pause of your jobs, and its end, into this text file for other tools (src/holdlog.rs). Full path; empty = none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub log_file: String,
     /// Also hold jobs that a claude.exe started (claude.exe itself never). Off: a whole Claude session is left out.
     #[serde(skip_serializing_if = "is_false")]
     pub claude_jobs: bool,
@@ -370,7 +373,7 @@ impl HoldCfg {
 }
 impl Default for HoldCfg {
     fn default() -> Self {
-        HoldCfg { enabled: true, gpu_3d_pct: 3.0, job_roots: None, skip: vec![], exempt: vec![], pause_file: String::new(), claude_jobs: false, disk: false, memory: false, low_priority: false }
+        HoldCfg { enabled: true, gpu_3d_pct: 3.0, job_roots: None, skip: vec![], exempt: vec![], pause_file: String::new(), log_file: String::new(), claude_jobs: false, disk: false, memory: false, low_priority: false }
     }
 }
 
@@ -707,9 +710,10 @@ pub fn validate(c: &Config) -> Vec<String> {
             }
         }
     }
-    let file = &c.hold.pause_file;
-    if !file.is_empty() && !Path::new(file).is_absolute() {
-        e.push(format!("hold.pause_file '{file}' must be a full path"));
+    for (key, file) in [("pause_file", &c.hold.pause_file), ("log_file", &c.hold.log_file)] {
+        if !file.is_empty() && !Path::new(file).is_absolute() {
+            e.push(format!("hold.{key} '{file}' must be a full path"));
+        }
     }
     e.extend(pressure_errors(&c.pressure));
     range(&mut e, "enforce.baseline_days", c.enforce.baseline_days as f64, 1.0, 90.0);
@@ -801,12 +805,12 @@ mod round1_tests {
         let d = Config::default();
         let t = serde_json::to_value(&d).unwrap()["hold"].clone();
         assert_eq!(t, serde_json::json!({"enabled": true, "gpu_3d_pct": 3.0}));
-        let text = r#"{"hold":{"skip":["watch\\.sh"],"exempt":["mongod.exe","bench[\\\\/]run-"],"pause_file":"C:\\Apps\\PAUSE","claude_jobs":true,"disk":true,"memory":true,"low_priority":true}}"#;
+        let text = r#"{"hold":{"skip":["watch\\.sh"],"exempt":["mongod.exe","bench[\\\\/]run-"],"pause_file":"C:\\Apps\\PAUSE","log_file":"C:\\Apps\\holds.log","claude_jobs":true,"disk":true,"memory":true,"low_priority":true}}"#;
         let c = parse(text).unwrap();
         assert!(c.hold.disk && c.hold.memory && c.hold.low_priority && c.hold.claude_jobs && c.hold.exempt.len() == 2);
         assert_eq!(parse(&serde_json::to_string(&c).unwrap()).unwrap(), c);
         assert!(validate_edit(&d, &c, Source::Llm).iter().any(|x| x.contains("cannot edit 'hold'")));
-        for bad in [r#"{"skip":["("]}"#, r#"{"skip":[""]}"#, r#"{"exempt":["a/("]}"#, r#"{"exempt":[" "]}"#, r#"{"pause_file":"PAUSE"}"#] {
+        for bad in [r#"{"skip":["("]}"#, r#"{"skip":[""]}"#, r#"{"exempt":["a/("]}"#, r#"{"exempt":[" "]}"#, r#"{"pause_file":"PAUSE"}"#, r#"{"log_file":"holds.log"}"#] {
             assert!(parse(&format!("{{\"hold\":{bad}}}")).is_err(), "{bad}");
         }
         let schema: Value = serde_json::from_str(SCHEMA_TEXT).unwrap();

@@ -1076,6 +1076,7 @@ mod win {
         let (mut names, mut disk_hold, mut mem_hold, mut gauge) = (JobNames::new(&cfg.hold), jobs::DiskHold::default(), jobs::MemHold::default(), None::<live::DiskGauge>);
         let (mut g2, mut low_at, mut denied) = (collectors::Gov2Light::default(), 0u64, HashSet::<jobs::Key>::new());
         let mut born = HashMap::<u32, u64>::new();
+        let (mut hold_log, mut hold_log_err) = (crate::holdlog::HoldLog::default(), None::<String>);
 
         let my_sid = live::user_sid(std::process::id());
         let (mut cmd_cache, mut sid_cache) = (HashMap::<u32, Option<String>>::new(), HashMap::<u32, Option<Vec<u8>>>::new());
@@ -1184,6 +1185,7 @@ mod win {
                 let mut out = calm_off(&mut choke, &mut enf, &cfg, now, "engine stopped");
                 out.extend(enf.undo_all(now, "engine stopped"));
                 out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "engine stopped"));
+                hold_log.stop(now);
                 crate::engine::report_stranded(&mut store, &out, now);
                 close_frames(&mut frames, &mut store, ncpu);
                 if let Some(row) = cmp.finish(now) {
@@ -1937,6 +1939,19 @@ mod win {
                 }
                 laps.lap("calming");
             }
+            // the pauses of your jobs, for the tools that read them from a file
+            {
+                let on = cfg.hold.enabled && !names.roots.is_empty() && !cfg.hold.log_file.is_empty();
+                let why = crate::holdlog::Why { by_file: by_file.is_some() && now_games.is_empty(), game: now_games.first().or(rec_exe.as_ref()).map_or("", String::as_str) };
+                let file = on.then(|| std::path::Path::new(&cfg.hold.log_file));
+                // governor2 beside us matters only when both would write into one file
+                let shared = file.is_some_and(collectors::is_gov2_log);
+                hold_log.tick(now, file, shared && (g2.running || gov2.alive), || shared && gov2_running(&procs), enf.open(), why);
+                if hold_log.error != hold_log_err {
+                    hold_log_err = hold_log.error.clone();
+                    store.push("events", &json!({"ts": now, "event": if hold_log_err.is_some() { "the log of your jobs' pauses cannot be written" } else { "the log of your jobs' pauses is written again" }, "note": hold_log_err}));
+                }
+            }
             // while RecBox records it goes first (above normal); undone when the recording stops
             match recording {
                 Some(pid) if cfg.hold.enabled => {
@@ -2233,6 +2248,7 @@ mod win {
                     out.extend(enf.undo_all(now, "restarting into the new version"));
                     choke.finish(now).iter().for_each(|e| store.push(e.store(), e));
                     out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "restarting into the new version"));
+                    hold_log.stop(now);
                     crate::engine::report_stranded(&mut store, &out, now);
                     close_frames(&mut frames, &mut store, ncpu);
                     if let Some(row) = cmp.finish(now) {

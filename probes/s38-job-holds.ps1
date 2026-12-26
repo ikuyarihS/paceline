@@ -140,12 +140,12 @@ try {
   Test-Row (Wait-For { @((Get-State).hold_state.paused).Count -eq 0 } 5) 'release: status says nothing is paused'
 
   # disk
-  Set-Readings 12 3 9000
+  Set-Readings 40 6 9000
   Test-Row (Wait-For { Test-Paused $io } 10) 'disk: slow, the heavy job is paused'
   $t = [Diagnostics.Stopwatch]::StartNew()
   Test-Row (-not (Test-Paused $idle) -and -not (Test-Paused $child) -and -not (Test-Paused $claude)) 'disk: jobs that write little run on'
   $g = @((Get-State).hold_state.paused)
-  Test-Row ($g.Count -eq 1 -and $g[0].part -eq 'hold-disk' -and $g[0].why -match 'the disk is slow: 12 ms per transfer') "disk: status says '$($g[0].why)'"
+  Test-Row ($g.Count -eq 1 -and $g[0].part -eq 'hold-disk' -and $g[0].why -match 'the disk is slow: 40 ms per transfer') "disk: status says '$($g[0].why)'"
   $go = Wait-For { -not (Test-Paused $io) } 40; $s = $t.Elapsed.TotalSeconds
   Test-Row ($go -and $s -lt 36) "disk: it runs again after $([int]$s) s though the disk is still slow"
   $again = Wait-For { Test-Paused $io } 27

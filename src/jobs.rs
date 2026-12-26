@@ -26,7 +26,7 @@ pub struct JobProc {
     pub parent: u32,
     pub exe: String,
     pub age_secs: f64,
-    /// Read, write and other I/O operations since it started.
+    /// Reads and writes since it started.
     pub io_ops: u64,
     /// Memory only it uses (its commit), MB.
     pub mem_mb: f64,
@@ -47,11 +47,16 @@ pub fn gb(mb: f64) -> String {
 
 // ---------- the busy-disk hold ----------
 
-/// The disk is slow over this many ms per transfer, or with this many transfers waiting. The idle
-/// share never counts: many tiny writes read 0 to 10% idle on a disk that answers in 1 ms.
-pub const DISK_SLOW_MS: f64 = 5.0;
-pub const DISK_SLOW_QUEUE: f64 = 8.0;
-/// A job process over this many I/O operations a second is heavy on the disk.
+/// The disk is slow while a transfer waits longer than this, at every sample for DISK_SLOW_FOR: one slow sample
+/// happens every minute on a disk nobody waits for. Many transfers waiting on a disk that answers each in 1 ms is a
+/// fast disk at work. The idle share never counts: many tiny writes read 0 to 10% idle on such a disk.
+pub const DISK_SLOW_MS: f64 = 10.0;
+pub const DISK_SLOW_FOR_MS: u64 = 6_000;
+/// The disk is stuck, acted on at the first sample: a transfer waits this long, with this many of them waiting
+/// (pressure::PressureCfg's own limits).
+pub const DISK_STUCK_MS: f64 = 25.0;
+pub const DISK_STUCK_QUEUE: f64 = 4.0;
+/// A job process over this many reads and writes a second is heavy on the disk.
 pub const HEAVY_OPS: f64 = 150.0;
 /// A paused process runs again after this long at the latest, or once the disk was fine for FINE.
 pub const DISK_PAUSE_MS: u64 = 30_000;
@@ -69,14 +74,27 @@ const DISK_RESUMES: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DiskReading {
+    /// how long a transfer waits
     pub ms: f64,
     pub queue: f64,
 }
 impl DiskReading {
+    /// `ms`: the average since the last sample; `queue`: this one moment, which says nothing beside an average that is
+    /// fine. A disk that finished nothing with requests waiting has no average (it reports 0): the wait has no end.
+    pub fn of(ms: f64, queue: f64, per_sec: f64) -> DiskReading {
+        let ms = if per_sec <= 0.0 && queue >= 1.0 { f64::INFINITY } else { ms };
+        DiskReading { ms, queue }
+    }
     pub fn slow(&self) -> bool {
-        self.ms > DISK_SLOW_MS || self.queue >= DISK_SLOW_QUEUE
+        self.ms > DISK_SLOW_MS
+    }
+    pub fn stuck(&self) -> bool {
+        self.ms >= DISK_STUCK_MS && self.queue >= DISK_STUCK_QUEUE
     }
     pub fn words(&self) -> String {
+        if self.ms.is_infinite() {
+            return format!("the disk is slow: nothing finished, {:.0} waiting", self.queue);
+        }
         format!("the disk is slow: {:.0} ms per transfer, {:.0} waiting", self.ms, self.queue)
     }
 }
@@ -88,6 +106,8 @@ pub struct DiskHold {
     /// When a process was last let go, and how many times in a row.
     ran: HashMap<Key, (u64, u32)>,
     fine_since: Option<u64>,
+    slow_since: Option<u64>,
+    seen: u64,
 }
 
 fn run_ms(times: u32) -> u64 {
@@ -116,6 +136,14 @@ impl DiskHold {
             }
             _ => self.fine_since = None,
         }
+        // an unread disk, a fine one and a gap between two samples each start the time over
+        if !disk.is_some_and(|d| d.slow()) || now.saturating_sub(std::mem::replace(&mut self.seen, now)) > GAP_MS {
+            self.slow_since = None;
+        }
+        self.seen = now;
+        if disk.is_some_and(|d| d.slow()) {
+            self.slow_since.get_or_insert(now);
+        }
         let mut go: Vec<(u64, Key)> = self
             .held
             .iter()
@@ -137,7 +165,7 @@ impl DiskHold {
             }
         }
         let mut pause = Vec::new();
-        let slow = disk.is_some_and(|d| d.slow());
+        let slow = disk.is_some_and(|d| d.stuck()) || self.slow_since.is_some_and(|s| now - s >= DISK_SLOW_FOR_MS);
         let mut seen = HashMap::new();
         for p in procs {
             let k = p.key();
@@ -568,18 +596,18 @@ mod tests {
     use super::*;
     use crate::actuate::FakeActuator;
 
-    const SLOW: Option<DiskReading> = Some(DiskReading { ms: 12.0, queue: 1.0 });
+    const SLOW: Option<DiskReading> = Some(DiskReading { ms: 40.0, queue: 6.0 });
+    const SLOWISH: Option<DiskReading> = Some(DiskReading { ms: 12.0, queue: 1.0 });
     const FINE: Option<DiskReading> = Some(DiskReading { ms: 0.8, queue: 0.0 });
     fn job(pid: u32, parent: u32, exe: &str) -> JobProc {
         JobProc { pid, created: 1000 + pid as u64, parent, exe: exe.into(), age_secs: 600.0, may_pause: true, ..Default::default() }
     }
 
-    /// Slow is ms per transfer or the queue, never the idle share (it is not even an input): 5 ms and a
-    /// queue of 7 are fine. A heavy job is paused; a light one, one that may not be and an unread disk never.
+    /// Slow is the wait of a transfer, never the queue alone or the idle share (it is not even an input). A heavy job is paused; a light one, one that may not be and an unread disk never.
     #[test]
     fn only_a_slow_disk_pauses_only_heavy_jobs() {
-        assert!(!DiskReading { ms: 5.0, queue: 7.0 }.slow());
-        assert!(DiskReading { ms: 5.1, queue: 0.0 }.slow() && DiskReading { ms: 0.5, queue: 8.0 }.slow());
+        assert!(!DiskReading { ms: 1.6, queue: 60.0 }.slow() && DiskReading { ms: 10.1, queue: 0.0 }.slow());
+        assert!(SLOW.unwrap().stuck() && !DiskReading { ms: 300.0, queue: 1.0 }.stuck() && !DiskReading { ms: 9.0, queue: 40.0 }.stuck());
         let step = |disk| {
             let mut d = DiskHold::default();
             let mut p = vec![job(1, 0, "node.exe"), job(2, 0, "git.exe"), job(3, 0, "claude.exe")];
@@ -590,6 +618,32 @@ mod tests {
         };
         assert_eq!(step(SLOW), vec![1]);
         assert!(step(FINE).is_empty() && step(None).is_empty());
+    }
+    /// A disk that is only slow has to stay so for 6 s: one or two such samples pause nothing, nor do three with a
+    /// fine, an unread or a missing one in between.
+    #[test]
+    fn a_short_slow_moment_pauses_nothing() {
+        let run = |disks: &[(u64, Option<DiskReading>)]| {
+            let (mut d, mut p) = (DiskHold::default(), vec![job(1, 0, "node.exe")]);
+            disks.iter().find_map(|(t, r)| {
+                p[0].io_ops += 50_000;
+                (!d.update(*t, *r, &p).0.is_empty()).then_some(*t)
+            })
+        };
+        let s = SLOWISH;
+        // a queue of one moment on a disk that answers in 1 ms; and a disk that finishes nothing
+        let of = |ms, q, n| Some(DiskReading::of(ms, q, n));
+        for q in [of(1.0, 24.0, 293.0), of(0.5, 8.0, 200.0), of(1.0, 60.0, 30_000.0), of(1.0, 4.0, 0.5), of(0.0, 0.0, 0.0)] {
+            assert_eq!(run(&(0..10).map(|i| (i * 2_000, q)).collect::<Vec<_>>()), None);
+        }
+        assert_eq!(run(&[(0, FINE), (2_000, of(0.0, 109.0, 0.0))]), Some(2_000));
+        assert_eq!(of(0.0, 109.0, 0.0).unwrap().words(), "the disk is slow: nothing finished, 109 waiting");
+        assert_eq!(run(&[(0, FINE), (2_000, s), (4_000, s), (6_000, s), (8_000, s)]), Some(8_000));
+        assert_eq!(run(&[(0, FINE), (2_000, SLOW)]), Some(2_000), "a stuck one at once");
+        for broken in [(6_000, FINE), (6_000, None)] {
+            assert_eq!(run(&[(0, FINE), (2_000, s), (4_000, s), broken, (8_000, s), (10_000, s), (12_000, s)]), None);
+        }
+        assert_eq!(run(&[(0, FINE), (2_000, s), (22_000, s), (24_000, s), (26_000, s)]), None, "20 s without a sample");
     }
     /// The disk stays slow for 20 minutes because of our own burst after each release: the job still runs most of
     /// the time, no pause is longer than 30 s, and every run is at least 30 s.

@@ -9,39 +9,114 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// One row of the journal, or `n` alike ones of the same second with nothing else about the program in between.
+/// A busy day writes hundreds of thousands: a row holds only its own numbers, what it says is shared.
+#[derive(Clone, Debug)]
 pub struct JRow {
     pub id: i64,
     pub ts: f64,
-    pub pid: i64,
-    pub undo_of: Option<i64>,
-    pub kind: String,
-    pub feature: String,
-    pub exe: String,
-    pub reason: String,
-    pub action: Value,
+    pub pid: u32,
+    pub n: u32,
+    pub what: Arc<What>,
+}
+#[derive(Debug)]
+pub struct What {
+    pub kind: Arc<str>,
+    pub feature: Arc<str>,
+    pub exe: Arc<str>,
+    pub reason: Arc<str>,
+    pub action: Arc<Value>,
     /// a pause Windows itself ends with the engine that made it (src/actuate.rs PAUSED_BY_HANDLE)
     pub by_handle: bool,
+    /// the program in lower case: its rows are one timeline
+    pub who: Arc<str>,
+}
+impl std::ops::Deref for JRow {
+    type Target = What;
+    fn deref(&self) -> &What {
+        &self.what
+    }
 }
 impl JRow {
-    pub fn parse(line: &str) -> Option<JRow> {
-        let mut o: Value = serde_json::from_str(line).ok().filter(|o: &Value| o.is_object())?;
-        let t = |k: &str| s(&o[k]).to_string();
-        Some(JRow {
-            id: num(&o["id"]).unwrap_or(-1.0) as i64,
-            ts: f(&o["ts"]),
-            pid: f(&o["pid"]) as i64,
-            undo_of: num(&o["undo_of"]).map(|u| u as i64),
-            kind: t("kind"),
-            feature: t("feature"),
-            exe: t("exe"),
-            reason: t("reason"),
-            by_handle: o["before"] == paceline::actuate::PAUSED_BY_HANDLE,
-            action: o["action"].take(),
-        })
-    }
     /// The program, or the whole PC.
     pub fn app(&self) -> &str {
-        if self.pid == 0 && self.exe == "system" { "Whole PC" } else { &self.exe }
+        if self.pid == 0 && &*self.exe == "system" { "Whole PC" } else { &self.exe }
+    }
+}
+/// How many journal rows these stand for.
+pub fn total<'r>(rows: impl IntoIterator<Item = &'r Arc<JRow>>) -> usize {
+    rows.into_iter().map(|r| r.n as usize).sum()
+}
+
+/// Each text once in memory: a day has hundreds of thousands of rows and a few thousand texts.
+#[derive(Default)]
+struct Texts {
+    t: HashSet<Arc<str>>,
+    v: HashMap<Arc<str>, Arc<Value>>,
+    w: HashMap<([usize; 5], bool), Arc<What>>,
+}
+impl Texts {
+    fn text(&mut self, x: &str) -> Arc<str> {
+        if let Some(t) = self.t.get(x) {
+            return t.clone();
+        }
+        let t: Arc<str> = x.into();
+        self.t.insert(t.clone());
+        t
+    }
+    fn value(&mut self, v: Value) -> Arc<Value> {
+        let k = self.text(&v.to_string());
+        self.v.entry(k).or_insert_with(|| Arc::new(v)).clone()
+    }
+    /// What no row uses any more goes.
+    fn sweep(&mut self) {
+        self.w.retain(|_, w| Arc::strong_count(w) > 1);
+        self.v.retain(|_, v| Arc::strong_count(v) > 1);
+        self.t.retain(|t| Arc::strong_count(t) > 1);
+    }
+    /// A line of the journal, and the id of the change it closes.
+    fn row(&mut self, line: &str) -> Option<(JRow, Option<i64>)> {
+        let mut o: Value = serde_json::from_str(line).ok().filter(|o: &Value| o.is_object())?;
+        let action = self.value(o["action"].take());
+        let mut t = |k: &str| self.text(s(&o[k]));
+        let (kind, feature, exe, reason) = (t("kind"), t("feature"), t("exe"), t("reason"));
+        let by_handle = o["before"] == paceline::actuate::PAUSED_BY_HANDLE;
+        let who = self.text(&exe.to_ascii_lowercase());
+        let p = |t: &Arc<str>| t.as_ptr() as usize;
+        // texts are held once, so the same address is the same text
+        let key = ([p(&kind), p(&feature), p(&exe), p(&reason), Arc::as_ptr(&action) as usize], by_handle);
+        let what = self.w.entry(key).or_insert_with(|| Arc::new(What { kind, feature, exe, reason, action, by_handle, who })).clone();
+        let r = JRow { id: num(&o["id"]).unwrap_or(-1.0) as i64, ts: f(&o["ts"]), pid: f(&o["pid"]) as u32, n: 1, what };
+        Some((r, num(&o["undo_of"]).map(|u| u as i64)))
+    }
+}
+
+/// One journal file: its rows, alike neighbours together.
+#[derive(Default)]
+struct Journal {
+    tail: Tail,
+    rows: Vec<Arc<JRow>>,
+    /// where each program's last row of the newest second is
+    at: HashMap<usize, usize>,
+    second: f64,
+}
+impl Journal {
+    fn add(&mut self, r: JRow) {
+        if r.ts != self.second {
+            self.second = r.ts;
+            self.at.clear();
+        }
+        let who = r.who.as_ptr() as usize;
+        if let Some(i) = self.at.get(&who) {
+            let l = &mut self.rows[*i];
+            if Arc::ptr_eq(&l.what, &r.what) && (l.pid == 0) == (r.pid == 0) {
+                let l = Arc::make_mut(l);
+                (l.id, l.n) = (r.id, l.n + 1);
+                return;
+            }
+        }
+        self.at.insert(who, self.rows.len());
+        self.rows.push(Arc::new(r));
     }
 }
 
@@ -56,28 +131,34 @@ struct Tail {
     at: u64,
 }
 impl Tail {
-    /// The whole lines added since the last read; None when the file started over (all of it comes again).
-    fn read(&mut self, p: &Path) -> (bool, String) {
-        let Ok(mut fs) = std::fs::File::open(p) else { return (false, String::new()) };
-        let len = fs.metadata().map(|m| m.len()).unwrap_or(0);
-        let over = len < self.at;
-        if over {
-            self.at = 0;
+    /// The file is shorter than what was read of it: it started over.
+    fn over(&self, p: &Path) -> bool {
+        std::fs::metadata(p).is_ok_and(|m| m.len() < self.at)
+    }
+    /// Every whole line added since the last read, a few MB of the file in memory at a time.
+    fn lines(&mut self, p: &Path, mut each: impl FnMut(&str)) {
+        let Ok(mut fs) = std::fs::File::open(p) else { return };
+        loop {
+            let mut b = Vec::new();
+            if fs.seek(SeekFrom::Start(self.at)).is_err() || (&mut fs).take(PART).read_to_end(&mut b).is_err() {
+                return;
+            }
+            // a line still being written stays for the next read
+            let end = b.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1);
+            if end == 0 {
+                // no line is this long: a damaged part is passed over
+                if b.len() as u64 == PART {
+                    self.at += PART;
+                    continue;
+                }
+                return;
+            }
+            self.at += end as u64;
+            String::from_utf8_lossy(&b[..end]).lines().for_each(&mut each);
         }
-        if len == self.at {
-            return (over, String::new());
-        }
-        let mut b = Vec::with_capacity((len - self.at) as usize);
-        if fs.seek(SeekFrom::Start(self.at)).is_err() || fs.take(256 << 20).read_to_end(&mut b).is_err() {
-            return (over, String::new());
-        }
-        // a line still being written stays for the next read
-        let end = b.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1);
-        b.truncate(end);
-        self.at += end as u64;
-        (over, String::from_utf8_lossy(&b).into_owned())
     }
 }
+const PART: u64 = 4 << 20;
 fn day_of(p: &Path, kind: &str) -> Option<i64> {
     paceline::util::parse_day(p.file_name()?.to_str()?.strip_prefix(kind)?.strip_prefix('-')?.strip_suffix(".jsonl")?)
 }
@@ -109,7 +190,15 @@ pub struct Session {
 
 #[derive(Default)]
 pub struct Store {
-    journal: HashMap<PathBuf, (Tail, bool, Vec<Arc<JRow>>)>,
+    journal: BTreeMap<PathBuf, Journal>,
+    texts: Texts,
+    /// changes no row closed yet, by id, with the file they are in
+    open: HashMap<i64, (PathBuf, Arc<JRow>)>,
+    /// closed before the change itself was read (the clock was set back in between)
+    early: HashSet<i64>,
+    /// rows from later than now (the clock was set back): they wait for their time
+    ahead: Vec<(PathBuf, JRow, Option<i64>)>,
+    now: f64,
     load: HashMap<PathBuf, (Tail, BTreeMap<i64, Agg>)>,
 }
 
@@ -166,28 +255,40 @@ impl Store {
         let mut o = Overview::default();
         let store = data.join("store");
         let js = files(&store, "journal");
-        self.journal.retain(|k, _| js.iter().any(|(p, _)| p == k));
-        let mut all: Vec<Arc<JRow>> = Vec::new();
-        for (p, day) in &js {
-            let full = (*day + 1) as f64 * 86400.0 >= now - ROWS_WINDOW;
-            let e = self.journal.entry(p.clone()).or_insert_with(|| (Tail::default(), full, vec![]));
-            if e.1 != full {
-                e.1 = full;
-                e.2.retain(|r| r.kind == "live" || r.undo_of.is_some());
-                e.2.shrink_to_fit();
-            }
-            let (over, text) = e.0.read(p);
-            if over {
-                e.2.clear();
-            }
-            e.2.extend(text.lines().filter_map(JRow::parse).filter(|r| full || r.kind == "live" || r.undo_of.is_some()).map(Arc::new));
-            all.extend(e.2.iter().filter(|r| r.ts <= now).cloned());
+        let gone = |k: &PathBuf| !js.iter().any(|(p, _)| p == k);
+        // a file started over, or the clock went back: all of it is read again
+        if now < self.now - 5.0 || self.journal.iter().any(|(p, j)| j.tail.over(p)) {
+            (self.journal, self.open, self.early, self.ahead) = Default::default();
+            self.texts.sweep();
+        } else if self.journal.keys().any(gone) {
+            self.journal.retain(|k, _| !gone(k));
+            self.open.retain(|_, (k, _)| !gone(k));
+            self.ahead.retain(|(k, _, _)| !gone(k));
+            self.texts.sweep();
         }
-        all.sort_by(|a, b| a.ts.total_cmp(&b.ts).then(a.id.cmp(&b.id)));
-        let closed: HashSet<i64> = all.iter().filter_map(|r| r.undo_of).collect();
-        o.open = all.iter().filter(|r| r.kind == "live" && !closed.contains(&r.id)).cloned().collect();
-        all.retain(|r| r.ts >= now - ROWS_WINDOW);
-        o.rows = all;
+        self.now = now;
+        for (p, r, undo) in std::mem::take(&mut self.ahead) {
+            self.take(&p, r, undo, now);
+        }
+        for (p, _) in &js {
+            let mut tail = std::mem::take(&mut self.journal.entry(p.clone()).or_default().tail);
+            tail.lines(p, |l| {
+                if let Some((r, undo)) = self.texts.row(l) {
+                    self.take(p, r, undo, now);
+                }
+            });
+            self.journal.entry(p.clone()).or_default().tail = tail;
+        }
+        for (p, day) in &js {
+            if ((*day + 1) as f64) * 86400.0 < now - ROWS_WINDOW {
+                let j = self.journal.entry(p.clone()).or_default();
+                (j.rows, j.at) = Default::default();
+            }
+        }
+        o.open = self.open.values().map(|x| x.1.clone()).collect();
+        o.open.sort_by(|a, b| a.ts.total_cmp(&b.ts).then(a.id.cmp(&b.id)));
+        o.rows = self.journal.values().flat_map(|j| &j.rows).filter(|r| r.ts >= now - ROWS_WINDOW).cloned().collect();
+        o.rows.sort_by(|a, b| a.ts.total_cmp(&b.ts).then(a.id.cmp(&b.id)));
 
         for (p, _) in files(&store, "meter").iter().rev().take(2) {
             for m in last_lines(p, 256 * 1024).iter().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
@@ -216,7 +317,7 @@ impl Store {
                 }
                 // only real ones: judged by the evidence-based detection with a game of ours, or with a live game hold in them
                 let ours = super::fmt::names(&x["ours"]);
-                if !ours.is_empty() && yes(&x["judged"]) || o.rows.iter().any(|r| r.feature == "hold" && r.kind == "live" && r.ts >= a - 5.0 && r.ts <= b + 5.0) {
+                if !ours.is_empty() && yes(&x["judged"]) || o.rows.iter().any(|r| &*r.feature == "hold" && &*r.kind == "live" && r.ts >= a - 5.0 && r.ts <= b + 5.0) {
                     o.sessions.push(Session { a, b, ours, ongoing: false });
                 }
             }
@@ -230,6 +331,26 @@ impl Store {
         o
     }
 
+    /// One row of the journal into its file's rows and the changes in place.
+    fn take(&mut self, p: &Path, r: JRow, undo: Option<i64>, now: f64) {
+        if r.ts > now {
+            self.ahead.push((p.to_path_buf(), r, undo));
+            return;
+        }
+        if let Some(u) = undo {
+            if self.open.remove(&u).is_none() {
+                self.early.insert(u);
+            }
+        }
+        if &*r.kind == "live" && !self.early.remove(&r.id) {
+            self.open.insert(r.id, (p.to_path_buf(), Arc::new(r.clone())));
+        }
+        // of an older file only what tells a change still in place
+        if r.ts >= now - ROWS_WINDOW {
+            self.journal.entry(p.to_path_buf()).or_default().add(r);
+        }
+    }
+
     /// The 20 s steps in [from, to], oldest first.
     fn steps(&mut self, data: &Path, from: f64, to: f64) -> Vec<(i64, Agg)> {
         let fs = files(&data.join("store"), "samples");
@@ -241,11 +362,11 @@ impl Store {
         for (p, d) in fs.into_iter().filter(|(_, d)| *d >= day(from) && *d <= day(to)) {
             let _ = d;
             let e = self.load.entry(p.clone()).or_default();
-            let (over, text) = e.0.read(&p);
-            if over {
-                e.1.clear();
+            if e.0.over(&p) {
+                *e = Default::default();
             }
-            text.lines().for_each(|l| sample(l.as_bytes(), &mut e.1));
+            let (tail, steps) = (&mut e.0, &mut e.1);
+            tail.lines(&p, |l| sample(l.as_bytes(), steps));
             v.extend(e.1.range(k0..=k1).map(|(k, a)| (*k, *a)));
         }
         v.sort_by_key(|x| x.0);
@@ -434,13 +555,70 @@ mod tests {
         std::fs::write(store.join(format!("samples-{day}.jsonl")), (0..20).map(|i| line(now - 400 + i * 20, 50.0, ",\"games\":[\"g.exe\"]")).collect::<String>()).unwrap();
         let mut s = Store::default();
         let o = s.overview(&d, now as f64);
-        assert_eq!((o.rows.len(), o.open.len(), o.open[0].id), (3, 1, 2));
+        assert_eq!((total(&o.rows), o.open.len(), o.open[0].id), (3, 1, 2));
         assert!(o.sessions.len() == 1 && o.sessions[0].ongoing, "{:?}", o.sessions);
         // the undo of the second one is appended: only the new line is read
         use std::io::Write;
         std::fs::OpenOptions::new().append(true).open(store.join(format!("journal-{day}.jsonl"))).unwrap().write_all(row(4, "undo", json!(2)).as_bytes()).unwrap();
         let o = s.overview(&d, now as f64);
-        assert_eq!((o.rows.len(), o.open.len()), (4, 0));
+        assert_eq!((total(&o.rows), o.open.len()), (4, 0));
         assert!(s.overview(&d, now as f64 + 400.0).sessions.is_empty(), "a game last seen 7 minutes ago is not running");
+    }
+    /// Alike rows of the same second are one with their count; what closes a change is found over files and in rows
+    /// merged away; a file that is gone or started over, and a clock set back, leave nothing behind.
+    #[test]
+    fn a_flood_of_alike_rows_stays_small_and_counts_right() {
+        use std::io::Write;
+        let d = paceline::util::test_dir("window-flood");
+        let store = d.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let t0 = (1_800_000_000u64 / 86400 * 86400 + 86400) / 20 * 20;
+        let file = |t: u64| store.join(format!("journal-{}.jsonl", paceline::util::day_string(t)));
+        let row = |id: u64, ts: u64, kind: &str, why: &str, undo: Value| json!({"id": id, "ts": ts, "pid": id + 4, "exe": "a.exe", "kind": kind, "feature": "calm", "reason": why, "action": {"restrain": "calm"}, "undo_of": undo}).to_string() + "\n";
+        // yesterday: one change still in place, one that a row of today closes
+        std::fs::write(file(t0 - 100), row(1, t0 - 100, "live", "r", Value::Null) + &row(2, t0 - 100, "live", "r", Value::Null)).unwrap();
+        let mut t = row(3, t0, "undo", "r", json!(2));
+        for i in 0..30_000u64 {
+            t += &row(10 + i * 2, t0 + i / 1000, "live", if i % 1000 < 500 { "r" } else { "other" }, Value::Null);
+        }
+        for i in 0..30_000u64 {
+            t += &row(11 + i * 2, t0 + 29 + i / 30_000, "dropped", "r", json!(10 + i * 2));
+        }
+        assert!(t.len() as u64 > PART, "more than one part of the file");
+        std::fs::write(file(t0), &t).unwrap();
+        let mut s = Store::default();
+        let n = |o: &Overview, k: &str| total(o.rows.iter().filter(|r| &*r.kind == k));
+        let o = s.overview(&d, t0 as f64 + 40.0);
+        assert_eq!((n(&o, "live"), n(&o, "dropped"), n(&o, "undo")), (30_002, 30_000, 1));
+        assert_eq!(o.rows.len(), 1 + 1 + 30 * 2 + 1, "two alike yesterday; today 30 seconds of two live, and the dropped ones");
+        assert_eq!(o.open.iter().map(|r| r.id).collect::<Vec<_>>(), [1]);
+        assert!(o.rows.windows(2).all(|w| w[0].ts <= w[1].ts));
+        // read on: into a row already there; a row from later than now waits for its time
+        let mut f = std::fs::OpenOptions::new().append(true).open(file(t0)).unwrap();
+        f.write_all((row(90_001, t0 + 29, "dropped", "r", Value::Null) + &row(90_002, t0 + 100, "undo", "r", json!(1))).as_bytes()).unwrap();
+        let o2 = s.overview(&d, t0 as f64 + 41.0);
+        assert_eq!((n(&o2, "dropped"), o2.rows.len(), o2.open.len()), (30_001, o.rows.len(), 1));
+        assert_eq!(n(&o, "dropped"), 30_000, "what the window shows already does not change under it");
+        assert_eq!(s.overview(&d, t0 as f64 + 100.0).open.len(), 0);
+        assert_eq!(s.overview(&d, t0 as f64 + 50.0).open.len(), 1, "the clock went back");
+        // a change stamped ahead of now whose undo is stamped before it
+        f.write_all((row(90_003, t0 + 200, "live", "r", Value::Null) + &row(90_004, t0 + 110, "undo", "r", json!(90_003))).as_bytes()).unwrap();
+        assert_eq!([120, 210].map(|t| s.overview(&d, (t0 + t) as f64).open.len()), [0, 0]);
+        // what was done by turns stays by turns (a program's timeline lists it), also when only its case differs
+        let turn = |id: u64, exe: &str, why: &str| json!({"id": id, "ts": t0 + 211, "pid": 9, "exe": exe, "kind": "shadow", "feature": "calm", "reason": why, "action": "x"}).to_string() + "\n";
+        let turns = [("b.exe", "p"), ("c.exe", "p"), ("b.exe", "p"), ("b.exe", "q"), ("B.exe", "q"), ("b.exe", "q"), ("b.exe", "p")];
+        f.write_all(turns.iter().zip(90_010..).map(|((e, w), i)| turn(i, e, w)).collect::<String>().as_bytes()).unwrap();
+        let o = s.overview(&d, (t0 + 220) as f64);
+        let got: Vec<_> = o.rows.iter().filter(|r| &*r.kind == "shadow").map(|r| (r.id, &*r.exe, &*r.reason, r.n)).collect();
+        assert_eq!(got, [(90_011, "c.exe", "p", 1), (90_012, "b.exe", "p", 2), (90_013, "b.exe", "q", 1), (90_014, "B.exe", "q", 1), (90_015, "b.exe", "q", 1), (90_016, "b.exe", "p", 1)]);
+        // eight days on only a change in place counts of an old file; a file that is gone takes its changes along
+        let o = s.overview(&d, t0 as f64 + ROWS_WINDOW + 86400.0 * 2.0);
+        assert_eq!((o.rows.len(), o.open.len()), (0, 0));
+        std::fs::write(file(t0), row(5, t0, "live", "r", Value::Null)).unwrap();
+        let o = s.overview(&d, t0 as f64 + 100.0);
+        assert_eq!((n(&o, "live"), o.open.iter().map(|r| r.id).collect::<Vec<_>>()), (3, vec![1, 2, 5]), "started over: read again");
+        std::fs::remove_file(file(t0 - 100)).unwrap();
+        let o = s.overview(&d, t0 as f64 + 101.0);
+        assert_eq!((n(&o, "live"), o.open.len()), (1, 1));
     }
 }

@@ -422,6 +422,25 @@ mod tests {
         }
         n.kids.iter().for_each(|k| chart(k, found));
     }
+    /// Alike rows kept as one still count as the rows they stand for.
+    #[test]
+    fn the_overview_counts_every_row_of_a_merged_one() {
+        let row = |id, kind: &str, n| Arc::new(super::super::history::JRow { id, ts: 1000.0, pid: 9, n, what: Arc::new(super::super::history::What { kind: kind.into(), feature: "calm".into(), exe: "a.exe".into(), reason: "x; do this".into(), action: Arc::new(Value::Null), by_handle: false, who: "a.exe".into() }) });
+        let mut s = Set { out: PathBuf::new(), stem: String::new(), reply: None, dir: PathBuf::new(), bus: None, rules: None, games: None, memory: None, procs: Usage::default(), import: None, n: 0, bad: 0, store: Store::default() };
+        let mut a = s.app(&Shot { name: "", page: 0, dark: false, w: WIN_W, dpi: 96.0, range: 1, off: false, tweak: None });
+        a.d.now = Some(1010.0);
+        a.d.ov = Arc::new(super::super::history::Overview { rows: vec![row(1, "live", 40), row(41, "live", 2), row(43, "undo", 7), row(50, "unrestorable", 3)], ..Default::default() });
+        a.build();
+        let mut all = String::new();
+        fn read_all(n: &Node, all: &mut String) {
+            *all += &(n.words() + "\n");
+            n.kids.iter().for_each(|k| read_all(k, all));
+        }
+        read_all(&a.root, &mut all);
+        for w in ["Paceline: 42 changes, 7 undos.", "3 changes Paceline could not undo", "And 2 more on Details."] {
+            assert!(all.contains(w), "no {w:?} in {all}");
+        }
+    }
     #[test]
     fn the_busy_chart_comes_first_and_never_moves() {
         let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/fixtures");

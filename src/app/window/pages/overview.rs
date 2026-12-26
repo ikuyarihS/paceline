@@ -3,7 +3,7 @@
 //! changed now, the last day's changes and undos, and Paceline's own cost. Data: the engine's status while it answers, and
 //! the files on disk always, so the page says what is true while Paceline is off. The load card is busy.rs.
 use super::super::charts::*;
-use super::super::history::JRow;
+use super::super::history::{total, JRow};
 use super::*;
 use crate::base::{f, s};
 use crate::plugins::{all, is_on};
@@ -108,7 +108,7 @@ fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
     // calmed apps are changed as a whole, all their processes together
     let apps = groups(&open).len();
     let since = a.time() - 86400.0;
-    let day = |k: &str| a.d.ov.rows.iter().filter(|r| r.ts > since && r.kind == k).count();
+    let day = |k: &str| total(a.d.ov.rows.iter().filter(|r| r.ts > since && &*r.kind == k));
     let kpi = |n: usize, label: &str, role: C, sub: String| {
         col(vec![text(n.to_string(), XL, role).strong().tab(), text(label, SM, C::T1).strong(), text(sub, XS, C::T2)]).bg(C::S2).rad(8.0).pad(SP3, SP3, SP3, SP3)
     };
@@ -158,7 +158,7 @@ pub fn actions(a: &App) -> Vec<Item> {
     let stuck: Vec<(String, String)> = if st.is_object() {
         list(&st["could_not_undo"]).iter().map(|o| (or(&o["exe"], "-").to_string(), s(&o["fix"]).to_string())).collect()
     } else {
-        d.ov.rows.iter().filter(|r| r.kind == "unrestorable").map(|r| (r.exe.clone(), r.reason.rsplit("; ").next().unwrap_or("").to_string())).collect()
+        d.ov.rows.iter().filter(|r| &*r.kind == "unrestorable").flat_map(|r| std::iter::repeat_n((r.exe.to_string(), r.reason.rsplit("; ").next().unwrap_or("").to_string()), r.n as usize)).collect()
     };
     if let Some((exe, fix)) = stuck.last() {
         v.push(Item::new(format!("{} Paceline could not undo", count(stuck.len(), "change")), format!("{exe}: {fix}{}", if stuck.len() > 1 { format!(" And {} more on Details.", stuck.len() - 1) } else { String::new() }), "See how to fix", |a| a.show_page(DETAILS)));
@@ -197,7 +197,7 @@ fn notes(a: &App) -> Vec<Item> {
     let bare = |x: &str| x.to_lowercase().trim_end_matches(".exe").to_string();
     let never: Vec<String> = d.games.as_ref().map(|g| names(&g["never"]).iter().map(|x| bare(x)).collect()).unwrap_or_default();
     for x in d.ov.sessions.iter().filter(|x| x.b >= now - 86400.0) {
-        let held = d.ov.rows.iter().any(|r| r.feature == "hold" && r.kind == "live" && r.ts >= x.a && r.ts <= x.b);
+        let held = d.ov.rows.iter().any(|r| &*r.feature == "hold" && &*r.kind == "live" && r.ts >= x.a && r.ts <= x.b);
         let Some(exe) = x.ours.iter().find(|e| !never.contains(&bare(e))).filter(|_| held).cloned() else { continue };
         let e = exe.clone();
         v.push(Item::new(format!("Your jobs were paused for {exe}"), format!("{}, {}: Paceline took {exe} as a game. If it is not one, mark it so and it never pauses your jobs again.", day_hm(x.a), dur(x.b - x.a)), &format!("{exe} is not a game"), move |a| rules::game_act(a, &e, "never")).key(format!("session:{exe}:{}", x.a as i64)));
@@ -208,13 +208,13 @@ fn notes(a: &App) -> Vec<Item> {
     }
     // the memory rule: a job shell that keeps growing, one that was ended, RAM low with nothing to pause (the newest each)
     let mut seen: Vec<&str> = Vec::new();
-    for r in d.ov.rows.iter().rev().filter(|r| r.feature == "hold-memory" && r.ts >= now - 86400.0 && matches!(r.kind.as_str(), "reported" | "ended")) {
+    for r in d.ov.rows.iter().rev().filter(|r| &*r.feature == "hold-memory" && r.ts >= now - 86400.0 && matches!(&*r.kind, "reported" | "ended")) {
         let who = if r.pid == 0 { "" } else { &r.exe };
         if seen.contains(&who) {
             continue;
         }
         seen.push(who);
-        let t = if r.kind == "ended" { format!("Paceline ended {}", r.exe) } else if r.pid == 0 { "RAM is running out".into() } else { format!("{} keeps growing", r.exe) };
+        let t = if &*r.kind == "ended" { format!("Paceline ended {}", r.exe) } else if r.pid == 0 { "RAM is running out".into() } else { format!("{} keeps growing", r.exe) };
         v.push(Item::new(t, format!("{}: {}.", day_hm(r.ts), plain_why(&r.feature, &r.reason)), "See the Decisions log", |a| a.show_page(LOG)).key(format!("memory:{}:{}:{}", r.kind, r.exe, r.id)));
     }
     if let Some(b) = &d.bus {
@@ -455,8 +455,8 @@ fn doing(a: &App, st: &Value) -> Node {
     let modes = &st["modes"];
     let mut v = Vec::new();
     for k in parts_now(modes) {
-        let rows: Vec<&Arc<JRow>> = d.ov.rows.iter().filter(|r| r.ts > now - 3600.0 && (r.feature == k || k == "learner" && r.feature == "learner-kept")).collect();
-        let n = |kind: &str| rows.iter().filter(|r| r.kind == kind).count();
+        let rows: Vec<&Arc<JRow>> = d.ov.rows.iter().filter(|r| r.ts > now - 3600.0 && (&*r.feature == k || k == "learner" && &*r.feature == "learner-kept")).collect();
+        let n = |kind: &str| total(rows.iter().copied().filter(|r| &*r.kind == kind));
         let (live, would) = (n("live"), n("shadow"));
         // the rules part acts only on the owner's rules, and only with "Prioritize my games and listed apps" on
         let rd = d.rules.as_ref();
@@ -486,7 +486,7 @@ fn doing(a: &App, st: &Value) -> Node {
             g.dedup();
             Some(format!("Learning on {}, {} kept", count(g.len(), "game"), count(m.values().filter(|x| !x["kept"].is_null()).count(), "setting")))
         });
-        let slots = (0..12).map(|i| rows.iter().filter(|r| matches!(r.kind.as_str(), "live" | "shadow") && ((r.ts - now + 3600.0) / 300.0) as i32 == i).count()).collect();
+        let slots = (0..12).map(|i| total(rows.iter().copied().filter(|r| matches!(&*r.kind, "live" | "shadow") && ((r.ts - now + 3600.0) / 300.0) as i32 == i))).collect();
         let (name, desc) = part(k).unwrap();
         v.push(tile(name, desc, role, word, strip(slots, if role == C::Acc { C::Acc } else { C::Pc }, format!("{name}: actions per 5 minutes over the last hour")).bot(SP1), line, extra));
     }
@@ -512,10 +512,10 @@ type Group = (String, i64, Vec<Arc<JRow>>);
 fn groups(open: &[Arc<JRow>]) -> Vec<Group> {
     let mut v: Vec<Group> = Vec::new();
     for r in open {
-        let pid = if r.feature == "calm" { 0 } else { r.pid };
-        match v.iter_mut().find(|g| g.0 == r.exe && g.1 == pid) {
+        let pid = if &*r.feature == "calm" { 0 } else { r.pid as i64 };
+        match v.iter_mut().find(|g| g.0 == *r.exe && g.1 == pid) {
             Some(g) => g.2.push(r.clone()),
-            None => v.push((r.exe.clone(), pid, vec![r.clone()])),
+            None => v.push((r.exe.to_string(), pid, vec![r.clone()])),
         }
     }
     let newest = |g: &Group| g.2.iter().map(|r| r.ts).fold(0.0, f64::max);
@@ -560,12 +560,12 @@ fn impacted(a: &App) -> Node {
     card("What's impacted now", v)
 }
 /// Rows by outcome, in the order they are stacked.
-pub fn mix<'r>(rows: impl Iterator<Item = &'r str>) -> Vec<(C, usize)> {
+fn mix<'r>(rows: impl Iterator<Item = &'r Arc<JRow>>) -> Vec<(C, usize)> {
     let mut n: Vec<(&str, usize)> = Vec::new();
-    for k in rows {
-        match n.iter_mut().find(|x| x.0 == k) {
-            Some(x) => x.1 += 1,
-            None => n.push((k, 1)),
+    for r in rows {
+        match n.iter_mut().find(|x| x.0 == &*r.kind) {
+            Some(x) => x.1 += r.n as usize,
+            None => n.push((&r.kind, r.n as usize)),
         }
     }
     n.sort_by_key(|x| OUTCOMES.iter().position(|o| *o == x.0).unwrap_or(99));
@@ -573,14 +573,14 @@ pub fn mix<'r>(rows: impl Iterator<Item = &'r str>) -> Vec<(C, usize)> {
 }
 fn day_card(a: &App) -> Node {
     let from = a.time() - 86400.0;
-    let day: Vec<&Arc<JRow>> = a.d.ov.rows.iter().filter(|r| r.ts > from && DAY_KINDS.contains(&r.kind.as_str())).collect();
-    let n = |k: &str| day.iter().filter(|r| r.kind == k).count();
+    let day: Vec<&Arc<JRow>> = a.d.ov.rows.iter().filter(|r| r.ts > from && DAY_KINDS.contains(&&*r.kind)).collect();
+    let n = |k: &str| total(day.iter().copied().filter(|r| &*r.kind == k));
     if day.is_empty() {
         return card("Changes and undos, last 24 h", vec![text("No changes or undos in the last 24 h.", SM, C::T2).m(0.0, -SP2, 0.0, 0.0)]);
     }
     let bad = n("failed") + n("unrestorable");
     let sub = format!("{} and {} undone in the last 24 h, one for each process and setting{}. One column per hour.", count(n("live"), "change"), n("undo"), if bad > 0 { format!(", {bad} failed or could not be undone") } else { String::new() });
-    let b = (0..24).map(|i| mix(day.iter().filter(|r| ((r.ts - from) / 3600.0) as i32 == i).map(|r| r.kind.as_str()))).collect();
+    let b = (0..24).map(|i| mix(day.iter().filter(|r| ((r.ts - from) / 3600.0) as i32 == i).copied())).collect();
     card("Changes and undos, last 24 h", vec![
         text(sub.clone(), SM, C::T2).m(0.0, -SP2, 0.0, SP3),
         columns(b, 86400.0, 150.0, format!("Changes and undos per hour over the last 24 hours: {sub}")),

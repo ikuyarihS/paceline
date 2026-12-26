@@ -59,7 +59,7 @@ pub struct Usage {
     pub write_bytes: u64,
     /// creation time (100 ns)
     pub created: u64,
-    /// read, write and other operations so far
+    /// read and write operations so far
     pub io_ops: u64,
     /// memory only this process uses (its commit charge)
     pub private: u64,
@@ -85,7 +85,7 @@ unsafe fn usage_of(h: HANDLE) -> Option<Usage> {
         working_set: m.WorkingSetSize as u64,
         write_bytes: io.WriteTransferCount,
         created: ft(&c),
-        io_ops: io.ReadOperationCount + io.WriteOperationCount + io.OtherOperationCount,
+        io_ops: io.ReadOperationCount + io.WriteOperationCount,
         private: m.PagefileUsage as u64,
     })
 }
@@ -466,8 +466,6 @@ pub struct Snap {
     pub private_ws: u64,
     pub working_set: u64,
     pub write_bytes: u64,
-    /// read, write and other operations so far
-    pub all_ops: u64,
     /// its commit charge
     pub private: u64,
     /// its threads that can run and wait for a core
@@ -476,7 +474,7 @@ pub struct Snap {
 impl Snap {
     /// The same figures `usage` reads by opening the process.
     pub fn usage(&self) -> Usage {
-        Usage { cpu_100ns: self.cpu_100ns, working_set: self.working_set, write_bytes: self.write_bytes, created: self.created, io_ops: self.all_ops, private: self.private }
+        Usage { cpu_100ns: self.cpu_100ns, working_set: self.working_set, write_bytes: self.write_bytes, created: self.created, io_ops: self.ops, private: self.private }
     }
 }
 
@@ -525,7 +523,6 @@ pub fn snapshot() -> Vec<Snap> {
             private_ws: u64_at(8),
             working_set: u64_at(144),
             write_bytes: u64_at(240),
-            all_ops: u64_at(208) + u64_at(216) + u64_at(224),
             private: u64_at(184),
             // SYSTEM_THREAD_INFORMATION follows, 80 bytes each, the state at 68: 1 ready, 7 deferred ready
             ready: (0..u32_at(4) as usize).map(|t| 256 + t * 80 + 68).filter(|o| off + o + 4 <= end && matches!(u32_at(*o), 1 | 7)).count() as u32,
@@ -876,24 +873,25 @@ pub fn disk0_idle(c: &mut Gpu) -> Option<f64> {
     c.sample().first().map(|v| v.1.clamp(0.0, 100.0).round())
 }
 
-/// How fast disk0 answers: the average time per transfer since the previous read, and the transfers waiting now
-/// (governor2.ps1 `slowDisk`). None at the first read, after a pause of 15 s between two reads (the average would
+/// How fast disk0 answers: how long a transfer took since the previous read, and the
+/// transfers waiting now. None at the first read, after a pause of 15 s between two reads (the average would
 /// mix in another time), and when a counter is not there.
 pub struct DiskGauge {
     ms: Gpu,
     queue: Gpu,
+    per_sec: Gpu,
     at: std::time::Instant,
     warm: bool,
 }
 impl DiskGauge {
     pub fn new() -> DiskGauge {
-        DiskGauge { ms: Gpu::with_path("\\PhysicalDisk(0*)\\Avg. Disk sec/Transfer"), queue: Gpu::with_path("\\PhysicalDisk(0*)\\Current Disk Queue Length"), at: std::time::Instant::now(), warm: false }
+        DiskGauge { ms: Gpu::with_path("\\PhysicalDisk(0*)\\Avg. Disk sec/Transfer"), queue: Gpu::with_path("\\PhysicalDisk(0*)\\Current Disk Queue Length"), per_sec: Gpu::with_path("\\PhysicalDisk(0*)\\Disk Transfers/sec"), at: std::time::Instant::now(), warm: false }
     }
     pub fn read(&mut self) -> Option<crate::jobs::DiskReading> {
-        let (ms, queue) = (self.ms.sample().first()?.1 * 1000.0, self.queue.sample().first()?.1);
+        let (ms, queue, per_sec) = (self.ms.sample().first()?.1 * 1000.0, self.queue.sample().first()?.1, self.per_sec.sample().first()?.1);
         let fresh = std::mem::replace(&mut self.warm, true) && self.at.elapsed().as_millis() as u64 <= crate::jobs::GAP_MS;
         self.at = std::time::Instant::now();
-        (fresh && ms.is_finite() && queue.is_finite()).then_some(crate::jobs::DiskReading { ms, queue })
+        (fresh && ms.is_finite() && queue.is_finite()).then(|| crate::jobs::DiskReading::of(ms, queue, per_sec))
     }
 }
 impl Default for DiskGauge {

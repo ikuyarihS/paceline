@@ -2,7 +2,7 @@
 //! row opens what Paceline did to that program), each core, and what uses the memory.
 use super::super::charts::*;
 use super::super::data::RANGES;
-use super::super::history::JRow;
+use super::super::history::{total, JRow};
 use super::super::procs::Group;
 use super::*;
 use std::sync::Arc;
@@ -69,7 +69,8 @@ pub fn page(a: &App) -> Node {
     if i == 0 {
         games.extend(live_games(&d.reply["history"]));
     }
-    let at = |k: &str| d.ov.rows.iter().filter(|r| r.kind == k && r.ts >= from && r.ts <= now).map(|r| r.ts).collect::<Vec<_>>();
+    let of = |k: &'static str| d.ov.rows.iter().filter(move |r| &*r.kind == k && r.ts >= from && r.ts <= now);
+    let at = |k| of(k).map(|r| r.ts).collect::<Vec<_>>();
     let c = Range {
         from,
         to: now,
@@ -89,7 +90,7 @@ pub fn page(a: &App) -> Node {
     let n: f64 = c.steps.iter().map(|s| s.n as f64).sum();
     let inside: Vec<_> = games.iter().filter(|g| g.1 > from && g.0 < now).collect();
     let gm = inside.iter().map(|g| g.1.min(now) - g.0.max(from)).sum::<f64>() / 60.0;
-    let tail = format!("{} Paceline: {}, {}.", if inside.is_empty() { "No game sessions.".into() } else { format!("{} ({}).", count(inside.len(), "game session"), mins(gm)) }, count(c.changes.len(), "change"), count(c.undos.len(), "undo"));
+    let tail = format!("{} Paceline: {}, {}.", if inside.is_empty() { "No game sessions.".into() } else { format!("{} ({}).", count(inside.len(), "game session"), mins(gm)) }, count(total(of("live")), "change"), count(total(of("undo")), "undo"));
     let (bold, rest) = if n == 0.0 {
         (String::new(), format!("No load samples in {}. {tail}", SUBS[i].0))
     } else {
@@ -277,14 +278,14 @@ fn timeline(a: &App, g: &Group, open: &[Arc<JRow>], where_: &str) -> Node {
         return col(v).m(18.0, SP1, 0.0, SP3);
     }
     let only = a.l.changes_only;
-    let changes = rows.iter().filter(|r| CHANGES.contains(&r.kind.as_str())).count();
-    v.push(row(SP3, vec![text(format!("{}, {} (done, undone, blocked or failed)", count(rows.len(), "action"), count(changes, "change")), SM, C::T2).strong().star().mid(), ctl(Look::Pill, &format!("only-{}", g.name), "Changes only", |a| a.l.changes_only = !a.l.changes_only).on(only).name("Show changes only, hide what was only logged")]).m(0.0, SP3, 0.0, SP1));
+    let changes = total(rows.iter().copied().filter(|r| CHANGES.contains(&&*r.kind)));
+    v.push(row(SP3, vec![text(format!("{}, {} (done, undone, blocked or failed)", count(total(rows.iter().copied()), "action"), count(changes, "change")), SM, C::T2).strong().star().mid(), ctl(Look::Pill, &format!("only-{}", g.name), "Changes only", |a| a.l.changes_only = !a.l.changes_only).on(only).name("Show changes only, hide what was only logged")]).m(0.0, SP3, 0.0, SP1));
     let mut lines: Vec<(&Arc<JRow>, String, usize, i64)> = Vec::new();
-    for r in rows.iter().filter(|r| !only || CHANGES.contains(&r.kind.as_str())) {
+    for r in rows.iter().filter(|r| !only || CHANGES.contains(&&*r.kind)) {
         let (t, day) = (sentence(&r.kind, &r.feature, &r.action, &r.reason), local(r.ts).day);
         match lines.last_mut().filter(|l| l.1 == t && l.3 == day && l.0.kind == r.kind) {
-            Some(l) => l.2 += 1,
-            None => lines.push((r, t, 1, day)),
+            Some(l) => l.2 += r.n as usize,
+            None => lines.push((r, t, r.n as usize, day)),
         }
     }
     if lines.is_empty() {
@@ -426,7 +427,7 @@ fn days(a: &App) -> Node {
             if !narrow {
                 let g: Vec<_> = a.d.ov.sessions.iter().filter(|x| x.a >= t0 && x.a < t1).collect();
                 c.push(text(if g.is_empty() { "none".into() } else { format!("{} ({})", g.len(), mins(g.iter().map(|x| x.b - x.a).sum::<f64>() / 60.0)) }, SM, C::T1).one());
-                c.push(text(a.d.ov.rows.iter().filter(|r| r.kind == "live" && r.ts >= t0 && r.ts < t1).count().to_string(), SM, C::T1).one());
+                c.push(text(total(a.d.ov.rows.iter().filter(|r| &*r.kind == "live" && r.ts >= t0 && r.ts < t1)).to_string(), SM, C::T1).one());
             }
         }
         v.push(hair());

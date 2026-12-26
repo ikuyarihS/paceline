@@ -40,13 +40,37 @@ pub mod fans {
         let o = crate::util::hidden("reg.exe").args(["query", crate::startup::RUN_KEY, "/v", "FanCurveApp"]).output().ok()?;
         let out = String::from_utf8_lossy(&o.stdout).to_string();
         let from_run = out.lines().find_map(|l| l.trim_start().strip_prefix("FanCurveApp").map(|r| r.trim_start().trim_start_matches("REG_SZ").trim().to_string())).and_then(|v| dir_of_command(&v)).map(home);
-        from_run.or_else(|| crate::util::fixed_drives().into_iter().flat_map(|d| ["Program Files (x86)", "Program Files"].map(|f| d.join(f).join("auto-fan-curve"))).find(|p| p.exists()))
+        // a value left behind by a fan app that was moved or deleted names no folder
+        from_run.filter(|d| d.exists()).or_else(|| crate::util::fixed_drives().into_iter().flat_map(|d| ["Program Files (x86)", "Program Files"].map(|f| d.join(f).join("auto-fan-curve"))).find(|p| p.exists()))
     }
 
     /// The Rust fan app sits in a folder of its own (`rust`) inside the one with the settings and status files.
     pub fn home(dir: PathBuf) -> PathBuf {
         let up = dir.parent().filter(|p| !dir.join("fan-curve.json").exists() && p.join("fan-curve.json").exists()).map(Path::to_path_buf);
         up.unwrap_or(dir)
+    }
+
+    /// Where the fan app is. Not there: looked for again every 30 s (a look starts reg.exe), so one that is installed, or
+    /// set to start with Windows, while the plugin runs is found without switching the plugin off and on.
+    #[derive(Default)]
+    pub struct Finder {
+        dir: Option<PathBuf>,
+        wait: u32,
+    }
+    impl Finder {
+        /// Called at every publish (5 s).
+        pub fn dir(&mut self, look: impl FnOnce() -> Option<PathBuf>) -> Option<&Path> {
+            if self.dir.as_ref().is_some_and(|d| !d.exists()) {
+                (self.dir, self.wait) = (None, 0);
+            }
+            if self.dir.is_none() {
+                if self.wait == 0 {
+                    (self.dir, self.wait) = (look().filter(|d| d.exists()), 6);
+                }
+                self.wait -= 1;
+            }
+            self.dir.as_deref()
+        }
     }
 
     /// `"<dir>\FanCurveApp.exe" --tray` -> `<dir>`.
@@ -107,25 +131,37 @@ pub mod fans {
 
     /// Who sets the fan speed: `{"by":"app","rpm":N}` when the fan app wrote a target in its
     /// log's last line (fresh: it or the csv written in the last 2 minutes) or pinned one in fan-control.json,
-    /// `{"by":"firmware"}` when it wrote none (the PC's firmware then runs the fan), null when
-    /// there is no fan app log at all. Log lines look like
-    /// `... avg=46.3 -> 2200 rpm | ...` or `... target=2300 unchanged | ...`.
+    /// `{"by":"firmware"}` when it wrote none, or only watches: `target=4100 monitor-only fan=- | ...` (the PC's firmware
+    /// then runs the fan), null when there is no fan app log at all. Log lines look like
+    /// `... avg=46.3 -> 2200 rpm | ...` or `... target=2300 unchanged | ...`. A PC whose fan app drives single fans has
+    /// `headers: CPU Fan -> 70% (cpu 71.4 C)` too, for long stretches nothing else: the fan app then, with the last
+    /// target when there is one.
     pub fn control(log_tail: Option<&str>, log_fresh: bool, control: Option<&str>) -> Value {
+        // of this run of the fan app only: before its start another one may have driven, or watched
+        let run = || log_tail.unwrap_or("").lines().rev().take_while(|l| !l.contains(" start pid="));
+        let drives = run().any(|l| l.contains(" headers: ") && !l.contains("dry-run") && l.split_once(" -> ").is_some_and(|(_, s)| s.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('%')));
+        let target = run().find_map(|l| {
+            let head = l.split('|').next().unwrap_or(l);
+            let after = |key: &str| head.find(key).map(|i| &head[i + key.len()..]);
+            let num = |s: &str| s.trim_start().split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<i64>().ok());
+            let rpm = after("-> ").filter(|s| s.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(" rpm")).and_then(num).or_else(|| after("target=").and_then(num))?;
+            Some((rpm, head.contains(" monitor-only")))
+        });
+        if matches!(target, Some((_, true))) && !drives {
+            return json!({"by": "firmware"});
+        }
         let pin = control
             .and_then(|c| serde_json::from_str::<Value>(crate::util::strip_bom(c)).ok())
             .and_then(|c| c["pinRpm"].as_f64().or_else(|| c["pin"].as_f64()));
         if let Some(rpm) = pin {
             return json!({"by": "app", "rpm": rpm.round() as i64, "pinned": true});
         }
-        let Some(tail) = log_tail else { return Value::Null };
-        let rpm = tail.lines().rev().filter(|l| !l.trim().is_empty()).take(20).find_map(|l| {
-            let head = l.split('|').next().unwrap_or(l);
-            let after = |key: &str| head.find(key).map(|i| &head[i + key.len()..]);
-            let num = |s: &str| s.trim_start().split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<i64>().ok());
-            after("-> ").and_then(num).or_else(|| after("target=").and_then(num))
-        });
-        match rpm {
-            Some(r) if log_fresh => json!({"by": "app", "rpm": r}),
+        if log_tail.is_none() {
+            return Value::Null;
+        }
+        match target {
+            Some((r, false)) if log_fresh => json!({"by": "app", "rpm": r}),
+            _ if log_fresh && drives => json!({"by": "app"}),
             _ => json!({"by": "firmware"}),
         }
     }
@@ -152,13 +188,13 @@ pub mod fans {
             Some(format!("{head}\n{last}"))
         });
         let mut s = signals(rd("fan-status.json").as_deref(), rd("fan-auto.json").as_deref(), rd("fan-live.json").filter(|_| new("fan-live.json")).as_deref(), csv.as_deref(), fresh);
-        // the log grows too: its last 8 KB
+        // the log grows too: its last 32 KB (single fans fill 8 KB in minutes, with no target among their lines)
         let log = dir.join("fan-curve.log");
         let log_fresh = new("fan-curve.log");
         let tail = std::fs::File::open(&log).ok().and_then(|mut f| {
             use std::io::{Read, Seek, SeekFrom};
             let len = f.metadata().ok()?.len();
-            f.seek(SeekFrom::Start(len.saturating_sub(8192))).ok()?;
+            f.seek(SeekFrom::Start(len.saturating_sub(32768))).ok()?;
             let mut b = Vec::new();
             f.read_to_end(&mut b).ok()?;
             Some(String::from_utf8_lossy(&b).into_owned())
@@ -327,6 +363,44 @@ mod tests {
         assert_eq!(fans::control(Some("2026-12-21 ambient: outdoor=16 C\n"), true, None), json!({"by": "firmware"}), "a log with no target");
         assert_eq!(fans::control(None, false, Some(r#"{"pinRpm":1800}"#))["rpm"], 1800, "a pinned speed is a target");
         assert!(fans::control(None, false, None).is_null(), "no fan app log: nothing to say");
+        // a fan app that only watches names the speed it would set: nobody set it, pinned or not
+        let watch = "2026-12-26 10:42:45 cpu=66 gpu= avg=66.3 target=4000 monitor-only fan=- | curve=3700 final=4000 profile=Balanced monitor-only\n\
+                     2026-12-26 10:42:51 learn: fan (Balanced): 4.0 C under target: -1% (quieter)\n";
+        assert_eq!(fans::control(Some(watch), true, Some(free)), json!({"by": "firmware"}));
+        assert_eq!(fans::control(Some(watch), true, Some(r#"{"pinRpm":1800}"#)), json!({"by": "firmware"}));
+        let drives = format!("{watch}2026-12-26 11:00:00 cpu=66 gpu= avg=66.3 -> 4100 rpm | curve=4100\n");
+        assert_eq!(fans::control(Some(&drives), true, Some(free)), json!({"by": "app", "rpm": 4100}), "it drives again");
+        // the percent of a single fan is no rpm, however many of these lines came since
+        let many = format!("{log}{}", "2026-12-26 10:42:22 headers: CPU Optional Fan -> 70% (cpu 71.4 C)\n".repeat(30));
+        assert_eq!(fans::control(Some(&many), true, Some(free)), json!({"by": "app", "rpm": 2200}));
+        let one = "2026-12-26 10:42:22 headers: CPU Optional Fan -> 70% (cpu 71.4 C)\n";
+        assert_eq!(fans::control(Some(&one.repeat(30)), true, Some(free)), json!({"by": "app"}), "single fans only: the fan app, no made-up rpm");
+        assert_eq!(fans::control(Some(one), false, Some(free)), json!({"by": "firmware"}), "stopped");
+        assert_eq!(fans::control(Some(&format!("{watch}{one}")), true, Some(free)), json!({"by": "app"}), "watches one fan, drives the others");
+        assert_eq!(fans::control(Some(&format!("{one}{watch}")), true, Some(free)), json!({"by": "app"}), "in either order");
+        let dry = one.replace("(cpu 71.4 C)", "(cpu 71.4 C) (dry-run, not written)");
+        assert_eq!(fans::control(Some(&format!("{watch}{dry}")), true, Some(free)), json!({"by": "firmware"}));
+        let again = format!("{one}{log}2026-12-26 10:42:40 start pid=5 admin=True dryRun=False\n");
+        assert_eq!(fans::control(Some(&format!("{again}{watch}")), true, Some(free)), json!({"by": "firmware"}), "it drove before its restart");
+    }
+    #[test]
+    fn fans_app_set_up_later_is_found() {
+        let d = std::env::temp_dir().join(format!("paceline-fans-later-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (mut f, mut looks) = (fans::Finder::default(), 0);
+        for _ in 0..12 {
+            assert!(f.dir(|| { looks += 1; None }).is_none());
+        }
+        assert_eq!(looks, 2, "one look every 6 publishes");
+        assert_eq!(f.dir(|| Some(d.clone())), Some(d.as_path()));
+        assert_eq!(f.dir(|| panic!("found: no more looks")), Some(d.as_path()));
+        std::fs::remove_dir_all(&d).unwrap();
+        // its Start with Windows value still names the folder
+        looks = 0;
+        for _ in 0..12 {
+            assert!(f.dir(|| { looks += 1; Some(d.clone()) }).is_none());
+        }
+        assert_eq!(looks, 2, "taken away: looked for at once, then every 6 publishes");
     }
     #[test]
     fn fans_dir_comes_from_the_fan_apps_run_value() {

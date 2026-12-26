@@ -90,7 +90,7 @@ fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
         if !ac.is_empty() {
             t += &format!(" Anti-cheat running ({}): games are left untouched.", ac.join(", "));
         }
-        if let Some(b) = d.bus.as_ref().map(|b| &b["signals"]["fans.control"]["value"]).filter(|v| v.is_object()) {
+        if let Some(b) = d.bus.as_ref().filter(|_| plugins::runs(a, "fans")).map(|b| &b["signals"]["fans.control"]["value"]).filter(|v| v.is_object()) {
             if let Some((_, w)) = plugins::signal("fans.control", b) {
                 let mut c = w.chars();
                 t += &format!(" Fan speed set by {}{}", c.next().map(|x| x.to_lowercase().to_string()).unwrap_or_default(), c.as_str());

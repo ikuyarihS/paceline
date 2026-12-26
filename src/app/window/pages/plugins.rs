@@ -42,12 +42,16 @@ fn fan_control(v: &Value) -> Option<String> {
     if v["by"] == "firmware" {
         return Some("The firmware: the fan app sets no fan speed here, so the PC runs the fan itself.".into());
     }
-    let rpm = num(&v["rpm"]).map_or("a speed".into(), |r| format!("{r:.0} rpm"));
+    let Some(rpm) = num(&v["rpm"]).map(|r| format!("{r:.0} rpm")) else { return Some("The fan app: each fan by its own curve.".into()) };
     Some(if yes(&v["pinned"]) { format!("The fan app: pinned at {rpm}.") } else { format!("The fan app: {rpm} now.") })
 }
 /// It published within the last 15 seconds.
 pub fn live(a: &App, name: &str) -> bool {
     a.d.bus.as_ref().and_then(|b| num(&b["plugins"][name]["age_s"])).is_some_and(|x| x < 15.0)
+}
+/// Switched on and published lately: the bus keeps the last values of one that is off or has stopped.
+pub fn runs(a: &App, name: &str) -> bool {
+    live(a, name) && plugins::all().iter().any(|p| p.name == name && plugins::is_on(p))
 }
 
 pub fn page(a: &App) -> Node {
@@ -67,9 +71,9 @@ pub fn page(a: &App) -> Node {
         } else {
             state_tag(C::Warn, "Not responding")
         };
-        let mut sees: Vec<Node> = p.publishes.iter().filter(|k| bus["signals"][k.as_str()]["from"] == p.name.as_str()).filter_map(|k| signal(k, &bus["signals"][k.as_str()]["value"])).map(|(k, t)| row2(&k, t)).collect();
+        let mut sees: Vec<Node> = p.publishes.iter().filter(|k| on && up && bus["signals"][k.as_str()]["from"] == p.name.as_str()).filter_map(|k| signal(k, &bus["signals"][k.as_str()]["value"])).map(|(k, t)| row2(&k, t)).collect();
         if sees.is_empty() {
-            sees.push(text(if on { "Nothing yet." } else { "Nothing: it is off." }, SM, C::T2));
+            sees.push(text(if !on { "Nothing: it is off." } else if up { "Nothing yet." } else { "Nothing: no word from it lately." }, SM, C::T2));
         }
         let me = &bus["plugins"][p.name.as_str()];
         let cost = if up { format!("Costs {} CPU and {} of memory.", num(&me["cpu_pct"]).map_or("-".into(), |x| ink(charts::budget_ink(x, overview::BUDGET_CPU), format!("{x:.2}%"))), num(&me["ram_mb"]).map_or("-".into(), |x| ink(charts::budget_ink(x, overview::BUDGET_RAM), format!("{x:.0} MB")))) } else { "Costs nothing while it is not running.".into() };
@@ -77,7 +81,9 @@ pub fn page(a: &App) -> Node {
         v.push(plugin_card(&p.title, tag, ctl(Look::Switch, &key.clone(), &p.title, move |a| set_plugin(a, &key, q.clone(), !on)).on(on).off(a.busy(&format!("plug-{}", p.name))), vec![], &p.description, sees, cost, &format!("{}.", p.changes), &format!("{}.", p.undo), vec![]));
     }
     v.push(memory_card(a));
-    let mut sig: Vec<Node> = bus["signals"].as_object().into_iter().flatten().filter_map(|(k, x)| Some((k, x, signal(k, &x["value"])?))).map(|(k, x, (label, t))| col(vec![said(&label, &t, MD, C::T1), text(format!("{k} from {}, {} ago", or(&x["from"], "?"), dur(f(&x["age_s"]))), SM, C::T3)]).bot(SP2)).collect();
+    // a program without a plugin file may publish too: it is listed
+    let quiet: Vec<&str> = all.iter().filter(|p| !(live(a, &p.name) && plugins::is_on(p))).map(|p| p.name.as_str()).collect();
+    let mut sig: Vec<Node> = bus["signals"].as_object().into_iter().flatten().filter(|(_, x)| !quiet.iter().any(|n| x["from"] == *n)).filter_map(|(k, x)| Some((k, x, signal(k, &x["value"])?))).map(|(k, x, (label, t))| col(vec![said(&label, &t, MD, C::T1), text(format!("{k} from {}, {} ago", or(&x["from"], "?"), dur(f(&x["age_s"]))), SM, C::T3)]).bot(SP2)).collect();
     if sig.is_empty() {
         sig.push(text("No signal yet: plugins publish within a few seconds of starting.", SM, C::T2));
     }

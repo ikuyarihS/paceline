@@ -1,6 +1,7 @@
 //! The pages. Each is a function from what the window knows (App) to a tree of nodes; the words are the web view's.
 mod acted;
 mod busy;
+mod care;
 mod details;
 mod overview;
 pub mod plugins;

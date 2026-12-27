@@ -699,12 +699,23 @@ mod tests {
             (Action::Priority(Priority::AboveNormal), Action::Restrain(Restraint::Calm)),
             (Action::Priority(Priority::Normal), Action::Suspend),
         ];
-        // A job governor on the test machine (governor2) may re-prioritise this test's own child
-        // between two reads; journaled == returned is one read and is checked strictly on every
-        // attempt, the comparisons against a separate read need one quiet attempt out of five.
+        // A Paceline (or governor2) that runs on the test machine may take this child for one of its jobs and lower it
+        // between any two calls: CPU, disk and memory priority at once, and it lowers it again when it is raised. So every
+        // attempt starts from values this test has just set, all of them, and the comparisons need one attempt nobody
+        // interfered with, over up to 6 s. journaled == returned is one read and is checked strictly every time.
+        let fresh = |w: &mut WinActuator| {
+            for a in [Action::Priority(Priority::Normal), Action::IoPriority(IoPriority::Normal)] {
+                w.change(pid, who, &a, &mut |_| Ok(())).unwrap_or_else(|e| panic!("reset {a:?}: {e}"));
+            }
+            win::raw_memory_priority(pid, 5).unwrap();
+        };
+        const TRIES: u64 = 40;
+        let pause = |n: u64| std::thread::sleep(std::time::Duration::from_millis(if n < 5 { 0 } else { 170 }));
         for (setup, act) in &cases {
             let mut last = String::new();
-            for attempt in 0..5 {
+            for attempt in 0..TRIES {
+                pause(attempt);
+                fresh(&mut w);
                 w.change(pid, who, setup, &mut |_| Ok(())).unwrap_or_else(|e| panic!("setup {setup:?}: {e}"));
                 let b = w.state(pid, act).unwrap_or_else(|e| panic!("before {act:?}: {e}"));
                 let mut journaled = String::new();
@@ -730,7 +741,9 @@ mod tests {
         // a slowed app keeps its disk priority, and has all of its own back after
         for (level, memory) in [(Restraint::Light, 5), (Restraint::Calm, crate::pressure::CALM_MEMORY)] {
             let act = Action::Restrain(level);
-            let ok = (0..5).any(|_| {
+            let ok = (0..TRIES).any(|n| {
+                pause(n);
+                fresh(&mut w);
                 w.change(pid, who, &Action::IoPriority(IoPriority::Normal), &mut |_| Ok(())).unwrap();
                 w.change(pid, who, &Action::Priority(Priority::Normal), &mut |_| Ok(())).unwrap();
                 let b = w.change(pid, who, &act, &mut |_| Ok(())).unwrap();
@@ -746,7 +759,9 @@ mod tests {
         for class in [Priority::BelowNormal, Priority::Idle] {
             let own = (class.class(), 1, 2);
             let calm = Action::Restrain(Restraint::Calm);
-            let ok = (0..5).any(|_| {
+            let ok = (0..TRIES).any(|n| {
+                pause(n);
+                fresh(&mut w);
                 w.change(pid, who, &Action::Priority(class), &mut |_| Ok(())).unwrap();
                 w.change(pid, who, &Action::IoPriority(IoPriority::Low), &mut |_| Ok(())).unwrap();
                 win::raw_memory_priority(pid, 2).unwrap();
@@ -763,7 +778,9 @@ mod tests {
         let mem = || crate::collectors::live::priorities(pid).unwrap().2;
         let full = Action::Restrain(Restraint::Full);
         for own in [3, 5] {
-            let ok = (0..5).any(|_| {
+            let ok = (0..TRIES).any(|n| {
+                pause(n);
+                fresh(&mut w);
                 win::raw_memory_priority(pid, own).unwrap();
                 let b = w.change(pid, who, &full, &mut |_| Ok(())).unwrap();
                 let low = mem();
@@ -774,7 +791,9 @@ mod tests {
         }
         // the engine's own way back to normal; a higher class stays (here on the test's child, as if it were the engine)
         for (class, want) in [(Priority::Idle, 0x20), (Priority::BelowNormal, 0x20), (Priority::AboveNormal, 0x8000)] {
-            let ok = (0..5).any(|_| {
+            let ok = (0..TRIES).any(|n| {
+                pause(n);
+                fresh(&mut w);
                 w.change(pid, who, &Action::Restrain(Restraint::Full), &mut |_| Ok(())).unwrap();
                 w.change(pid, who, &Action::Priority(class), &mut |_| Ok(())).unwrap();
                 not_lowered(pid) && crate::collectors::live::priorities(pid) == Some((want, 2, 5)) && !not_lowered(pid)
@@ -782,10 +801,17 @@ mod tests {
             assert!(ok, "{class:?} is not put right");
         }
         // a journal write that fails writes nothing
-        let before = w.state(pid, &Action::Priority(Priority::High)).unwrap();
-        let r = w.change(pid, who, &Action::Priority(Priority::High), &mut |_| Err("disk full".into()));
-        assert_eq!(r, Err(ActError::Journal("disk full".into())));
-        assert_eq!(w.state(pid, &Action::Priority(Priority::High)).unwrap(), before);
+        let ok = (0..TRIES).any(|n| {
+            pause(n);
+            fresh(&mut w);
+            let before = w.state(pid, &Action::Priority(Priority::High)).unwrap();
+            let r = w.change(pid, who, &Action::Priority(Priority::High), &mut |_| Err("disk full".into()));
+            assert_eq!(r, Err(ActError::Journal("disk full".into())));
+            let after = w.state(pid, &Action::Priority(Priority::High)).unwrap();
+            assert_ne!(after, "0x80", "it was written");
+            before == "0x20" && after == before
+        });
+        assert!(ok, "a change that was not journaled changed something");
     }
 
     /// A pause made by handle holds, stays apart from another program's suspend, ends when the engine's side of

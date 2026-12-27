@@ -15,15 +15,21 @@ pub struct Item {
     detail: String,
     button: Option<(String, Do)>,
     primary: bool,
+    /// a second, smaller thing to do
+    also: Option<(String, Do)>,
     /// what it is about, for its dismiss x (app.json "dismissed"): a new cause has a new key and shows again
     key: Option<String>,
 }
 impl Item {
     fn new(title: impl Into<String>, detail: impl Into<String>, button: &str, act: impl Fn(&mut App) + 'static) -> Item {
-        Item { title: title.into(), detail: detail.into(), button: (!button.is_empty()).then(|| (button.to_string(), Box::new(act) as Do)), primary: false, key: None }
+        Item { title: title.into(), detail: detail.into(), button: (!button.is_empty()).then(|| (button.to_string(), Box::new(act) as Do)), primary: false, also: None, key: None }
     }
     fn first(mut self) -> Item {
         self.primary = true;
+        self
+    }
+    fn also(mut self, words: &str, act: impl Fn(&mut App) + 'static) -> Item {
+        self.also = Some((words.to_string(), Box::new(act)));
         self
     }
     fn key(mut self, k: impl Into<String>) -> Item {
@@ -52,6 +58,8 @@ pub fn page(a: &App) -> Node {
     v.extend(choke(a, st));
     v.extend(paused(a, st));
     v.push(two(0.5, card("Needs your action", vec![items(acts, true)]), card("Needs your attention", vec![items(notes, false)])));
+    v.extend(care::jobs_card(a, st));
+    v.extend(care::ram_card(a, st));
     v.push(rules::overview_card(a));
     v.push(doing(a, st));
     v.push(two(0.5, impacted(a), day_card(a)));
@@ -174,8 +182,8 @@ pub fn actions(a: &App) -> Vec<Item> {
     }
     let u = &d.upd;
     if u.is_ready() {
-        let waits = u.state == "waiting_game";
-        v.push(Item::new(if waits { format!("Update {} waits until your game closes", u.version) } else { format!("Update {} is ready", u.version) }, "Downloaded and checked. It installs on Restart to update, or by itself the next time Paceline starts.", if waits { "" } else { "Restart to update" }, |a| ask_update(a, "apply")));
+        let waits = u.waits();
+        v.push(Item::new(if u.state == "waiting_jobs" { format!("Update {} waits until your paused jobs go on", u.version) } else if waits { format!("Update {} waits until your game closes", u.version) } else { format!("Update {} is ready", u.version) }, "Downloaded and checked. It installs on Restart to update, or by itself the next time Paceline starts.", if waits { "" } else { "Restart to update" }, |a| ask_update(a, "apply")));
     }
     if st["modes"]["hold"] == "shadow" {
         v.push(Item::new("Game hold is watching only", "It is turned off in Paceline's settings file (hold, enabled), so our own jobs keep running while you play.", "Open the settings file", open_config));
@@ -216,6 +224,12 @@ fn notes(a: &App) -> Vec<Item> {
         seen.push(who);
         let t = if &*r.kind == "ended" { format!("Paceline ended {}", r.exe) } else if r.pid == 0 { "RAM is running out".into() } else { format!("{} keeps growing", r.exe) };
         v.push(Item::new(t, format!("{}: {}.", day_hm(r.ts), plain_why(&r.feature, &r.reason)), "See the Decisions log", |a| a.show_page(LOG)).key(format!("memory:{}:{}:{}", r.kind, r.exe, r.id)));
+    }
+    // programs that take more and more: told, never touched
+    for l in care::leaks(st) {
+        let (t, w, (button, tool)) = care::leak_words(&l, now);
+        let who = l.who();
+        v.push(Item::new(t, w, button, move |_| care::open_tool(tool)).key(format!("leak:{who}:{}", l.since)).also("Ignore this program", move |a| care::ignore(a, &who, true)));
     }
     if let Some(b) = &d.bus {
         let on = all().iter().any(|p| p.name == "fans" && is_on(p));
@@ -266,7 +280,11 @@ fn items(v: Vec<Item>, act: bool) -> Node {
         let mut b = vec![text(i.title.clone(), MD, C::T1).strong(), text(i.detail, SM, C::T2)];
         if let Some((w, f)) = i.button {
             let id = format!("item-{}", i.title);
-            b.push(if i.primary { primary(&id, &w, f) } else { secondary(&id, &w, f) }.top(SP2));
+            let one = if i.primary { primary(&id, &w, f) } else { secondary(&id, &w, f) };
+            b.push(match i.also {
+                Some((w, f)) => wrap(SP2, SP1, vec![one, link(&format!("also-{}", i.title), &w, f).name(format!("{w}: {}", i.title)).m(0.0, 3.0, 0.0, 0.0)]),
+                None => one,
+            }.top(SP2));
         }
         let mut r = vec![disc, col(b).star()];
         if let Some(k) = i.key {
@@ -440,6 +458,7 @@ fn paused(a: &App, st: &Value) -> Option<Node> {
             "hold-disk" => "They run again after 30 seconds at the latest, sooner when the disk has caught up.",
             "hold-choke" => "They run again a few at a time once the PC has room, and after a minute at the latest.",
             "hold-memory" => "They run again one by one once 3 GB of RAM is free.",
+            "hold-start" => "Each starts once there is RAM for it, after 45 seconds or so at the latest.",
             _ if s(&g["why"]).contains("pause file") => "They run again a minute or more after that file is gone, a few at a time.",
             _ => "They run again a minute or more after the game or recording ends, a few at a time.",
         };

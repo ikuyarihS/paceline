@@ -108,8 +108,9 @@ fn filters(a: &App, find: &str, other: bool) -> Node {
     v.push(wrap(SP2, SP2, line).bot(SP2));
     // what a click on a picture or a page chose: each goes with a click
     let mut chips: Vec<Node> = Vec::new();
-    if let Some((x, y)) = l.window {
-        chips.push(chip_x("acted-x-time", format!("Time: {}", span_words(x, y)), |a| a.l.acted.any_time()));
+    if l.window.is_some() {
+        let t: Vec<String> = l.times().iter().map(|(x, y)| span_words(*x, *y)).collect();
+        chips.push(chip_x("acted-x-time", format!("Time: {}", t.join(", and in ")), |a| a.l.acted.any_time()));
     }
     if let Some(x) = l.exe.as_ref().filter(|_| !other) {
         chips.push(chip_x("acted-x-exe", format!("Program: {}", if x == "system" { "Whole PC" } else { x }), |a| a.l.acted.exe = None));

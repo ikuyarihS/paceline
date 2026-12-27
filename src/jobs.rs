@@ -30,7 +30,7 @@ pub struct JobProc {
     pub io_ops: u64,
     /// Memory only it uses (its commit), MB.
     pub mem_mb: f64,
-    /// One of our jobs that may be paused now: never claude.exe, an exempt one, or one some
+    /// One of our jobs that may be paused now: never claude.exe, an exempt one, a server (`Servers`), or one some
     /// hold (ours or governor2's) already pauses.
     pub may_pause: bool,
 }
@@ -235,8 +235,9 @@ struct Birth {
 pub struct MemHold {
     hist: HashMap<Key, VecDeque<(u64, f64)>>,
     births: HashMap<Key, Birth>,
-    /// Processes of a burst, for as long as they live: the burst itself is forgotten after a minute.
-    servers: HashSet<Key>,
+    /// Processes of a burst of short memory servers, for as long as they live: the burst itself is forgotten after a
+    /// minute. (What serves a page is no matter of this rule: `Servers`, told by `may_pause`.)
+    burst: HashSet<Key>,
     /// The sample each process was first seen at; 0 = it ran already at the first one.
     first: HashMap<Key, u64>,
     held: HashMap<Key, u64>,
@@ -283,7 +284,7 @@ impl MemHold {
         }
         let start = if self.last.replace(now).is_some() { now } else { 0 };
         self.first.retain(|k, _| alive(k));
-        self.servers.retain(alive);
+        self.burst.retain(alive);
         self.hist.retain(|k, _| alive(k));
         self.held.retain(|k, _| alive(k));
         self.reported.retain(|k, _| alive(k));
@@ -368,12 +369,12 @@ impl MemHold {
             }
             false
         };
-        self.servers.extend(procs.iter().filter(|p| server(p)).map(|p| p.key()));
+        self.burst.extend(procs.iter().filter(|p| server(p)).map(|p| p.key()));
         // one that was paused before it was known as a server runs again (engine::strays)
-        self.held.retain(|k, _| !self.servers.contains(k));
+        self.held.retain(|k, _| !self.burst.contains(k));
         let maybe_server = |p: &JobProc| p.age_secs * 1000.0 < BURST_MS as f64 && p.mem_mb < NO_SERVER_MB && by_pid.get(&p.parent).is_some_and(|q| !crate::engine::is_claude(&q.exe));
         let mut pause: Vec<(Key, String)> = Vec::new();
-        let free_to = |p: &JobProc, pause: &[(Key, String)]| p.may_pause && !self.held.contains_key(&p.key()) && !ended.contains(&p.key()) && !self.servers.contains(&p.key()) && !pause.iter().any(|x| x.0 == p.key());
+        let free_to = |p: &JobProc, pause: &[(Key, String)]| p.may_pause && !self.held.contains_key(&p.key()) && !ended.contains(&p.key()) && !self.burst.contains(&p.key()) && !pause.iter().any(|x| x.0 == p.key());
         for (k, (exe, n)) in &starters {
             if let Some(p) = by_pid.get(&k.0).filter(|p| free_to(p, &pause)) {
                 pause.push((p.key(), format!("RAM is low, {free} free: it started {n} {exe} within a minute, so it waits and they run on")));
@@ -399,6 +400,198 @@ impl MemHold {
             out.push(MemStep::Pause(k.0, why));
         }
         out
+    }
+}
+
+// ---------- servers ----------
+
+/// A job process that listens on a TCP port without a break for this long is a server.
+pub const SERVES_AFTER_MS: u64 = 30_000;
+/// One that stopped listening is none any more after this long.
+const DEAF_MS: u64 = 30_000;
+/// A command line that served before is taken for a server from its first second; it has this long to listen again.
+const AGAIN_SECS: f64 = 120.0;
+
+struct Ear {
+    since: u64,
+    last: u64,
+    port: u16,
+}
+/// One program that serves, for the window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Served {
+    pub pid: u32,
+    pub exe: String,
+    /// "vite", "server": what runs in it
+    pub name: String,
+    /// None: a dev server that does not listen yet
+    pub port: Option<u16>,
+    /// The same at every start of the same command line: what "never pause this" is kept by.
+    pub id: String,
+}
+/// What a server is, for every part that pauses jobs: a job process that listens on a port steadily, or a dev server told
+/// by its command; the programs between it and claude.exe that read its output (it stops when their pipe is full); and
+/// what a dev server started for itself. A server never waits at its start and is paused by the game hold only, unless
+/// the owner marked it. (The short memory servers of a test, which the memory rule tells by their number, are jobs.)
+#[derive(Default)]
+pub struct Servers {
+    ears: HashMap<Key, Ear>,
+    serves: BTreeMap<u32, Served>,
+    /// the servers, and what belongs to them
+    all: HashSet<u32>,
+    kept: HashSet<u32>,
+    /// what each command line runs, read once
+    runs: HashMap<Key, (crate::startlimit::Runs, String)>,
+    /// who served at the last look, and every program above it that started it: (its id, the server's id)
+    seen: Vec<(String, String)>,
+}
+/// `Served::id`: never the command line itself, which can hold a password.
+fn server_id(exe: &str, cmd: &str) -> String {
+    let w: Vec<String> = crate::startlimit::words(cmd).into_iter().skip(1).map(|x| x.to_lowercase()).collect();
+    crate::util::sha256_hex(format!("{}|{}", exe.to_lowercase(), w.join(" ")).as_bytes())[..16].to_string()
+}
+impl Servers {
+    /// One look. `procs`: every job process, claude.exe too. `ports`: who listens where (None: not read). `marked`: the
+    /// ids the owner marked "never pause this". `known`: the servers a command line was or started before (`seen`): one that is
+    /// started again must not be paused before it can listen.
+    pub fn update<'a>(&mut self, now: u64, procs: &[JobProc], cmd: &dyn Fn(u32) -> Option<&'a str>, ports: Option<&HashMap<u32, Vec<u16>>>, marked: &dyn Fn(&str) -> bool, known: &dyn Fn(&str) -> Vec<String>) {
+        let by: HashMap<u32, &JobProc> = procs.iter().map(|p| (p.pid, p)).collect();
+        self.ears.retain(|k, _| by.get(&k.0).is_some_and(|p| p.created == k.1));
+        self.runs.retain(|k, _| by.get(&k.0).is_some_and(|p| p.created == k.1));
+        for p in procs {
+            self.runs.entry(p.key()).or_insert_with(|| {
+                let c = cmd(p.pid);
+                (crate::startlimit::Runs::of(&p.exe, c), server_id(&p.exe, c.unwrap_or("")))
+            });
+        }
+        // by command first
+        let mut serves = BTreeMap::new();
+        let mut dev = HashSet::new();
+        let mut front: Vec<(u32, Vec<String>)> = Vec::new();
+        for p in procs {
+            let (runs, id) = &self.runs[&p.key()];
+            let is_dev = runs.dev_server();
+            let open: Vec<u16> = ports.and_then(|m| m.get(&p.pid)).cloned().unwrap_or_default();
+            // a browser's port is for the test that steers it, and 9229 for a debugger
+            let port = open.into_iter().filter(|x| !runs.browser() && !(9229..=9239).contains(x)).min();
+            let k = p.key();
+            if let Some(port) = port {
+                let e = self.ears.entry(k).or_insert(Ear { since: now, last: now, port });
+                // nobody looked in between: from the start, unless it is known as a server
+                if now.saturating_sub(e.last) > GAP_MS && e.last.saturating_sub(e.since) < SERVES_AFTER_MS {
+                    e.since = now;
+                }
+                (e.last, e.port) = (now, port);
+            } else if ports.is_some() {
+                let long = |e: &Ear| e.last.saturating_sub(e.since) >= SERVES_AFTER_MS;
+                self.ears.retain(|x, e| *x != k || long(e) && now.saturating_sub(e.last) < DEAF_MS);
+            }
+            let ear = self.ears.get(&k);
+            let long = ear.is_some_and(|e| e.last.saturating_sub(e.since) >= SERVES_AFTER_MS);
+            let named = ear.is_some() && runs.named_server() && !self.under_test(p, &by);
+            let read = cmd(p.pid).is_some_and(|c| !c.is_empty());
+            let young = p.age_secs < AGAIN_SECS;
+            let mut was = if read && !self.under_test(p, &by) { known(id) } else { vec![] };
+            let again = was.contains(id) && (ear.is_some() || young) || read && marked(id);
+            // the servers it started before: 2 minutes for those too, and no limit for a marked one
+            was.retain(|x| x != id && (young || marked(x)));
+            front.push((p.pid, was));
+            if (is_dev || long || named || again) && !crate::engine::is_claude(&p.exe) {
+                if is_dev {
+                    dev.insert(p.pid);
+                }
+                let name = if runs.name.is_empty() { p.exe.clone() } else { runs.name.clone() };
+                serves.insert(p.pid, Served { pid: p.pid, exe: p.exe.clone(), name, port: ear.map(|e| e.port), id: id.clone() });
+            }
+        }
+        // what belongs to one: up to claude.exe, and below a dev server
+        let (mut all, mut kept) = (HashSet::new(), HashSet::new());
+        self.seen.clear();
+        let below = |from: &HashSet<u32>| {
+            let mut s = from.clone();
+            loop {
+                let n = s.len();
+                s.extend(procs.iter().filter(|p| s.contains(&p.parent) && !crate::engine::is_claude(&p.exe)).map(|p| p.pid).collect::<Vec<_>>());
+                if s.len() == n {
+                    return s;
+                }
+            }
+        };
+        // which servers run below a program
+        let mut over: HashSet<(u32, &str)> = HashSet::new();
+        for x in serves.values() {
+            let mut up = Vec::new();
+            let mut at = by[&x.pid].parent;
+            let mut claude = false;
+            while let Some(q) = by.get(&at).filter(|q| q.pid != x.pid && !up.contains(&q.pid)) {
+                if crate::engine::is_claude(&q.exe) {
+                    claude = true;
+                    break;
+                }
+                up.push(q.pid);
+                at = q.parent;
+            }
+            over.extend(up.iter().map(|q| (*q, x.id.as_str())));
+            if (x.port.is_some() || dev.contains(&x.pid)) && !self.under_test(by[&x.pid], &by) {
+                self.seen.push((x.id.clone(), x.id.clone()));
+                // a shell with nothing after it can be any shell
+                let one = |q: &&u32| cmd(**q).is_some_and(|c| crate::startlimit::words(c).len() > if crate::safety::is_shell(&by[*q].exe) { 1 } else { 0 });
+                self.seen.extend(up.iter().filter(one).map(|q| (self.runs[&by[q].key()].1.clone(), x.id.clone())));
+            }
+            if !claude {
+                // no claude.exe above: only the shells and package runners in front of it, never a script that runs other jobs too
+                let n = up.iter().take_while(|p| crate::safety::is_shell(&by[p].exe) || self.runs[&by[p].key()].0.wrapper).count();
+                up.truncate(n);
+            }
+            let mut own: HashSet<u32> = HashSet::from([x.pid]);
+            if dev.contains(&x.pid) || marked(&x.id) {
+                own = below(&own);
+            }
+            own.extend(up);
+            if marked(&x.id) {
+                kept.extend(own.iter().copied());
+            }
+            all.extend(own);
+        }
+        // what is about to start one again, until that one runs: paused now, it never would
+        for (pid, of) in front {
+            for id in of.iter().filter(|id| !over.contains(&(pid, id.as_str()))) {
+                all.insert(pid);
+                if marked(id) {
+                    kept.insert(pid);
+                }
+            }
+        }
+        (self.serves, self.all, self.kept) = (serves, all, kept);
+    }
+    /// A test started it: such a server lives for the test and is a job, whatever it is called.
+    fn under_test(&self, p: &JobProc, by: &HashMap<u32, &JobProc>) -> bool {
+        let (mut at, mut seen) = (p.pid, HashSet::new());
+        while let Some(q) = by.get(&at).filter(|q| seen.insert(q.pid)) {
+            if self.runs.get(&q.key()).is_some_and(|r| r.0.test_runner()) {
+                return true;
+            }
+            at = q.parent;
+        }
+        false
+    }
+    /// A server, or one that belongs to it.
+    pub fn is(&self, pid: u32) -> bool {
+        self.all.contains(&pid)
+    }
+    pub fn pids(&self) -> &HashSet<u32> {
+        &self.all
+    }
+    /// The owner marked it, or the server it belongs to, "never pause this".
+    pub fn kept(&self) -> &HashSet<u32> {
+        &self.kept
+    }
+    /// Command lines to know again at their next start: (id, id of the server it is or starts).
+    pub fn seen(&self) -> &[(String, String)] {
+        &self.seen
+    }
+    pub fn list(&self) -> impl Iterator<Item = &Served> {
+        self.serves.values()
     }
 }
 
@@ -571,6 +764,27 @@ impl Low {
 }
 
 // ---------- what the app shows ----------
+
+/// The job list: each server with its port, whether it is paused and whether it is marked "never pause"; the other jobs by
+/// program, most first; and the marks of servers that do not run now (they can be taken back too).
+pub fn list_json(procs: &[JobProc], servers: &Servers, marks: &BTreeMap<String, String>, open: &[Entry]) -> serde_json::Value {
+    let paused: HashSet<u32> = open.iter().filter(|e| e.action == Action::Suspend).map(|e| e.pid).collect();
+    let mut other: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
+    for p in procs.iter().filter(|p| !servers.is(p.pid) && !crate::engine::is_claude(&p.exe)) {
+        let x = other.entry(p.exe.as_str()).or_default();
+        *x = (x.0 + 1, x.1 + paused.contains(&p.pid) as u32);
+    }
+    let mut v: Vec<(&str, (u32, u32))> = other.into_iter().collect();
+    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
+    let more = v.iter().skip(8).map(|x| x.1 .0).sum::<u32>();
+    let here: HashSet<&str> = servers.list().map(|s| s.id.as_str()).collect();
+    serde_json::json!({
+        "servers": servers.list().map(|s| serde_json::json!({"pid": s.pid, "exe": s.exe, "name": s.name, "port": s.port, "id": s.id, "paused": paused.contains(&s.pid), "kept": marks.contains_key(&s.id)})).collect::<Vec<_>>(),
+        "jobs": v.iter().take(8).map(|(e, (n, p))| serde_json::json!({"exe": e, "n": n, "paused": p})).collect::<Vec<_>>(),
+        "more": more,
+        "marks": marks.iter().filter(|(id, _)| !here.contains(id.as_str())).map(|(id, name)| serde_json::json!({"id": id, "name": name})).collect::<Vec<_>>(),
+    })
+}
 
 /// Everything paused now, one group per reason: what (exe names with their count), why, since when.
 /// Built from the open journal rows, so it says exactly what an undo would let go.
@@ -1000,6 +1214,203 @@ mod tests {
         l.seed(&journal);
         l.lower(&mut e, &[p(11, 0x20, 2), LowProc { mem: 1, ..p(12, 0x40, 0) }, p(13, 0x40, 0)], INHERIT_SECS, &[], 1300);
         assert_eq!(low_rows(&e), vec![(11, "0x20,2"), (13, "0x4000,1")]);
+    }
+    /// One look a second at made-up job processes: (pid, parent, exe, command line, ports it listens on).
+    type Row = (u32, u32, &'static str, &'static str, Vec<u16>);
+    fn servers(s: &mut Servers, from: u64, secs: u64, marked: &str, at: &dyn Fn(u64) -> Vec<Row>) {
+        for t in from..from + secs {
+            let v = at(t);
+            let p: Vec<JobProc> = v.iter().map(|x| job(x.0, x.1, x.2)).collect();
+            let ports: HashMap<u32, Vec<u16>> = v.iter().filter(|x| !x.4.is_empty()).map(|x| (x.0, x.4.clone())).collect();
+            s.update(t * 1000, &p, &|p| v.iter().find(|x| x.0 == p).map(|x| x.3), Some(&ports), &|id| id == marked, &|_| vec![]);
+        }
+    }
+    fn serving(secs: u64, at: &dyn Fn(u64) -> Vec<Row>) -> Vec<u32> {
+        let mut s = Servers::default();
+        servers(&mut s, 0, secs, "", at);
+        let mut v: Vec<u32> = s.pids().iter().copied().collect();
+        v.sort_unstable();
+        v
+    }
+    /// A steady port, a dev server's command, or a script called server that listens; never a browser's debugging port, a
+    /// test's short server or a job without a port.
+    #[test]
+    fn a_program_that_serves_a_page_is_a_server_and_not_a_job() {
+        let one = |exe, cmd, ports: &'static [u16]| move |_: u64| -> Vec<Row> { vec![(9, 0, exe, cmd, ports.to_vec())] };
+        assert!(serving(29, &one("node.exe", "node app.js", &[3000])).is_empty());
+        assert_eq!(serving(32, &one("node.exe", "node app.js", &[3000])), [9]);
+        for cmd in ["node C:/Apps/node_modules/vite/bin/vite.js", "node C:/Apps/node_modules/next/dist/bin/next dev -p 3001", "node a/node_modules/webpack/bin/webpack.js serve", "node a/node_modules/http-server/bin/http-server -p 80"] {
+            assert_eq!(serving(1, &one("node.exe", cmd, &[])), [9], "{cmd}");
+        }
+        assert_eq!(serving(1, &one("python.exe", "python -m http.server 8000", &[])), [9]);
+        assert_eq!(serving(1, &one("node.exe", "node D:/Apps/server.js", &[8080])), [9], "from the moment it listens");
+        for (exe, cmd) in [("node.exe", "node C:/Apps/node_modules/vite/bin/vite.js build"), ("node.exe", "node a/node_modules/next/dist/bin/next build"), ("node.exe", "node a/node_modules/vitest/vitest.mjs run"), ("node.exe", "node D:/Apps/server.js"), ("git.exe", "git status")] {
+            assert!(serving(60, &one(exe, cmd, &[])).is_empty(), "{cmd}");
+        }
+        for (exe, cmd) in [("chrome.exe", "chrome --headless=new --remote-debugging-port=9222"), ("chromedriver.exe", "chromedriver --port=9515"), ("node.exe", "node --inspect work.js")] {
+            let ports: &'static [u16] = if exe == "node.exe" { &[9229] } else { &[9222] };
+            assert!(serving(300, &one(exe, cmd, ports)).is_empty(), "{cmd}");
+        }
+        // a test's own server, called server.js, for 20 s
+        let test = |t: u64| -> Vec<Row> {
+            let mut v: Vec<Row> = vec![(1, 0, "node.exe", "node a/node_modules/mocha/bin/mocha.js", vec![])];
+            v.extend((t % 40 < 20).then(|| (100 + (t / 40) as u32, 1, "node.exe", "node D:/Apps/server.js", vec![5000])));
+            v
+        };
+        assert!(serving(300, &test).is_empty());
+    }
+    /// On and off never adds up to steady; a server that stops listening is one for 30 s more; a gap nobody looked in counts for nothing.
+    #[test]
+    fn steady_is_without_a_break() {
+        let node = |ports: Vec<u16>| -> Vec<Row> { vec![(9, 0, "node.exe", "node app.js", ports)] };
+        assert!(serving(600, &|t| node(if t % 20 < 18 { vec![3000] } else { vec![] })).is_empty());
+        let mut s = Servers::default();
+        servers(&mut s, 0, 40, "", &|_| node(vec![3000]));
+        assert!(s.is(9) && s.list().next().unwrap().port == Some(3000));
+        servers(&mut s, 40, 25, "", &|_| node(vec![]));
+        assert!(s.is(9), "it restarts its listener");
+        servers(&mut s, 65, 10, "", &|_| node(vec![]));
+        assert!(!s.is(9));
+        let mut s = Servers::default();
+        servers(&mut s, 0, 5, "", &|_| node(vec![3000]));
+        servers(&mut s, 600, 5, "", &|_| node(vec![3000]));
+        assert!(!s.is(9));
+        servers(&mut s, 605, 30, "", &|_| node(vec![3000]));
+        assert!(s.is(9));
+        // the port list was not read: nothing changes
+        s.update(636_000, &[job(9, 0, "node.exe")], &|_| Some("node app.js"), None, &|_| false, &|_| vec![]);
+        assert!(s.is(9));
+        // the same pid, another process
+        s.update(637_000, &[JobProc { created: 5, ..job(9, 0, "node.exe") }], &|_| Some("node app.js"), Some(&HashMap::from([(9, vec![3000])])), &|_| false, &|_| vec![]);
+        assert!(!s.is(9));
+    }
+    /// What reads its output up to claude.exe, and what a dev server started for itself, belong to it; the other jobs do not.
+    #[test]
+    fn what_belongs_to_a_server() {
+        let tree = |_: u64| -> Vec<Row> {
+            vec![
+                (1, 0, "node.exe", "node run.js", vec![]),
+                (2, 1, "claude.exe", "claude", vec![]),
+                (3, 2, "bash.exe", "bash -c 'npm run dev'", vec![]),
+                (4, 3, "node.exe", "node npm-cli.js run dev", vec![]),
+                (5, 4, "node.exe", "node a/node_modules/vite/bin/vite.js", vec![5173]),
+                (6, 5, "esbuild.exe", "esbuild --service", vec![]),
+                (7, 2, "bash.exe", "bash -c tsc", vec![]),
+                (8, 7, "node.exe", "node a/node_modules/typescript/bin/tsc", vec![]),
+            ]
+        };
+        assert_eq!(serving(1, &tree), [3, 4, 5, 6]);
+        // no claude.exe above: the shell in front of it, not the script that runs everything
+        let bare = |_: u64| -> Vec<Row> { vec![(1, 0, "node.exe", "node run.js", vec![]), (3, 1, "cmd.exe", "cmd /c vite", vec![]), (5, 3, "node.exe", "node a/node_modules/vite/bin/vite.js", vec![5173]), (8, 1, "rustc.exe", "rustc", vec![])] };
+        assert_eq!(serving(1, &bare), [3, 5]);
+        let mut s = Servers::default();
+        servers(&mut s, 0, 1, "", &tree);
+        let x = s.list().next().unwrap().clone();
+        assert_eq!((s.list().count(), x.pid, x.name.as_str(), x.port, s.kept().len()), (1, 5, "vite", Some(5173), 0));
+        servers(&mut s, 1, 1, &x.id, &tree);
+        assert_eq!(s.kept().len(), 4);
+        let tree_procs: Vec<JobProc> = tree(0).iter().map(|x| job(x.0, x.1, x.2)).collect();
+        let marks = BTreeMap::from([(x.id.clone(), "vite".to_string()), ("0123".into(), "old".into())]);
+        let v = list_json(&tree_procs, &s, &marks, &[]);
+        assert_eq!((v["servers"][0]["port"].as_u64(), v["servers"][0]["kept"].as_bool(), v["marks"][0]["name"].as_str()), (Some(5173), Some(true), Some("old")), "{v}");
+        assert_eq!(v["jobs"].as_array().unwrap().iter().map(|j| (j["exe"].as_str().unwrap(), j["n"].as_u64().unwrap())).collect::<Vec<_>>(), [("node.exe", 2), ("bash.exe", 1)], "servers and claude.exe are not among them");
+        // the same command at the next start has the same id, another one not; the line itself is not in it
+        assert_eq!(server_id("Node.exe", "\"C:\\Apps\\node.exe\"  A/vite.js"), server_id("node.exe", "node a/vite.js"));
+        assert_ne!(server_id("node.exe", "node a/vite.js"), server_id("node.exe", "node b/vite.js"));
+    }
+    /// Started again, a server and what starts it are one before it listens, also for the next engine; marked, it is kept.
+    /// Only for a while, only by the same command line, and never a test's own.
+    #[test]
+    fn a_server_that_starts_again_is_known_before_it_listens() {
+        let mut l = crate::startlimit::Learned::default();
+        let row = |pid, parent, exe: &str, age| JobProc { age_secs: age, ..job(pid, parent, exe) };
+        let look = |s: &mut Servers, l: &crate::startlimit::Learned, t: u64, v: &[(JobProc, &str)], ports: &[(u32, u16)], mark: &str| {
+            let p: Vec<JobProc> = v.iter().map(|x| x.0.clone()).collect();
+            s.update(t, &p, &|p| v.iter().find(|x| x.0.pid == p).map(|x| x.1), Some(&ports.iter().map(|x| (x.0, vec![x.1])).collect()), &|id| id == mark, &|id| l.server(id));
+        };
+        let tree = |a: f64| [(row(1, 0, "claude.exe", 900.0), "claude"), (row(2, 1, "bash.exe", a), "bash -c 'npm run dev'"), (row(3, 2, "node.exe", a), "node npm-cli.js run dev"), (row(4, 3, "node.exe", a), "node app.js")];
+        let mut s = Servers::default();
+        for t in 0..32 {
+            look(&mut s, &l, t * 1000, &tree(t as f64), &[(4, 3000)], "");
+        }
+        let id = s.list().next().unwrap().id.clone();
+        assert!(s.seen().iter().filter(|x| l.serves(&x.0, &x.1, 5)).count() == 3 && !s.seen().iter().any(|x| l.serves(&x.0, &x.1, 6)), "{:?}", s.seen());
+        let l: crate::startlimit::Learned = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        // the shell alone, then all of it, nothing listens yet
+        for (n, all) in [(2, 1), (3, 2), (4, 3)] {
+            let mut s = Servers::default();
+            look(&mut s, &l, 0, &tree(1.0)[..n], &[], "");
+            assert_eq!((s.pids().len(), s.kept().len()), (all, 0));
+            look(&mut s, &l, 1000, &tree(1.0)[..n], &[], &id);
+            assert_eq!((s.pids().len(), s.kept().len()), (all, all), "marked, with {n} of them there");
+        }
+        let one = |l: &crate::startlimit::Learned, v: &[(JobProc, &str)], mark: &str| {
+            let mut s = Servers::default();
+            look(&mut s, l, 0, v, &[], mark);
+            (s.pids().len(), s.kept().len())
+        };
+        let app = |age| (row(4, 0, "node.exe", age), "node app.js");
+        assert_eq!(one(&l, &[app(200.0)], ""), (0, 0), "it never listened: a job");
+        assert_eq!(one(&Default::default(), &[app(200.0)], &id), (1, 1), "the owner's mark needs nothing else");
+        assert_eq!(one(&l, &[(row(4, 0, "node.exe", 1.0), "node other.js"), (row(5, 0, "bash.exe", 1.0), "bash -c tsc")], &id), (0, 0));
+        assert_eq!(one(&l, &[(row(1, 0, "node.exe", 1.0), "node a/node_modules/mocha/bin/mocha.js"), (row(4, 1, "node.exe", 1.0), "node app.js")], ""), (0, 0));
+    }
+    /// Whatever stood above a server stands for it at the next start, whichever program it is and however long it takes; with
+    /// no claude.exe above, only until the server runs. The other jobs it starts are jobs.
+    #[test]
+    fn what_starts_a_server_again_is_no_job_until_it_runs() {
+        const TOP: &[&str] = &["bash -c 'turbo dev'", "node npm-cli.js run dev", "node a/node_modules/nodemon/bin/nodemon.js app.js", "node run.js --all", "turbo dev", "turbo"];
+        for (claude, top) in [true, false].into_iter().flat_map(|c| TOP.iter().map(move |t| (c, *t))) {
+            let exe = |c: &str| if c.starts_with("node") { "node.exe" } else if c.starts_with("bash") { "bash.exe" } else { "turbo.exe" };
+            // 1 claude.exe (or a plain script), 2 and 3 the starters, 4 the marked server, 5 one that is not marked, 6 another job
+            let rows = |age: f64, n: &[u32]| -> Vec<(JobProc, &str)> {
+                let all = [(1, 0, if claude { "claude.exe" } else { "python.exe" }, if claude { "claude" } else { "python all.py" }), (2, 1, exe(top), top), (3, 2, "node.exe", "node step.js"), (4, 3, "node.exe", "node app.js"), (5, 3, "node.exe", "node api.js"), (6, 3, "node.exe", "node other.js")];
+                all.into_iter().filter(|x| x.0 == 1 || n.contains(&x.0)).map(|x| (JobProc { age_secs: age, ..job(x.0, x.1, x.2) }, x.3)).collect()
+            };
+            let mut l = crate::startlimit::Learned::default();
+            let look = |s: &mut Servers, l: &crate::startlimit::Learned, t: u64, v: &[(JobProc, &str)], ports: &[u32], mark: &str| {
+                let p: Vec<JobProc> = v.iter().map(|x| x.0.clone()).collect();
+                s.update(t * 1000, &p, &|p| v.iter().find(|x| x.0.pid == p).map(|x| x.1), Some(&ports.iter().map(|p| (*p, vec![3000 + *p as u16])).collect()), &|id| id == mark, &|id| l.server(id));
+                let sorted = |h: &HashSet<u32>| {
+                    let mut v: Vec<u32> = h.iter().copied().filter(|p| *p > 1).collect();
+                    v.sort_unstable();
+                    v
+                };
+                (sorted(s.pids()), sorted(s.kept()))
+            };
+            let mut s = Servers::default();
+            for t in 0..32 {
+                look(&mut s, &l, t, &rows(t as f64, &[2, 3, 4, 5, 6]), &[4, 5], "");
+            }
+            s.seen().iter().for_each(|x| {
+                l.serves(&x.0, &x.1, 5);
+            });
+            let mark = s.list().find(|x| x.pid == 4).unwrap().id.clone();
+            let at = |age: f64, n: &[u32], ports: &[u32]| look(&mut Servers::default(), &l, 0, &rows(age, n), ports, &mark);
+            let what = format!("{top}, claude.exe above {claude}");
+            // the starters come up one after the other, the server late: kept all the way, the job beside it never
+            for age in [1.0, 100.0, 900.0] {
+                assert_eq!(at(age, &[2], &[]).1, [2], "{what} at {age}");
+                assert_eq!(at(age, &[2, 3, 6], &[]).1, [2, 3], "{what} at {age}");
+                assert_eq!(at(age, &[2, 3, 5, 6], &[5]).1, [2, 3], "{what} at {age}: the other server is up, this one is not");
+                assert_eq!(at(age, &[2, 3, 4, 5, 6], &[]).1.contains(&4), true, "{what} at {age}");
+            }
+            // it runs: as at its first start, so a script above that runs other jobs too is a job again
+            let now = at(900.0, &[2, 3, 4, 5, 6], &[4, 5]).1;
+            assert_eq!(now, if claude { vec![2, 3, 4] } else { vec![4] }, "{what}");
+            // not marked: no job for 2 minutes, then one, and never kept
+            let plain = |age: f64| look(&mut Servers::default(), &l, 0, &rows(age, &[2, 3, 6]), &[], "");
+            assert_eq!((plain(1.0), plain(200.0)), ((vec![2, 3], vec![]), (vec![], vec![])), "{what}");
+        }
+    }
+    /// The disk hold and the memory rule leave a server alone: the engine tells them by `may_pause`, from the one definition.
+    #[test]
+    fn no_part_but_the_game_hold_pauses_a_server() {
+        let (mut d, mut p) = (DiskHold::default(), vec![JobProc { may_pause: false, ..job(1, 0, "node.exe") }]);
+        for t in 0..60u64 {
+            p[0].io_ops += 90_000;
+            assert!(d.update(t * 2_000, SLOW, &p).0.is_empty());
+        }
     }
     #[test]
     fn what_is_paused_is_grouped_by_reason_with_its_start() {

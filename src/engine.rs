@@ -77,6 +77,8 @@ pub struct EngineState {
     /// The hold's job patterns are settled (keep_job_roots): false only in a state.json from a
     /// version that had them built in.
     pub job_roots_settled: bool,
+    /// The first engine of this install was one with the memory cleaner off by default (config::old_install).
+    pub cleaner_starts_off: bool,
 }
 
 /// The hold's job patterns were built in once; now the default is none. On the first start after that
@@ -217,6 +219,65 @@ pub fn undo_left(root: &Path, from: &str, mut alive: impl FnMut()) -> Result<(),
 /// undo_all would resume the whole queue in one tick, the freeze the staged release prevents).
 pub fn update_waits(game_in_front: bool, holding: bool, releasing: bool) -> bool {
     game_in_front || holding || releasing
+}
+
+/// Everything paused now, by whichever part: (pid, exe).
+pub fn paused_now(open: &[crate::shadow::Entry]) -> Vec<(u32, String)> {
+    open.iter().filter(|e| matches!(e.action, crate::safety::Action::Suspend)).map(|e| (e.pid, e.exe.clone())).collect()
+}
+
+/// An update (or going back) that was asked for, against the pauses of your jobs that no game made (the overload pause, the
+/// disk pause, the memory rule, waits at a start). The restart lets everything run in one moment: on 2026-12-27 at 16:05:35
+/// 174 jobs of the overload pause went at once, the CPU was full and 3.4 GB of RAM were left. So it waits until nothing is
+/// paused. Those pauses end by themselves within a minute or two, but a new one can follow, and the memory rule's has no
+/// end: after LIMIT_MS no part pauses anything new and what is left goes a few at a time, in two minutes at most. While a
+/// game runs or its hold holds (`update_waits`) it waits as long as that lasts, as before.
+#[derive(Default)]
+pub struct Leaving {
+    asked: Option<u64>,
+    /// (time of the next step, how many go at each)
+    lets_go: Option<(u64, usize)>,
+}
+impl Leaving {
+    pub const LIMIT_MS: u64 = 120_000;
+    const STEP_MS: u64 = 5_000;
+    const STEPS: usize = 24;
+    /// Every other part of Paceline pauses nothing new now.
+    pub fn lets_go(&self) -> bool {
+        self.lets_go.is_some()
+    }
+    /// One look (`ms`: awake time). `game`: `update_waits`. `idle`: the disk's idle share. True: not yet; and the pids that
+    /// go on now.
+    pub fn look(&mut self, asked: bool, game: bool, held: &[(u32, String)], first: &std::collections::HashSet<u32>, ms: u64, idle: impl FnOnce() -> Option<f64>) -> (bool, Vec<u32>) {
+        if !asked || game || held.is_empty() {
+            *self = Leaving::default();
+            return (asked && game, vec![]);
+        }
+        let since = *self.asked.get_or_insert(ms);
+        if self.lets_go.is_none() && ms.saturating_sub(since) >= Self::LIMIT_MS {
+            self.lets_go = Some((ms, held.len().div_ceil(Self::STEPS)));
+        }
+        let Some((at, n)) = self.lets_go.as_mut().filter(|x| ms >= x.0) else { return (true, vec![]) };
+        *at = ms + Self::STEP_MS;
+        let n = (*n).max(crate::governor::release_batch(idle()));
+        let mut go = crate::governor::release_order(held, first);
+        go.truncate(n);
+        (go.len() < held.len(), go)
+    }
+}
+
+/// A stop: what is paused goes on in up to ten steps, a second apart, before the rest is undone at once. The app waits 30 s
+/// for a stop, and a few jobs are no crowd: five at a time or more. `nap` waits a second and returns the time then.
+pub fn let_go_staged<A: crate::actuate::Actuator>(enf: &mut crate::shadow::Enforcer<A>, first: &std::collections::HashSet<u32>, now: u64, why: &str, mut nap: impl FnMut() -> u64) -> Vec<crate::shadow::Entry> {
+    let order = crate::governor::release_order(&paused_now(enf.open()), first);
+    let (mut out, mut now) = (Vec::new(), now);
+    for (i, step) in order.chunks(order.len().div_ceil(10).max(5)).enumerate() {
+        if i > 0 {
+            now = nap().max(now);
+        }
+        out.extend(enf.undo_where(now, why, |e| matches!(e.action, crate::safety::Action::Suspend) && step.contains(&e.pid)));
+    }
+    out
 }
 
 /// A known game (evidence for GameJudge): an exe Paceline judged a game before on real evidence
@@ -447,7 +508,7 @@ pub fn hold_reason(now_games: &[String], recording: Option<&str>, kept: &[String
 
 pub fn build_guard(installed: &[String], running: &[String], known: &std::collections::BTreeSet<String>, game_tree: std::collections::HashSet<u32>, own_jobs: &std::collections::HashSet<u32>, open: &[crate::shadow::Entry]) -> crate::safety::AcGuard {
     let mut own = own_jobs.clone();
-    own.extend(open.iter().filter(|e| ["hold", crate::jobs::DISK, crate::jobs::MEMORY, crate::jobs::LOW].contains(&e.feature.as_str())).map(|e| e.pid));
+    own.extend(open.iter().filter(|e| ["hold", crate::jobs::DISK, crate::jobs::MEMORY, crate::jobs::LOW, crate::pressure::PAUSE, crate::startlimit::START].contains(&e.feature.as_str())).map(|e| e.pid));
     crate::safety::AcGuard {
         installed: installed.to_vec(),
         running: running.to_vec(),
@@ -664,6 +725,7 @@ mod win {
     use crate::learner::{self, arms_for, judge, Learner, Session, Step, Trial, Verdict};
     use crate::pack::{self, Pack, StatsRecord};
     use crate::pressure;
+    use crate::startlimit;
     use crate::safety::{Action, Priority, Restraint, Target};
     use crate::selfmeter::{interval_secs, SelfMeter};
     use crate::shadow::{mode_for, Enforcer, Entry, Feature, Mode};
@@ -856,6 +918,25 @@ mod win {
         out
     }
 
+    /// A second of a stop, with the sign of life the launcher waits for.
+    fn nap() -> u64 {
+        crate::kin::engine_beat();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        now_secs()
+    }
+    /// At the end of an engine: what the limit on starts learned, its test's block as far as it came, and the leaks.
+    fn keep(data: &Path, store: &mut Store, limiter: &startlimit::StartLimit, test: &mut startlimit::Test, leaks: &crate::leaks::Leaks, now: u64) {
+        if let Some(b) = test.finish(now, limiter.counts) {
+            store.push("limits", &b);
+        }
+        if limiter.changed {
+            let _ = write_atomic(&startlimit::Learned::file(data), &serde_json::to_string(&limiter.learned).unwrap_or_default());
+        }
+        if *leaks != Default::default() {
+            let _ = write_atomic(&crate::leaks::Leaks::file(data), &serde_json::to_string(leaks).unwrap_or_default());
+        }
+    }
+
     /// The samples of 20 s put together: [start, average, low, high, RAM %, GPU %, samples, samples over 85%, and
     /// with two graphics cards the GPU % of each].
     struct Step20 {
@@ -965,7 +1046,13 @@ mod win {
         }
         let mut goals_mtime = if goals_warning.is_some() { None } else { mtime(&goals_path) };
         let state_path = data.join("state.json");
+        let new_install = !state_path.exists();
         let mut st: EngineState = load_json(&state_path);
+        st.cleaner_starts_off |= new_install;
+        // what the owner chose in the window (data/choices.json): the limit on starts, servers, programs not told of
+        let (mut choices, mut choices_warning) = crate::config::Choices::load_checked(&cfgs.dir, None);
+        let mut choices_mtime = if choices_warning.is_some() { None } else { mtime(&crate::config::Choices::path(&cfgs.dir)) };
+        let mut choices_said = None;
         st.job_roots_settled |= kept_roots == Ok(true);
         let learner_path = data.join("learner.json");
         let mut models = load_json(&learner_path);
@@ -1076,6 +1163,12 @@ mod win {
         let (mut names, mut disk_hold, mut mem_hold, mut gauge) = (JobNames::new(&cfg.hold), jobs::DiskHold::default(), jobs::MemHold::default(), None::<live::DiskGauge>);
         let (mut g2, mut low_at, mut denied) = (collectors::Gov2Light::default(), 0u64, HashSet::<jobs::Key>::new());
         let mut born = HashMap::<u32, u64>::new();
+        // heavy jobs wait at their start while RAM is short (src/startlimit.rs), its on/off test, and what a server is
+        let (mut limiter, mut limit_test, mut servers) = (startlimit::StartLimit::new(load_json(&startlimit::Learned::file(&data))), startlimit::Test::default(), jobs::Servers::default());
+        let (mut heavy_at, mut leaving) = (now0, crate::engine::Leaving::default());
+        // programs that grow and grow (src/leaks.rs): looked at once a minute
+        let (mut leaks, mut leaks_at, mut leak_looks): (crate::leaks::Leaks, u64, u32) = (load_json(&crate::leaks::Leaks::file(&data)), 0, 0);
+        let (mut leak_notes, mut ram_top) = (VecDeque::<crate::leaks::Leak>::new(), Value::Null);
         let (mut hold_log, mut hold_log_err) = (crate::holdlog::HoldLog::default(), None::<String>);
 
         let my_sid = live::user_sid(std::process::id());
@@ -1181,8 +1274,10 @@ mod win {
                 let now = crate::engine::wait_until_undo_ready(enf.open(), &enf.act.ac, now);
                 #[cfg(feature = "probe-faults")]
                 crate::engine::probe_fault(root, "mid-undo");
+                let mut out = crate::engine::let_go_staged(&mut enf, servers.pids(), now, "engine stopped", nap);
+                let now = now_secs().max(now);
                 take_young(&mut enf, &mut low, &names, &cfg.readonly, now);
-                let mut out = calm_off(&mut choke, &mut enf, &cfg, now, "engine stopped");
+                out.extend(calm_off(&mut choke, &mut enf, &cfg, now, "engine stopped"));
                 out.extend(enf.undo_all(now, "engine stopped"));
                 out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "engine stopped"));
                 hold_log.stop(now);
@@ -1192,6 +1287,7 @@ mod win {
                     store.push("sessions", &row);
                 }
                 choke.finish(now).iter().for_each(|e| store.push(e.store(), e));
+                keep(&data, &mut store, &limiter, &mut limit_test, &leaks, now);
                 // journal rows were written as they were made (Enforcer::sink); synced before the stop is confirmed
                 let _ = enf.drain();
                 enf.j.sink = None;
@@ -1247,6 +1343,20 @@ mod win {
                     store.push("events", &json!({"ts": now, "event": "pressure settings rejected", "warning": w}));
                 }
                 pressure_said = pressure_warning.clone();
+            }
+            if seen_files.choices != choices_mtime || choices_warning.is_some() {
+                // a bad one keeps the choices in use and is tried again next sample, like goals.json
+                let (c, w) = crate::config::Choices::load_checked(&cfgs.dir, Some(&choices));
+                if w.is_none() {
+                    choices_mtime = seen_files.choices;
+                }
+                (choices, choices_warning) = (c, w);
+            }
+            if choices_warning != choices_said {
+                if let Some(w) = &choices_warning {
+                    store.push("events", &json!({"ts": now, "event": "the window's choices rejected", "warning": w}));
+                }
+                choices_said = choices_warning.clone();
             }
             let gm = seen_files.goals;
             if gm != goals_mtime || goals_warning.is_some() {
@@ -1670,21 +1780,35 @@ mod win {
                 power_high = None;
                 enf.undo_where(now, "on battery or power switching off", |e| e.feature == "power");
             }
-            // the memory rule and the busy-disk hold (src/jobs.rs) read every job process once
+            // an update that has waited long enough lets the jobs go (engine::Leaving): until it restarts nothing is paused anew
+            let lets_go = leaving.lets_go();
+            // the memory rule, the busy-disk hold (src/jobs.rs) and the limit on starts read every job process once
             let job_parent: HashMap<u32, u32> = job_pairs.iter().copied().collect();
             let mut job_procs: Vec<JobProc> = Vec::new();
             let mut pausable: HashSet<u32> = HashSet::new();
-            if disk_on || mem_on {
+            if jobs.is_empty() {
+                servers = Default::default();
+            } else {
                 let paused: HashSet<u32> = enf.open().iter().filter(|e| e.action == Action::Suspend).map(|e| e.pid).collect();
                 let cmd = |p: &u32| cmd_cache.get(p).and_then(|c| c.as_deref());
                 let exempt = exempt_jobs(&jobs, &job_pairs, &exe_of, &names, &cfg.exclusions, &cmd);
                 for p in &jobs {
                     let (Some(u), Some(exe)) = (use_of.get(p), exe_of.get(p)) else { continue };
-                    if own_jobs.contains(p) && !exempt.contains(p) {
-                        pausable.insert(*p);
+                    job_procs.push(JobProc { pid: *p, created: u.created, parent: *job_parent.get(p).unwrap_or(&0), exe: exe.clone(), age_secs: age_secs(u.created, wall), io_ops: u.io_ops, mem_mb: u.private as f64 / 1_048_576.0, may_pause: false });
+                }
+                // what serves a page is no job: only the game hold pauses it
+                servers.update(mono, &job_procs, &|p| cmd(&p), live::listening().as_ref(), &|id| choices.never_pause.contains_key(id), &|id| limiter.learned.server(id));
+                for (id, of) in servers.seen() {
+                    if limiter.learned.serves(id, of, now) {
+                        // written at this look: an engine that is killed forgets none
+                        (limiter.changed, heavy_at) = (true, 0);
                     }
-                    let may_pause = pausable.contains(p) && !paused.contains(p) && !g2.may_hold(*p) && !denied.contains(&(*p, u.created));
-                    job_procs.push(JobProc { pid: *p, created: u.created, parent: *job_parent.get(p).unwrap_or(&0), exe: exe.clone(), age_secs: age_secs(u.created, wall), io_ops: u.io_ops, mem_mb: u.private as f64 / 1_048_576.0, may_pause });
+                }
+                for j in &mut job_procs {
+                    if own_jobs.contains(&j.pid) && !exempt.contains(&j.pid) && !servers.is(j.pid) {
+                        pausable.insert(j.pid);
+                    }
+                    j.may_pause = pausable.contains(&j.pid) && !paused.contains(&j.pid) && !g2.may_hold(j.pid) && !denied.contains(&j.key());
                 }
             }
             let probed = crate::engine::probe_readings(root);
@@ -1704,7 +1828,7 @@ mod win {
             }
             if mem_on {
                 free_now = probed.map(|p| p.1).or_else(live::free_ram_mb);
-                for step in mem_hold.update(mono, free_now, &job_procs, !hold.holding && !gov2.holds() && !g2.releasing) {
+                for step in mem_hold.update(mono, free_now, &job_procs, !hold.holding && !gov2.holds() && !g2.releasing && !lets_go) {
                     match step {
                         MemStep::Pause(pid, why) => {
                             let row = enf.act(Mode::Live, jobs::MEMORY, &target(pid), Action::Suspend, &why, &cfg.readonly, now);
@@ -1773,6 +1897,11 @@ mod win {
                 enf.undo_where(now, why, |e| e.feature == jobs::DISK);
                 disk_hold.let_go();
             }
+            // so do the waits at a start: the game hold pauses those jobs itself, in this same sample
+            if (hold.holding || gov2.holds()) && enf.open().iter().any(|e| e.feature == startlimit::START) {
+                limiter.stand_down(mono);
+                enf.undo_where(now, "the game hold takes over", |e| e.feature == startlimit::START);
+            }
             // paused for memory already: the game hold takes such a job when that pause ends
             let mem_paused: HashSet<u32> = enf.open().iter().filter(|e| e.feature == jobs::MEMORY || e.feature == pressure::PAUSE).map(|e| e.pid).collect();
             // about to suspend a job, governor2's state is read at this moment (not
@@ -1793,13 +1922,19 @@ mod win {
                 enf.undo_where(now, "it is on your Never touch list", |e| e.feature == "hold" && never.contains(&e.pid));
                 applied.retain(|k| k.1 != "hold" || !never.contains(&k.0));
             }
+            // a server marked "never pause this", with what belongs to it
+            let kept = servers.kept();
+            if enf.open().iter().any(|e| e.feature == "hold" && kept.contains(&e.pid)) {
+                enf.undo_where(now, "you marked this server never pause", |e| e.feature == "hold" && kept.contains(&e.pid));
+                applied.retain(|k| k.1 != "hold" || !kept.contains(&k.0));
+            }
             gov2.fresh_before_hold(now, about_to_suspend, || collectors::Gov2Seen::read(now, collectors::governor2_log_tail().as_deref(), || gov2_running(&procs)));
             match step {
                 // never every job in one tick (governor2's 12-05 freeze); a staged
                 // release, below, once governor2 is retired as on every machine without it
                 Some(false) => {
                     let held: Vec<(u32, String)> = enf.open().iter().filter(|e| e.feature == "hold").map(|e| (e.pid, e.exe.clone())).collect();
-                    release.start(&held, now);
+                    release.start_with(&held, servers.pids(), now);
                     let _ = live::disk0_idle(&mut disk0); // idle is measured from here on
                     let queued: HashSet<u32> = release.queue.iter().copied().collect();
                     applied.retain(|k| k.1 != "hold" || queued.contains(&k.0));
@@ -1813,7 +1948,7 @@ mod win {
                 }
                 _ if hold.holding => {
                     // one that governor2's light hold pauses is taken when that pause ends
-                    for pid in own_jobs.iter().filter(|p| !mem_paused.contains(p) && !g2.may_hold(**p) && !never.contains(p)) {
+                    for pid in own_jobs.iter().filter(|p| !mem_paused.contains(p) && !g2.may_hold(**p) && !never.contains(p) && !kept.contains(p)) {
                         if applied.insert((*pid, "hold".into())) {
                             enf.act(mode(Feature::Hold), "hold", &target(*pid), Action::Suspend, &hold_why, &cfg.readonly, now);
                         }
@@ -1846,7 +1981,7 @@ mod win {
             // the busy-disk hold: only while no game hold holds or lets go, and governor2 does not run
             if disk_on {
                 disk_now = probed.map(|p| p.0).or_else(|| gauge.get_or_insert_with(live::DiskGauge::new).read());
-                if !hold.holding && !release.active() && !g2.running {
+                if !hold.holding && !release.active() && !g2.running && !lets_go {
                     let (pause, go) = disk_hold.update(mono, disk_now, &job_procs);
                     for pid in go {
                         enf.undo_where(now, "the disk had time to catch up: the job runs again", |e| e.pid == pid && e.feature == jobs::DISK);
@@ -1868,6 +2003,67 @@ mod win {
             if !cfg.hold.enabled && !enf.part_switched_off(now, &["hold"], "game hold switched off: jobs released").is_empty() {
                 applied.retain(|k| k.1 != "hold");
             }
+            // a new heavy job waits at its start while RAM is short (src/startlimit.rs)
+            let test_minutes = choices.test_minutes(now);
+            let limit_on = part_on(choices.limits(now));
+            // asked while there can be jobs, not only while some run: the end of the last one counts too, and `near` ends with it
+            if !cfg.hold.roots().is_empty() || !limiter.idle() {
+                let off = if !limit_on {
+                    Some("the wait for RAM was switched off")
+                } else if startlimit::Test::off_now(test_minutes, now) {
+                    Some("a part of the on/off test without the wait began")
+                } else if hold.holding || release.active() || gov2.holds() || g2.releasing {
+                    Some("the game hold has the jobs now")
+                } else if lets_go {
+                    Some("Paceline restarts soon")
+                } else {
+                    None
+                };
+                let used: HashMap<u32, &pressure::P> = rated.iter().filter(|p| jobs.contains(&p.pid)).map(|p| (p.pid, p)).collect();
+                let paused: HashSet<u32> = enf.open().iter().filter(|e| e.action == Action::Suspend).map(|e| e.pid).collect();
+                let v: Vec<startlimit::Job> = job_procs
+                    .iter()
+                    .filter_map(|p| {
+                        let u = used.get(&p.pid)?;
+                        // asked once, when it is new
+                        let new = !limiter.knows(p.key());
+                        let may_wait = new && pausable.contains(&p.pid) && !g2.may_hold(p.pid) && !denied.contains(&p.key()) && !startlimit::by_hand(p.pid, &job_parent, &exe_of);
+                        Some(startlimit::Job { pid: p.pid, created: p.created, parent: p.parent, exe: p.exe.clone(), cmd: if new { cmd_cache.get(&p.pid).cloned().flatten() } else { None }, age_secs: p.age_secs, ram_mb: u.mem_mb, cpu: u.cpu, may_wait, paused: paused.contains(&p.pid), apart: servers.is(p.pid) || crate::engine::is_claude(&p.exe) })
+                    })
+                    .collect();
+                let free = probed.map(|p| p.1).or_else(live::free_ram_mb);
+                for s in limiter.update(mono, now, free, choke.det.last.total_mb, &v, off, choices.start_wait_secs * 1000) {
+                    match s {
+                        startlimit::Step::Wait(pid, why) => {
+                            let row = enf.act(Mode::Live, startlimit::START, &target(pid), Action::Suspend, &why, &cfg.readonly, now);
+                            if row.kind != "live" {
+                                limiter.forget(pid, mono);
+                                denied.insert((pid, row.created));
+                            }
+                        }
+                        startlimit::Step::Go(pid, why) => {
+                            enf.undo_where(now, &why, |e| e.pid == pid && e.feature == startlimit::START);
+                        }
+                    }
+                }
+                // it became a server, was named exempt or left the job tree meanwhile: it runs
+                let gone: HashSet<u32> = enf.open().iter().filter(|e| e.feature == startlimit::START && !(limiter.holds(e.pid) && pausable.contains(&e.pid))).map(|e| e.pid).collect();
+                if !gone.is_empty() {
+                    enf.undo_where(now, "it is not one of the jobs that wait any more", |e| e.feature == startlimit::START && gone.contains(&e.pid));
+                    gone.iter().for_each(|p| limiter.forget(*p, mono));
+                }
+            }
+            if limiter.changed && now >= heavy_at + 300 {
+                (limiter.changed, heavy_at) = (false, now);
+                writer.replace(startlimit::Learned::file(&data), serde_json::to_string(&limiter.learned).unwrap_or_default());
+            }
+            {
+                let minutes = if limit_on { test_minutes } else { 0 };
+                let look = startlimit::Look { ram_short: choke.det.is(pressure::Kind::Memory), pageins: choke.det.last.pageins.unwrap_or(0.0), late_ms: late, game: !games.is_empty() };
+                if let Some(b) = limit_test.tick(minutes, now, mono, look, limiter.counts) {
+                    store.push("limits", &b);
+                }
+            }
             // the PC chokes, or a game runs (src/pressure.rs): background apps are slowed, then our own jobs wait
             {
                 laps.lap("holds");
@@ -1883,7 +2079,7 @@ mod win {
                 let may_wait: HashSet<u32> = if (waiting || due) && cfg.hold.enabled && !names.roots.is_empty() && !hold.holding && !release.active() {
                     let cmd = |p: &u32| cmd_cache.get(p).and_then(|c| c.as_deref());
                     let exempt = exempt_jobs(&jobs, &job_pairs, &exe_of, &names, &cfg.exclusions, &cmd);
-                    own_jobs.iter().copied().filter(|p| !exempt.contains(p) && !g2.may_hold(*p)).collect()
+                    own_jobs.iter().copied().filter(|p| !exempt.contains(p) && !servers.is(*p) && !g2.may_hold(*p)).collect()
                 } else {
                     HashSet::new()
                 };
@@ -1905,6 +2101,8 @@ mod win {
                 let front = pressure::front_tree(fg, &rated, &fg_tree);
                 let cores = if pressure::steers(&cfg.pressure, goals.efficient_cores, &topo) { pressure::background_cores(&topo, cfg.pressure.reserve_cores) } else { None };
                 unproven = unproven && updater::load_state(root).pending.is_some();
+                // before a restart: what it paused goes on a few at a time, and it pauses nothing new
+                let no_pause = lets_go.then(|| pressure::PressureCfg { pause: false, ..cfg.pressure.clone() });
                 let ctx = pressure::Ctx {
                     h: pressure::Hands {
                         now,
@@ -1915,7 +2113,7 @@ mod win {
                         steer: cores.as_deref(),
                     },
                     ms: mono,
-                    cfg: &cfg.pressure,
+                    cfg: no_pause.as_ref().unwrap_or(&cfg.pressure),
                     calm_on: mode(Feature::Restraint) == Mode::Live && !unproven,
                     front: fg,
                     games: &playing,
@@ -2176,8 +2374,14 @@ mod win {
             // A download only waits; applying (or going back) restarts the engine, never while gaming.
             let upd_req = view.lock().unwrap().update_request.take();
             let gaming = update_waits(game_fg.is_some(), hold.holding, release.active());
-            // while a switch waits for the game, a check would only take its line away
-            let manual = upd_req.as_deref() == Some("check") && !((apply_asked || rollback_asked) && gaming);
+            let leave = apply_asked || rollback_asked || matches!(upd_req.as_deref(), Some("apply" | "rollback"));
+            let (waits, go) = leaving.look(leave, gaming, &crate::engine::paused_now(enf.open()), servers.pids(), mono, || live::disk0_idle(&mut disk0));
+            if !go.is_empty() {
+                enf.undo_where(now, "Paceline restarts soon: paused jobs go on a few at a time first", |e| e.action == Action::Suspend && go.contains(&e.pid));
+                go.iter().for_each(|p| limiter.forget(*p, mono));
+            }
+            // while a switch waits for the game or the jobs, a check would only take its line away
+            let manual = upd_req.as_deref() == Some("check") && !(leave && waits);
             let mut restart_into_update = false;
             if !update_running && (manual || (!apply_asked && !rollback_asked && cfg.update.auto && game_fg.is_none() && now >= next_update_check)) {
                 next_update_check = now + cfg.update.check_hours * 3600;
@@ -2206,16 +2410,17 @@ mod win {
             if apply_asked || rollback_asked {
                 let up = updater::load_state(root);
                 let target = if rollback_asked { Some(up.previous.clone()).filter(|p| !p.is_empty()) } else { up.ready.clone() };
-                match updater::apply_gate(target.is_some(), true, gaming) {
+                match updater::apply_gate(target.is_some(), true, waits) {
                     updater::Gate::Idle => (apply_asked, rollback_asked) = (false, false),
                     updater::Gate::Wait => {
                         // said once, and again when another check's result took its place
                         let said = updater::read_status(root);
-                        let other = said.state != updater::WAITING_GAME || Some(&said.version) != target.as_ref();
+                        let state = if gaming { updater::WAITING_GAME } else { updater::WAITING_JOBS };
+                        let other = said.state != state || Some(&said.version) != target.as_ref();
                         if !waiting_said || other && said.state != updater::CHECKING && said.state != updater::DOWNLOADING {
                             waiting_said = true;
                             let notes = if rollback_asked { String::new() } else { up.ready_notes.clone() };
-                            updater::write_status(root, &updater::Status { state: updater::WAITING_GAME.into(), version: target.clone().unwrap_or_default(), progress: 100.0, notes, ts: now, ..Default::default() });
+                            updater::write_status(root, &updater::Status { state: state.into(), version: target.clone().unwrap_or_default(), progress: 100.0, notes, ts: now, ..Default::default() });
                         }
                     }
                     updater::Gate::Apply => {
@@ -2243,8 +2448,11 @@ mod win {
             {
                 if restart_into_update {
                     let now = crate::engine::wait_until_undo_ready(enf.open(), &enf.act.ac, now);
+                    // nothing is paused by now (engine::Leaving); whatever was paused since goes in steps too
+                    let mut out = crate::engine::let_go_staged(&mut enf, servers.pids(), now, "restarting into the new version", nap);
+                    let now = now_secs().max(now);
                     take_young(&mut enf, &mut low, &names, &cfg.readonly, now);
-                    let mut out = calm_off(&mut choke, &mut enf, &cfg, now, "restarting into the new version");
+                    out.extend(calm_off(&mut choke, &mut enf, &cfg, now, "restarting into the new version"));
                     out.extend(enf.undo_all(now, "restarting into the new version"));
                     choke.finish(now).iter().for_each(|e| store.push(e.store(), e));
                     out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "restarting into the new version"));
@@ -2254,6 +2462,7 @@ mod win {
                     if let Some(row) = cmp.finish(now) {
                         store.push("sessions", &row);
                     }
+                    keep(&data, &mut store, &limiter, &mut limit_test, &leaks, now);
                     let _ = enf.drain();
                     enf.j.sink = None;
                     writer.finish();
@@ -2290,6 +2499,26 @@ mod win {
                 let r = pack::Uploader::upload(&mut pack::NoBackend, "", &recs);
                 store.push("events", &json!({"ts": now, "event": "upload", "result": format!("{r:?}")}));
             }
+            // once a minute: programs that take more and more (src/leaks.rs), from the list this look has read anyway
+            if !snap.is_empty() && mono >= leaks_at + 60_000 {
+                leaks_at = mono;
+                let game = |e: &str| overrides.verdict(e) == Some(true) || st.games_seen.contains_key(&collectors::exe_key(e)) || st.known_games.contains(&collectors::exe_key(e));
+                for l in leaks.look(now, &snap, &game, &choices.ignore_leaks, &live::services_in) {
+                    store.push("events", &json!({"ts": now, "event": "a program keeps growing", "leak": l}));
+                    leak_notes.push_back(l);
+                }
+                ram_top = json!(crate::leaks::biggest(&rated, 6));
+                leak_looks += 1;
+                if leak_looks % 10 == 0 {
+                    writer.replace(crate::leaks::Leaks::file(&data), serde_json::to_string(&leaks).unwrap_or_default());
+                }
+            }
+            // told one at a time, and never over a game
+            if games.is_empty() && notice["id"].as_u64().is_none_or(|t| now >= t + 60) {
+                if let Some(l) = leak_notes.pop_front() {
+                    notice = json!({"id": now, "title": format!("{} keeps growing", l.name()), "text": format!("{} {}", l.words(&crate::leaks::when(l.since, now)), l.advice())});
+                }
+            }
             // journal, view, store, health
             for e in enf.drain() {
                 if !crate::shadow::could_not_undo(std::slice::from_ref(&e)).is_empty() && !no_undo.iter().any(|r| r["id"] == json!(e.id)) {
@@ -2312,7 +2541,7 @@ mod win {
                         (n.to_string(), json!(if off { "off" } else if mode(*f) == Mode::Live { "live" } else { "shadow" }))
                     })
                     // the jobs' parts, off without a job pattern
-                    .chain([(pressure::CALM, cfg.pressure.enabled && cfg.restraint.enabled), (jobs::LOW, low_on), (jobs::DISK, disk_on), (jobs::MEMORY, mem_on), (pressure::PAUSE, part_on(cfg.pressure.enabled && cfg.pressure.pause))].map(|(n, on)| (n.to_string(), json!(if on { "live" } else { "off" }))))
+                    .chain([(pressure::CALM, cfg.pressure.enabled && cfg.restraint.enabled), (jobs::LOW, low_on), (jobs::DISK, disk_on), (jobs::MEMORY, mem_on), (startlimit::START, limit_on), (pressure::PAUSE, part_on(cfg.pressure.enabled && cfg.pressure.pause))].map(|(n, on)| (n.to_string(), json!(if on { "live" } else { "off" }))))
                     .collect();
                 v.status = json!({"version": env!("CARGO_PKG_VERSION"), "modes": modes, "cpu_pct_1m": last_meter["cpu_pct_1m"], "ram_mb": last_meter["ram_mb"],
                     "over_budget": over_budget, "game": game_fg.and_then(|g| exe_of.get(&g)), "foreground": exe_of.get(&fg),
@@ -2336,6 +2565,10 @@ mod win {
                     [0, 1].map(|i| json!({"label": l[i], "name": if l[i].starts_with("GPU") { format!("{}: {}", l[i], c[i].short()) } else { c[i].short() }, "pct": p[i].round()}))
                 }));
                 v.status["pressure_warning"] = json!(pressure_warning);
+                v.status["choices_warning"] = json!(choices_warning);
+                v.status["job_list"] = jobs::list_json(&job_procs, &servers, &choices.never_pause, enf.open());
+                v.status["start_limit"] = json!({"on": limit_on, "waiting": limiter.waiting(), "waits": limiter.counts.waits, "waited_secs": limiter.counts.waited_ms / 1000, "heavy_done": limiter.counts.done, "wait_secs": choices.start_wait_secs, "test": limit_test.json()});
+                v.status["leaks"] = json!({"list": leaks.open, "ignored": choices.ignore_leaks, "top": ram_top});
                 v.recent = recent.iter().cloned().collect();
                 v.push_history(json!({"ts": now, "cpu": total, "self": last_meter["cpu_pct_1m"], "ram": last_meter["ram_mb"], "mem": ram_pct, "gpu": gpu_pct.round(), "gpu_a": card_pct.map(|c| c[0].round()), "gpu_b": card_pct.map(|c| c[1].round()), "game": !games.is_empty(), "awake": crate::util::awake_secs()}));
             }
@@ -2377,7 +2610,9 @@ mod win {
                     writer.replace(data.join("memory.json"), mem_view.to_string());
                 }
             } else if !cfg.memory.enabled && !mem_view["enabled_off"].as_bool().unwrap_or(false) {
-                mem_view = json!({"ts": now, "enabled_off": true});
+                // what the owner would switch on
+                let limit = if cfg.memory.free_below_mb > 0 { cfg.memory.free_below_mb } else { crate::memory::suggested_mb(choke.det.last.total_mb) };
+                mem_view = json!({"ts": now, "enabled_off": true, "threshold_mb": limit, "standby_min_mb": cfg.memory.standby_min_mb, "poll_secs": cfg.memory.poll_secs});
                 let _ = write_atomic(&data.join("memory.json"), &mem_view.to_string());
             }
             // samples reach the disk during a game too (every 120 s, the lighter
@@ -2410,7 +2645,7 @@ mod win {
                 store.push("events", &json!({"ts": now, "event": "a slow step held up the samples", "step": step, "ms": ms}));
             }
             // between two samples the choke readings are taken every second, and one that starts pressure ends the wait
-            let secs = interval_secs(over_budget, game_fg.is_some()).min(if choke.busy() { 2 } else { u64::MAX });
+            let secs = interval_secs(over_budget, game_fg.is_some()).min(if limiter.near() && !over_budget { 1 } else if choke.busy() { 2 } else { u64::MAX });
             loop {
                 let rest = crate::selfmeter::sleep_after(secs, sample_start.elapsed());
                 crate::kin::engine_beat();
@@ -2830,7 +3065,7 @@ mod tests {
         assert_eq!((r, c.hold.enabled, c.hold.roots().to_vec()), (Ok(true), false, vec![own().unwrap()]));
         let mut rest = c;
         rest.hold = Default::default();
-        assert_eq!(rest, Config::default(), "nothing else changed");
+        assert_eq!(rest, Config { memory: crate::memory::MemoryCfg::before(), ..Default::default() }, "nothing else changed: the memory cleaner stays on in an older install");
         assert_eq!(run("old-no-config", old, None, &own).1.hold.roots(), [own().unwrap()]);
         let (r, _, t) = run("old-not-found", old, Some("{}"), &|| None);
         assert_eq!((r, t.as_deref()), (Ok(false), Some("{}")), "asked again at the next start");
@@ -2980,6 +3215,81 @@ mod tests {
         assert!(!update_waits(false, false, false));
     }
 
+    /// 174 jobs of the overload pause, an update asked for: it waits while they are paused, and is never put off for ever.
+    /// Whatever the pause and however often it comes back, no moment lets more than a few go, and none is left paused.
+    #[test]
+    fn an_update_waits_for_every_pause_and_then_lets_them_go_in_steps() {
+        use crate::actuate::FakeActuator;
+        use crate::safety::{Action, Target};
+        use crate::shadow::{Enforcer, Mode};
+        let t = |pid: u32| Target { pid, exe: if pid % 9 == 0 { "git.exe" } else { "node.exe" }.into(), same_user: true, own_job: true, writable: true, created: 5, ..Default::default() };
+        for part in [crate::pressure::PAUSE, crate::jobs::DISK, crate::jobs::MEMORY, crate::startlimit::START] {
+            for (ends, step, n) in [(None, 2_000u64, 174u32), (Some(60_000u64), 1_000, 174), (None, 5_000, 1), (None, 2_000, 30)] {
+                let mut e = Enforcer::new(FakeActuator::default(), 1);
+                (1..=n).for_each(|p| drop(e.act(Mode::Live, part, &t(100 + p), Action::Suspend, "x", &[], 0)));
+                let (mut l, mut ms, mut most, mut first) = (Leaving::default(), 10_000, 0, vec![]);
+                let restarted = loop {
+                    // the part itself lets them go when it is done
+                    if ends.is_some_and(|x| ms - 10_000 >= x) {
+                        e.undo_where(1, "over", |_| true);
+                    }
+                    let (waits, go) = l.look(true, false, &paused_now(e.open()), &[107].into(), ms, || Some(10.0));
+                    if first.is_empty() {
+                        first = go.clone();
+                    }
+                    most = most.max(e.undo_where(2, "go", |r| go.contains(&r.pid)).len());
+                    if !waits {
+                        break ms - 10_000;
+                    }
+                    assert!(!e.open().is_empty() && ms < 600_000, "{part}: it waits for nothing");
+                    ms += step;
+                };
+                assert!(e.open().is_empty(), "{part}: the restart finds nothing paused");
+                assert!(most <= 8 && restarted <= Leaving::LIMIT_MS + 24 * 5_000 + 25_000, "{part} {n}: {most} at once, after {restarted} ms");
+                match ends {
+                    Some(x) => assert!((x..x + step).contains(&restarted) && most == 0),
+                    None => assert!(restarted >= Leaving::LIMIT_MS && first.first() == Some(&if n >= 7 { 107 } else { 101 }), "servers first"),
+                }
+            }
+        }
+        // nothing paused: at once. A game: as long as it lasts, also in the middle of the steps. Not asked: nothing goes
+        let held: Vec<(u32, String)> = (1..=50).map(|p| (p, "a.exe".into())).collect();
+        let look = |l: &mut Leaving, asked, game, held: &[(u32, String)], ms| l.look(asked, game, held, &Default::default(), ms, || None);
+        let mut l = Leaving::default();
+        assert_eq!(look(&mut l, true, false, &[], 0), (false, vec![]));
+        assert_eq!(look(&mut l, true, true, &[], 0), (true, vec![]));
+        assert_eq!(look(&mut l, true, false, &held, 1_000), (true, vec![]));
+        assert_eq!(look(&mut l, true, false, &held, 122_000).1.len(), 3);
+        assert!(l.lets_go());
+        assert_eq!(look(&mut l, true, true, &held, 130_000), (true, vec![]));
+        assert!(!l.lets_go() && look(&mut l, true, false, &held, 140_000).1.is_empty(), "the time starts again after the game");
+        assert_eq!(look(&mut l, false, false, &held, 900_000), (false, vec![]));
+    }
+    /// A stop lets go in steps within ten seconds, a handful at once, and leaves nothing paused.
+    #[test]
+    fn a_stop_lets_paused_jobs_go_in_steps() {
+        use crate::actuate::FakeActuator;
+        use crate::safety::{Action, Priority, Target};
+        use crate::shadow::{Enforcer, Mode};
+        for (n, naps) in [(0u32, 0), (4, 0), (5, 0), (6, 1), (174, 9), (400, 9)] {
+            let mut e = Enforcer::new(FakeActuator::default(), 1);
+            for p in 1..=n {
+                let t = Target { pid: 100 + p, exe: "node.exe".into(), same_user: true, own_job: true, writable: true, created: 5, ..Default::default() };
+                e.act(Mode::Live, if p % 2 == 0 { "hold" } else { crate::pressure::PAUSE }, &t, Action::Suspend, "x", &[], 0);
+                e.act(Mode::Live, "rules", &t, Action::Priority(Priority::High), "x", &[], 0);
+            }
+            let mut slept = 0;
+            let out = let_go_staged(&mut e, &[103].into(), 100, "stop", || {
+                slept += 1;
+                100 + slept
+            });
+            let at = |s: u64| out.iter().filter(|r| r.ts == s).count();
+            assert_eq!((out.len() as u32, slept), (n, naps));
+            assert!((100..=110).all(|s| at(s) <= 5.max(n as usize / 10 + 1)), "{n}");
+            assert!(paused_now(e.open()).is_empty() && e.open().len() as u32 == n, "other changes are undone after it");
+            assert!(n < 3 || out.iter().take(5.max(n as usize / 10 + 1)).any(|r| r.pid == 103), "a server is among the first");
+        }
+    }
     #[test]
     fn a_crash_mid_hold_lets_the_jobs_go_staged_not_at_once() {
         // the same at the engine's other start: the engine crashes while 277

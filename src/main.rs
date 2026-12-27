@@ -20,6 +20,11 @@ const USAGE: &str = "paceline <command>
   goal smooth|cores|prioritize on|off   the three goal switches
   games [--json]              every process Paceline treats as a game, why, when last seen, your overrides
   games always|never|auto <exe>   Always a game / Never a game / let detection decide
+  jobs                        the limit on heavy starts, its test, and the servers marked never pause
+  jobs limit on|off           new heavy jobs wait at their start while RAM is short
+  jobs test <minutes>|off     test it: on and off in turns of that many minutes (scripts/limit-report.mjs reads the result)
+  jobs never-pause <id> <name> | jobs may-pause <id>   a server that is never paused (the ids: Overview, Your background jobs)
+  leaks ignore|watch <program>   do not tell / tell again when that program keeps growing
   update check                check GitHub releases now; a newer one is downloaded and verified, not applied
   update apply                make the downloaded update current (it starts at the next engine start)
   update rollback             go back to N-1
@@ -77,12 +82,13 @@ fn main() {
                 &root,
                 |c| {
                     let mut n = c.clone();
-                    n.memory.enabled = on;
+                    n.memory.switch(on, paceline::collectors::live::ram_mb().map_or(0.0, |m| m.1));
                     Ok(n)
                 },
                 &format!("memory {}", args[1]),
             )
         }
+        Some("jobs" | "leaks") => choose_cmd(&root, &args),
         Some("update") if args.get(1).map(|s| s.as_str()) == Some("check") => update_check(&root),
         Some("update") if args.get(1).map(|s| s.as_str()) == Some("apply") => {
             updater::apply_ready(&root).map(|v| match v {
@@ -364,6 +370,8 @@ fn status(root: &Path) -> Result<(), String> {
     let file = if h.pause_file.is_empty() { "none" } else if paceline::engine::pause_file_name(&h.pause_file).is_some() { "there: jobs are held" } else { "not there" };
     let log = if h.log_file.is_empty() { "none" } else { &h.log_file };
     println!("your jobs: {} job patterns, busy-disk hold {}, memory rule {}, low priority {}, jobs under claude.exe {}, pause file {file}, log {log}", h.roots().len(), on(h.disk), on(h.memory), on(h.low_priority), if h.claude_jobs { "held too" } else { "left out" });
+    let (c, warning) = paceline::config::Choices::load_checked(&d, None);
+    println!("heavy jobs wait for RAM: {}{}{}", on(c.start_limit), if c.test_minutes(paceline::util::now_secs()) > 0 { format!(", tested in blocks of {} minutes", c.start_test_minutes) } else { String::new() }, warning.map(|w| format!(" (warning: {w})")).unwrap_or_default());
     let journal: Vec<paceline::shadow::Entry> = store.read_stored("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let closed: std::collections::HashSet<u64> = journal.iter().filter_map(|e| e.undo_of).collect();
     let open: Vec<_> = journal
@@ -469,6 +477,35 @@ fn edit_config(root: &Path, f: impl Fn(&paceline::config::Config) -> Result<pace
     Ok(())
 }
 
+/// What the owner chooses in the window (data/choices.json).
+fn choose_cmd(root: &Path, a: &[String]) -> Result<(), String> {
+    use paceline::config::Choices;
+    let (d, now) = (data_dir(root), paceline::util::now_secs());
+    let w: Vec<&str> = a.iter().map(|x| x.as_str()).collect();
+    let edit = |f: &dyn Fn(&mut Choices), what: String| Choices::edit(&d, f).map(|new| println!("{what}: {}", if new { "saved" } else { "nothing to change" }));
+    match &w[..] {
+        ["jobs"] => {
+            let c = Choices::read(&d)?;
+            println!("heavy jobs wait for RAM: {} ({} s at most), test: {}", if c.start_limit { "on" } else { "off" }, c.start_wait_secs, if c.test_minutes(now) == 0 { "none".into() } else { format!("blocks of {} minutes, ends by itself {}", c.start_test_minutes, paceline::leaks::when(c.start_test_ends, now)) });
+            c.never_pause.iter().for_each(|(id, n)| println!("never paused: {id} {n}"));
+            Ok(())
+        }
+        ["jobs", "limit", x @ ("on" | "off")] => edit(&|c| c.set_limit(*x == "on"), format!("heavy jobs wait for RAM {x}")),
+        ["jobs", "test", "off"] => edit(&|c| c.set_test(0, now), "test off".into()),
+        ["jobs", "test", n] => match n.parse::<u64>() {
+            Ok(m) if (5..=720).contains(&m) => edit(&|c| c.set_test(m, now), format!("test in blocks of {m} minutes, for {} days at most", Choices::TEST_DAYS)),
+            _ => Err(format!("{n}: 5 to 720 minutes, or off")),
+        },
+        ["jobs", "never-pause", id, name] if id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit()) => edit(&|c| drop(c.never_pause.insert(id.to_string(), name.chars().take(80).collect())), format!("never pause {name}")),
+        ["jobs", "may-pause", id] => edit(&|c| drop(c.never_pause.remove(*id)), "may be paused in games again".into()),
+        ["leaks", how @ ("ignore" | "watch"), who] if !who.trim().is_empty() => edit(&|c| {
+            c.ignore_leaks.retain(|x| !x.eq_ignore_ascii_case(who));
+            c.ignore_leaks.extend((*how == "ignore").then(|| who.to_string()));
+        }, format!("{how} {who}")),
+        _ => Err("usage: paceline jobs [limit on|off | test <minutes>|off | never-pause <id> <name> | may-pause <id>] | leaks ignore|watch <program>".into()),
+    }
+}
+
 /// A goal switch: "smooth" is restraint.enabled in config.json; "cores" and "prioritize" are in
 /// data/goals.json (never config.json keys, so the previous version still reads the config).
 fn goal_cmd(root: &Path, which: &str, on: bool) -> Result<(), String> {
@@ -538,6 +575,8 @@ fn rules_list(root: &Path, as_json: bool) -> Result<(), String> {
     let pressure_warning = paceline::config::load_pressure(&d, None).1;
     let warnings: Vec<String> = goals_warning.into_iter().chain(pressure_warning).collect();
     v["goals_warning"] = serde_json::json!(if warnings.is_empty() { None } else { Some(warnings.join(". ")) });
+    let (c, warning) = paceline::config::Choices::load_checked(&d, None);
+    v["choices"] = serde_json::json!({"start_limit": c.start_limit, "start_wait_secs": c.start_wait_secs, "start_test_minutes": c.start_test_minutes, "start_test_ends": c.start_test_ends, "warning": warning});
     for w in &warnings {
         if !as_json {
             println!("warning: {w}");

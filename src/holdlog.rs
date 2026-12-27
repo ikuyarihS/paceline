@@ -134,10 +134,10 @@ impl HoldLog {
         // each job by its own clock: other jobs' short pauses must not put off a long one's
         let new: Vec<&Entry> = paused(false).filter(|e| self.named.get(&key(e)).is_none_or(|t| now >= t.1 + AGAIN_SECS)).collect();
         if !new.is_empty() {
-            let mut kinds: Vec<&str> = new.iter().map(|e| if e.feature == jobs::DISK { "busy disk" } else if e.feature == jobs::MEMORY { "low memory" } else { "busy PC" }).collect();
+            let mut kinds: Vec<&str> = new.iter().map(|e| if e.feature == jobs::DISK { "busy disk" } else if e.feature == jobs::MEMORY || e.feature == crate::startlimit::START { "low memory" } else { "busy PC" }).collect();
             kinds.sort_unstable();
             kinds.dedup();
-            let list: Vec<String> = new.iter().map(|e| format!("{} {} <={}s", e.pid, word(&e.exe), if e.feature == jobs::DISK { jobs::DISK_PAUSE_MS / 1000 } else { 600 })).collect();
+            let list: Vec<String> = new.iter().map(|e| format!("{} {} <={}s", e.pid, word(&e.exe), if e.feature == jobs::DISK { jobs::DISK_PAUSE_MS / 1000 } else if e.feature == crate::startlimit::START { 90 } else { 600 })).collect();
             self.line(now, &format!("SUSPEND disk0 (paceline, {}): {}", kinds.join(" and "), list.join(", ")));
             for e in new {
                 self.named.entry(key(e)).or_insert((now, now)).1 = now;

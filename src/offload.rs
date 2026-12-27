@@ -130,6 +130,8 @@ pub struct Seen {
     pub goals: Option<SystemTime>,
     /// data/pressure.json, beside config.json
     pub pressure: Option<SystemTime>,
+    /// data/choices.json
+    pub choices: Option<SystemTime>,
     pub stop: bool,
     /// governor2's log, its newest part (collectors::governor2_log_tail)
     pub gov2_tail: Option<String>,
@@ -148,7 +150,8 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 impl Watch {
     pub fn start(config: PathBuf, goals: PathBuf, stop: PathBuf) -> Watch {
         let pressure = config.with_file_name("pressure.json");
-        let look = move |s: &mut Seen| (s.config, s.goals, s.pressure, s.stop) = (mtime(&config), mtime(&goals), mtime(&pressure), stop.exists());
+        let choices = config.with_file_name("choices.json");
+        let look = move |s: &mut Seen| (s.config, s.goals, s.pressure, s.choices, s.stop) = (mtime(&config), mtime(&goals), mtime(&pressure), mtime(&choices), stop.exists());
         let mut first = Seen { gov2_tail: crate::collectors::governor2_log_tail(), ..Default::default() };
         look(&mut first);
         let w = Watch { now: Arc::new(Mutex::new(first.clone())), exes: Default::default(), end: Default::default(), known: HashSet::new() };

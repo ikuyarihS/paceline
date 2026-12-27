@@ -146,6 +146,7 @@ pub fn all(out: &Path, fixture: Option<&str>) -> i32 {
                 s.shot(plain("details", DETAILS, false, w, 96.0));
             }
         }
+        "status-care" => care_states(&mut s),
         "status-ram-close" => {
             // CPU and RAM a few points apart at the end: the end labels must not touch
             for dark in [false, true] {
@@ -219,6 +220,12 @@ fn acted_states(s: &mut Set) {
             let t = a.time() - 1330.0;
             acted::open(a, 0, Some((t, t)), None, None);
         })),
+        ("log-moment-column", LOG, Box::new(|a| {
+            let t = a.time() - 1330.0;
+            acted::open(a, 0, Some((t, t)), None, None);
+            let m = (t / 60.0) as u32 * 60;
+            a.l.acted.pick((m, m + 59), t - 3600.0);
+        })),
         ("overview-mark", OVERVIEW, Box::new(move |a| {
             hour(a);
             a.build();
@@ -238,6 +245,48 @@ fn acted_states(s: &mut Set) {
         }
     }
     s.shot(Shot { name: "log", page: LOG, dark: true, w: WIN_W, dpi: 144.0, range: 1, off: false, tweak: None });
+}
+
+/// Your jobs with their servers, the limit on heavy starts, what holds the memory and what leaks: at every width, and the
+/// cleaner as a new install has it, an update that waits for paused jobs, the switch off and in a test.
+fn care_states(s: &mut Set) {
+    let full = s.reply.clone();
+    for w in [340.0, NARROW, 720.0, 1000.0, 1400.0] {
+        for dark in [true, false] {
+            s.shot(Shot { name: "overview", page: OVERVIEW, dark, w, dpi: 96.0, range: 1, off: false, tweak: None });
+            s.shot(Shot { name: "rules", page: RULES, dark, w, dpi: 96.0, range: 1, off: false, tweak: None });
+            s.shot(Shot { name: "plugins-new-install", page: PLUGINS, dark, w, dpi: 96.0, range: 1, off: false, tweak: Some(&|a| {
+                a.d.memory = Some(json!({"ts": a.time(), "enabled_off": true, "threshold_mb": 2023, "standby_min_mb": 1024, "poll_secs": 5}));
+            }) });
+            s.shot(Shot { name: "settings-waiting-jobs", page: SETTINGS, dark, w, dpi: 96.0, range: 1, off: false, tweak: Some(&|a| {
+                a.d.upd = Info::from(&json!({"state": "waiting_jobs", "version": "0.4.12", "progress": 100}), &json!({"current": "0.4.11", "previous": "0.4.10", "ready": "0.4.12"}), "stable", a.time());
+            }) });
+        }
+    }
+    let states: Vec<(&str, Box<dyn Fn(&mut Value, &mut Value)>)> = vec![
+        ("off", Box::new(|_, r| r["choices"]["start_limit"] = false.into())),
+        ("no-jobs", Box::new(|st, _| {
+            st["start_limit"]["on"] = false.into();
+            st["job_list"] = json!({"servers": [], "jobs": [], "marks": [], "more": 0});
+            st["leaks"]["list"] = json!([]);
+            st["leaks"]["ignored"] = json!([]);
+        })),
+        ("test", Box::new(|st, _| st["start_limit"]["test"] = json!({"on": false, "minutes": 30, "since": 0}))),
+        ("bad-file", Box::new(|_, r| r["choices"]["warning"] = "choices.json is not valid: expected value at line 1 column 1; while Paceline runs it keeps the choices from before, but after a start no job waits and no \"never pause\" mark is known until the file is right".into())),
+    ];
+    let rules = s.rules.clone();
+    for (n, f) in &states {
+        let (mut st, mut r) = (full.clone().unwrap_or_default(), rules.clone().unwrap_or_default());
+        f(&mut st["status"], &mut r);
+        (s.reply, s.rules) = (Some(st), Some(r));
+        for w in [340.0, 1000.0] {
+            s.shot(Shot { name: &format!("rules-{n}"), page: RULES, dark: false, w, dpi: 96.0, range: 1, off: false, tweak: None });
+            if *n == "no-jobs" {
+                s.shot(Shot { name: "overview-no-jobs", page: OVERVIEW, dark: false, w, dpi: 96.0, range: 1, off: false, tweak: None });
+            }
+        }
+    }
+    (s.reply, s.rules) = (full, rules);
 }
 
 /// The Memory plugin: measuring, an older helper, not set up, off, not heard from, its count lost, its last try failed.
@@ -438,7 +487,7 @@ fn main_states(s: &mut Set, fdir: &Path) {
         let now = s.reply.as_ref().and_then(|r| r["status"]["ts"].as_f64()).unwrap_or(0.0);
         let u = Info::from(&o["status"], &o["state"], "stable", now);
         let items: HashMap<bool, &str> = HashMap::from([(true, ""), (false, " (disabled)")]);
-        let item = u.is_ready().then(|| (if u.state == "waiting_game" { "Update waits until your game closes" } else { "Update ready: restart" }.to_string(), u.state == "ready"));
+        let item = u.is_ready().then(|| (u.tray_words().to_string(), u.state == "ready"));
         let tray: Vec<String> = std::iter::once(format!("icon: {}", if u.is_ready() { "with the update dot" } else { "plain" })).chain(crate::hub::menu_items(&item, true, true, true, true).into_iter().map(|(id, t, _, can)| if id == 0 { "----".into() } else { format!("{t}{}", items[&can]) })).collect();
         let _ = std::fs::write(s.out.join(format!("{}-update-{name}-tray.txt", s.stem)), tray.join("\r\n") + "\r\n");
         let (px, w, h) = crate::icon::picture(u.is_ready());

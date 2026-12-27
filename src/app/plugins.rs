@@ -63,8 +63,18 @@ pub fn all() -> Vec<Plugin> {
 fn state() -> Value {
     json(&root().join("data").join("plugins.json")).filter(|v| v.is_object()).unwrap_or_else(|| json!({}))
 }
+/// plugins.json as it is now, for a page that asks for several plugins: read once.
+pub struct Switches(Value);
+pub fn switches() -> Switches {
+    Switches(state())
+}
+impl Switches {
+    pub fn is_on(&self, p: &Plugin) -> bool {
+        self.0[&p.name].as_bool().unwrap_or(true)
+    }
+}
 pub fn is_on(p: &Plugin) -> bool {
-    state()[&p.name].as_bool().unwrap_or(true)
+    switches().is_on(p)
 }
 /// Stores the choice (temp file, then rename: a crash never leaves a half file that would turn every plugin back on). The
 /// tray program starts or ends an adapter by it.

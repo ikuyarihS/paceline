@@ -161,6 +161,86 @@ impl GoalsCfg {
     }
 }
 
+/// What the owner chose in the window since 0.4.12: data/choices.json, its own file like goals.json, because the version
+/// before refuses a key it does not know in config.json and would not start after going back.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Choices {
+    /// Heavy jobs wait at their start while RAM is short (src/startlimit.rs). On by default.
+    pub start_limit: bool,
+    /// The longest such a wait, for all starts of one command together.
+    pub start_wait_secs: u64,
+    /// The on/off test of it: blocks of this many minutes with and without it, one row each in the store. 0 = no test.
+    pub start_test_minutes: u64,
+    /// When the test ends by itself, seconds since 1970: a test nobody ends does not go on for months.
+    pub start_test_ends: u64,
+    /// Servers marked "never pause this": jobs::Served::id -> the name it was shown with.
+    pub never_pause: BTreeMap<String, String>,
+    /// Programs whose growth is not told any more (leaks::Leak::who).
+    pub ignore_leaks: Vec<String>,
+}
+impl Default for Choices {
+    fn default() -> Self {
+        Choices { start_limit: true, start_wait_secs: 45, start_test_minutes: 0, start_test_ends: 0, never_pause: BTreeMap::new(), ignore_leaks: vec![] }
+    }
+}
+impl Choices {
+    pub const TEST_DAYS: u64 = 7;
+    /// The blocks of the test that runs now, in minutes; 0: none, or its end is past.
+    pub fn test_minutes(&self, now: u64) -> u64 {
+        if now < self.start_test_ends { self.start_test_minutes } else { 0 }
+    }
+    /// The limit works now: the owner's switch, or the test, which has the say while it runs and leaves the switch alone.
+    pub fn limits(&self, now: u64) -> bool {
+        self.start_limit || self.test_minutes(now) > 0
+    }
+    /// The owner's switch. It ends the test: what he says now counts from now.
+    pub fn set_limit(&mut self, on: bool) {
+        (self.start_limit, self.start_test_minutes, self.start_test_ends) = (on, 0, 0);
+    }
+    pub fn set_test(&mut self, minutes: u64, now: u64) {
+        (self.start_test_minutes, self.start_test_ends) = (minutes, if minutes > 0 { now + Self::TEST_DAYS * 86_400 } else { 0 });
+    }
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("choices.json")
+    }
+    /// None there = the defaults; Err = it is there and cannot be used.
+    pub fn read(data_dir: &Path) -> Result<Choices, String> {
+        let t = match fs::read_to_string(Self::path(data_dir)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Choices::default()),
+            Err(e) => return Err(format!("choices.json could not be read: {e}")),
+            Ok(t) => t,
+        };
+        let c: Choices = serde_json::from_str(crate::util::strip_bom(&t)).map_err(|e| format!("choices.json is not valid: {e}"))?;
+        let mut e = Vec::new();
+        // the programs that start such jobs give up after 120 s
+        range(&mut e, "start_wait_secs", c.start_wait_secs as f64, 5.0, 90.0);
+        if c.start_test_minutes != 0 {
+            range(&mut e, "start_test_minutes", c.start_test_minutes as f64, 5.0, 720.0);
+        }
+        if e.is_empty() { Ok(c) } else { Err(format!("choices.json is not valid: {}", e.join("; "))) }
+    }
+    /// A file that cannot be used changes nothing: `last` stays. At a start there is none yet: nothing waits (the limit is
+    /// off) until the file is right, because what the owner chose is not known.
+    pub fn load_checked(data_dir: &Path, last: Option<&Choices>) -> (Choices, Option<String>) {
+        match Self::read(data_dir) {
+            Ok(c) => (c, None),
+            Err(e) => (last.cloned().unwrap_or(Choices { start_limit: false, ..Default::default() }), Some(format!("{e}; while Paceline runs it keeps the choices from before, but after a start no job waits and no \"never pause\" mark is known until the file is right"))),
+        }
+    }
+    /// One edit under the config lock. A file that cannot be read is never written over.
+    pub fn edit(data_dir: &Path, f: impl FnOnce(&mut Choices)) -> Result<bool, String> {
+        let _lock = ConfigLock::take(data_dir, std::time::Duration::from_secs(15))?;
+        let old = Self::read(data_dir).map_err(|e| format!("{e}; nothing changed"))?;
+        let mut new = old.clone();
+        f(&mut new);
+        if new != old {
+            write_atomic(&Self::path(data_dir), &serde_json::to_string_pretty(&new).unwrap()).map_err(|e| e.to_string())?;
+        }
+        Ok(new != old)
+    }
+}
+
 /// data/pressure.json, a file made by hand; none = the defaults. A bad one never stops the engine and never turns
 /// anything on or off: `last` (the settings in use) stays, else the last good ones, with a warning that says so.
 pub fn load_pressure(dir: &Path, last: Option<&crate::pressure::PressureCfg>) -> (crate::pressure::PressureCfg, Option<String>) {
@@ -526,10 +606,12 @@ pub struct Config {
     pub power: PowerCfg,
     pub hold: HoldCfg,
     // written only when set, so a config.json saved by this version stays readable by the
-    // previous one (rollback, N-1) until the owner sets a games list or memory setting (s14 n-1)
+    // previous one (rollback, N-1) until the owner sets a games list (s14 n-1)
     #[serde(skip_serializing_if = "GamesCfg::is_default")]
     pub games: GamesCfg,
-    #[serde(skip_serializing_if = "crate::memory::MemoryCfg::is_default")]
+    /// Always written. A file without it is one from before 0.4.12, when it was on (MemoryCfg::before), or one made by hand
+    /// on a new install, where it is off: `ConfigStore::parse_here` tells the two apart.
+    #[serde(default = "crate::memory::MemoryCfg::before")]
     pub memory: crate::memory::MemoryCfg,
     /// Its own file, data/pressure.json (`ConfigStore::load`), never a key of config.json: 0.3.0 refuses an unknown key
     /// there and would not start after going back.
@@ -743,6 +825,84 @@ pub enum Source {
 #[cfg(test)]
 mod round1_tests {
     use super::*;
+
+    /// Existing settings stay: a config.json that does not name the cleaner keeps it on, a new install has it off, and both
+    /// say so in the file from the next write on.
+    #[test]
+    fn the_memory_cleaner_is_off_only_for_a_new_install() {
+        let store = |name: &str, state: Option<&str>, cfg: Option<&str>| {
+            let d = crate::util::test_dir(&format!("cleaner-{name}"));
+            for (f, t) in [("state.json", state), ("config.json", cfg)] {
+                t.iter().for_each(|t| fs::write(d.join(f), t).unwrap());
+            }
+            ConfigStore::new(&d)
+        };
+        let on = |s: &ConfigStore| s.load().unwrap().memory.enabled;
+        assert!(!on(&store("new", None, None)));
+        assert!(!on(&store("new-ran", Some(r#"{"cleaner_starts_off":true}"#), None)));
+        assert!(on(&store("old-no-config", Some(r#"{"first_seen":5}"#), None)));
+        assert!(on(&store("old", Some("{}"), Some("{}"))));
+        // a config.json made by hand on a new install, before or after its first start; some keys of the part are no switch
+        let ran = Some(r#"{"cleaner_starts_off":true}"#);
+        for (i, text) in [r#"{"hold":{"disk":true}}"#, "\u{feff}{}", r#"{"memory":{"poll_secs":9}}"#].into_iter().enumerate() {
+            assert!(!on(&store(&format!("hand-{i}"), ran, Some(text))) && !on(&store(&format!("hand-first-{i}"), None, Some(text))), "{text}");
+            assert!(on(&store(&format!("old-hand-{i}"), Some("{}"), Some(text))), "{text}");
+        }
+        assert!(on(&store("hand-on", ran, Some(r#"{"memory":{"enabled":true}}"#))));
+        for (state, want) in [(ran, false), (Some("{}"), true)] {
+            let mut s = store(&format!("part-{want}"), state, Some("{}"));
+            s.apply(r#"{"memory":{"poll_secs":9}}"#, Source::Llm, false).unwrap();
+            assert_eq!((on(&s), s.load().unwrap().memory.poll_secs), (want, 9));
+            fs::write(s.backups().pop().unwrap(), "{}").unwrap();
+            s.rollback().unwrap();
+            assert_eq!(on(&s), want, "a backup that does not name it");
+        }
+        let off = store("old-off", Some("{}"), Some(r#"{"memory":{"enabled":false}}"#));
+        assert!(!on(&off));
+        // any later edit keeps each as it is, also one that does not speak of it
+        for (mut s, want) in [(store("e1", None, None), false), (store("e2", Some("{}"), Some("{}")), true), (off, false)] {
+            s.apply(r#"{"exclusions":["a.exe"]}"#, Source::Llm, false).unwrap();
+            assert_eq!(on(&s), want);
+            assert!(fs::read_to_string(s.path()).unwrap().contains("\"memory\""));
+        }
+    }
+    #[test]
+    fn choices_are_read_checked_and_never_guessed() {
+        let d = crate::util::test_dir("choices");
+        assert_eq!(Choices::load_checked(&d, None), (Choices::default(), None));
+        assert!(Choices::default().start_limit && Choices::default().start_wait_secs == 45);
+        assert!(Choices::edit(&d, |c| c.start_limit = false).unwrap() && !Choices::edit(&d, |c| c.start_limit = false).unwrap());
+        assert!(!Choices::read(&d).unwrap().start_limit);
+        for bad in ["{", r#"{"start_wait_secs": 600}"#, r#"{"start_test_minutes": 1}"#] {
+            fs::write(Choices::path(&d), bad).unwrap();
+            let last = Choices { start_wait_secs: 30, ..Default::default() };
+            let (c, w) = Choices::load_checked(&d, Some(&last));
+            assert!(c == last && w.is_some());
+            assert!(!Choices::load_checked(&d, None).0.start_limit, "not known: nothing waits");
+            assert!(Choices::edit(&d, |c| c.start_limit = true).is_err() && fs::read_to_string(Choices::path(&d)).unwrap() == bad);
+        }
+        // the test leaves the switch as it is, ends by itself, and the switch ends it
+        for on in [true, false] {
+            let mut c = Choices { start_limit: on, ..Default::default() };
+            c.set_test(30, 1_000);
+            assert!(c.start_limit == on && c.limits(2_000) && c.test_minutes(2_000) == 30);
+            let end = 1_000 + 7 * 86_400;
+            assert!(c.test_minutes(end - 1) == 30 && c.test_minutes(end) == 0 && c.limits(end) == on);
+            c.set_test(0, 3_000);
+            assert_eq!(c, Choices { start_limit: on, ..Default::default() });
+            c.set_test(30, 1_000);
+            c.set_limit(!on);
+            assert_eq!(c, Choices { start_limit: !on, ..Default::default() });
+        }
+        assert_eq!(Choices { start_test_minutes: 30, ..Default::default() }.test_minutes(1), 0, "no end known: no test");
+        // a later version's key is no error, so going back works
+        fs::write(Choices::path(&d), r#"{"start_limit": true, "newer": 5}"#).unwrap();
+        assert!(Choices::read(&d).unwrap().start_limit);
+        let schema: Value = serde_json::from_str(include_str!("../schema/choices.schema.json")).unwrap();
+        for k in serde_json::to_value(Choices::default()).unwrap().as_object().unwrap().keys() {
+            assert!(schema["properties"].get(k).is_some(), "schema lacks '{k}'");
+        }
+    }
 
     /// a config.json saved by Notepad with a UTF-8 BOM is the same config
     #[test]
@@ -1002,7 +1162,26 @@ pub struct ConfigStore {
 /// How long a write waits for another writer of the config (the app's edit, an MCP call, the engine's rollback).
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// An engine from before 0.4.12 ran here (its state.json does not say otherwise), when the memory cleaner was on by default.
+fn old_install(dir: &Path) -> bool {
+    let Ok(t) = fs::read_to_string(dir.join("state.json")) else { return false };
+    serde_json::from_str::<Value>(&t).map_or(true, |v| v["cleaner_starts_off"] != true)
+}
+
+/// The text says itself whether the memory cleaner is on.
+fn names_cleaner(text: &str) -> bool {
+    serde_json::from_str::<Value>(crate::util::strip_bom(text)).is_ok_and(|v| v["memory"].get("enabled").is_some())
+}
+
 impl ConfigStore {
+    /// A config text of this install: where it does not say whether the memory cleaner is on, the install does.
+    fn parse_here(&self, text: &str) -> Result<Config, Vec<String>> {
+        let mut c = parse(text)?;
+        if !names_cleaner(text) {
+            c.memory.enabled = old_install(&self.dir);
+        }
+        Ok(c)
+    }
     pub fn new(dir: &Path) -> Self {
         ConfigStore { dir: dir.to_path_buf(), probation: None, held: None }
     }
@@ -1099,7 +1278,13 @@ impl ConfigStore {
     }
     pub fn load(&self) -> Result<Config, Vec<String>> {
         let p = self.path();
-        let mut c = if p.exists() { parse(&fs::read_to_string(&p).map_err(|x| vec![x.to_string()])?)? } else { Config::default() };
+        let mut c = if p.exists() {
+            self.parse_here(&fs::read_to_string(&p).map_err(|x| vec![x.to_string()])?)?
+        } else if old_install(&self.dir) {
+            Config { memory: crate::memory::MemoryCfg::before(), ..Default::default() }
+        } else {
+            Config::default()
+        };
         c.pressure = load_pressure(&self.dir, None).0;
         let e = validate(&c);
         if e.is_empty() { Ok(c) } else { Err(e) }
@@ -1145,7 +1330,7 @@ impl ConfigStore {
                     return Err(vec![busy(&b, e)]);
                 }
             };
-            let Ok(old) = parse(&t) else { continue };
+            let Ok(old) = self.parse_here(&t) else { continue };
             let r = replay(&old);
             if r == old {
                 continue;
@@ -1192,8 +1377,14 @@ impl ConfigStore {
         let _ = fs::remove_file(self.pending());
     }
     fn apply_inner(&mut self, text: &str, src: Source, dry_run: bool, owner: bool) -> Result<ApplyReport, Vec<String>> {
-        let new = parse_unvalidated(text)?;
+        let mut new = parse_unvalidated(text)?;
         let old = self.load().unwrap_or_default();
+        // an edit that does not speak of the memory cleaner does not switch it on
+        if serde_json::from_str::<Value>(crate::util::strip_bom(text)).is_ok_and(|v| v.get("memory").is_none()) {
+            new.memory = old.memory.clone();
+        } else if !names_cleaner(text) {
+            new.memory.enabled = old.memory.enabled;
+        }
         let errs = validate_edit(&old, &new, src);
         if !errs.is_empty() {
             return Err(errs);
@@ -1227,7 +1418,7 @@ impl ConfigStore {
         self.recover()?;
         let b = self.backups().pop().ok_or("no backup to roll back to")?;
         let text = fs::read_to_string(&b).map_err(|x| x.to_string())?;
-        let restored = parse(&text).map_err(|x| x.join("; "))?;
+        let restored = self.parse_here(&text).map_err(|x| x.join("; "))?;
         let cur = self.load().unwrap_or_default();
         write_atomic(&self.path(), &serde_json::to_string_pretty(&restored).unwrap()).map_err(|x| x.to_string())?;
         let _ = fs::remove_file(&b);

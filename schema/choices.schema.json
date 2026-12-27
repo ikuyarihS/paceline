@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paceline data/choices.json",
+  "description": "What the owner chose in the window (or with paceline.exe jobs, paceline.exe leaks). No file = the defaults. A file that is not valid keeps the choices in use while Paceline runs; at a start with one no job waits and no never-pause mark is known.",
+  "type": "object",
+  "properties": {
+    "start_limit": { "type": "boolean", "description": "a new heavy job of yours waits at its start while RAM is short, until there is room for it (default true). It never pauses a job that runs and ends nothing" },
+    "start_wait_secs": { "type": "integer", "minimum": 5, "maximum": 90, "description": "the longest wait at a start, for all starts of one command together (default 45: the programs that start such jobs give up after 120 s)" },
+    "start_test_minutes": { "type": "integer", "description": "the on/off test: blocks of this many minutes (5 to 720) in the order on, off, off, on or the other way round, one row each in data/store/limits-*.jsonl; scripts/limit-report.mjs reads them (default 0 = no test). While it runs it decides, not start_limit" },
+    "start_test_ends": { "type": "integer", "minimum": 0, "description": "when the test ends by itself, seconds since 1970 (paceline.exe jobs test sets it to 7 days later); without it no test runs" },
+    "never_pause": { "type": "object", "additionalProperties": { "type": "string" }, "description": "servers marked never pause this: an id made from the command line, and the name it was shown with" },
+    "ignore_leaks": { "type": "array", "items": { "type": "string" }, "description": "programs whose growth is not told any more" }
+  }
+}

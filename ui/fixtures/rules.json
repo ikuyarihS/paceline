@@ -1,4 +1,10 @@
 {
+    "choices":  {
+                    "start_limit":  true,
+                    "start_wait_secs":  45,
+                    "start_test_minutes":  0,
+                    "warning":  null
+                },
     "best_cores":  "fast cores",
     "best_cpu_set":  "PCORE",
     "goals":  [

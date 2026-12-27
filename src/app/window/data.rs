@@ -215,7 +215,7 @@ fn lists() {
     let mut at = Instant::now();
     loop {
         let force = FORCE.swap(false, SeqCst);
-        let s = stamp_of(&["config.json", "goals.json", "pressure.json", "app.json"]);
+        let s = stamp_of(&["config.json", "goals.json", "pressure.json", "choices.json", "app.json"]);
         if VISIBLE.load(SeqCst) && (force || s != was || at.elapsed().as_secs() >= 30) {
             (was, at) = (s, Instant::now());
             let boot = paceline::startup::is_on_for(&dir()).ok();

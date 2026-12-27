@@ -167,6 +167,12 @@ pub fn is_disk_tool(exe: &str) -> bool {
     // the one "same exe" rule (collectors::same_exe)
     DISK_TOOLS.iter().any(|t| crate::collectors::same_exe(t, exe))
 }
+/// The order paused jobs go on in: servers, then the rest, then the disk tools.
+pub fn release_order(held: &[(u32, String)], first: &HashSet<u32>) -> Vec<u32> {
+    let mut q: Vec<&(u32, String)> = held.iter().collect();
+    q.sort_by_key(|h| if first.contains(&h.0) { 0 } else { 1 + is_disk_tool(&h.1) as u8 });
+    q.into_iter().map(|h| h.0).collect()
+}
 #[derive(Debug, Default)]
 pub struct Release {
     /// pids still held, in release order
@@ -182,8 +188,11 @@ impl Release {
     /// order, then the disk tools. The first batch goes one tick later (governor2: the RELEASE
     /// start tick resumes nothing).
     pub fn start(&mut self, held: &[(u32, String)], now: u64) {
-        let mut q: Vec<u32> = held.iter().filter(|h| !is_disk_tool(&h.1)).map(|h| h.0).collect();
-        q.extend(held.iter().filter(|h| is_disk_tool(&h.1)).map(|h| h.0));
+        self.start_with(held, &HashSet::new(), now);
+    }
+    /// `start`, with the servers (jobs::Servers) before everything else: somebody has their page open.
+    pub fn start_with(&mut self, held: &[(u32, String)], first: &HashSet<u32>, now: u64) {
+        let mut q = release_order(held, first);
         let mut seen = HashSet::new();
         q.retain(|p| seen.insert(*p));
         self.total = q.len();
@@ -629,6 +638,10 @@ mod release_tests {
         r.start(&held, 0);
         r.cancel();
         assert!(!r.active() && r.tick(100, Some(100.0), |_| true).is_empty());
+        // servers go on first, a disk tool among them too
+        let mut r = Release::default();
+        r.start_with(&held, &[30, 98].into(), 0);
+        assert_eq!(r.tick(5, Some(30.0), |_| true), [30, 98, 1, 2, 3]);
         // nothing held: nothing to release
         let mut r = Release::default();
         r.start(&[], 0);

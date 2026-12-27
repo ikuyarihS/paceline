@@ -407,11 +407,15 @@ pub fn priorities(pid: u32) -> Option<(u32, u32, u32)> {
 
 /// RAM Windows can hand out at once (Task Manager's "Available"), MB.
 pub fn free_ram_mb() -> Option<f64> {
+    ram_mb().map(|m| m.0)
+}
+/// (that, all RAM), MB.
+pub fn ram_mb() -> Option<(f64, f64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     unsafe {
         let mut m: MEMORYSTATUSEX = std::mem::zeroed();
         m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        (GlobalMemoryStatusEx(&mut m) != 0).then_some(m.ullAvailPhys as f64 / 1_048_576.0)
+        (GlobalMemoryStatusEx(&mut m) != 0).then_some((m.ullAvailPhys as f64 / 1_048_576.0, m.ullTotalPhys as f64 / 1_048_576.0))
     }
 }
 
@@ -470,6 +474,8 @@ pub struct Snap {
     pub private: u64,
     /// its threads that can run and wait for a core
     pub ready: u32,
+    /// files, events and other processes it has open
+    pub handles: u32,
 }
 impl Snap {
     /// The same figures `usage` reads by opening the process.
@@ -524,6 +530,7 @@ pub fn snapshot() -> Vec<Snap> {
             working_set: u64_at(144),
             write_bytes: u64_at(240),
             private: u64_at(184),
+            handles: u32_at(96),
             // SYSTEM_THREAD_INFORMATION follows, 80 bytes each, the state at 68: 1 ready, 7 deferred ready
             ready: (0..u32_at(4) as usize).map(|t| 256 + t * 80 + 68).filter(|o| off + o + 4 <= end && matches!(u32_at(*o), 1 | 7)).count() as u32,
         });
@@ -532,6 +539,62 @@ pub fn snapshot() -> Vec<Snap> {
             n => off += n,
         }
     }
+    out
+}
+
+/// Who listens on which TCP ports, any address, IPv4 and IPv6. None: Windows did not say.
+pub fn listening() -> Option<std::collections::HashMap<u32, Vec<u16>>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER};
+    let mut out: std::collections::HashMap<u32, Vec<u16>> = Default::default();
+    // MIB_TCPROW_OWNER_PID: port at 8, pid at 20, 24 bytes; MIB_TCP6ROW_OWNER_PID: port at 20, pid at 52, 56 bytes
+    for (family, size, port, pid) in [(2u32, 24usize, 8usize, 20usize), (23, 56, 20, 52)] {
+        let (mut len, mut buf, mut st) = (0u32, Vec::<u32>::new(), 122);
+        for _ in 0..4 {
+            st = unsafe { GetExtendedTcpTable(if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr() as *mut c_void }, &mut len, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+            if st != 122 {
+                break;
+            }
+            buf = vec![0; len as usize / 4 + 256];
+            len = buf.len() as u32 * 4;
+        }
+        if st != 0 || buf.is_empty() {
+            return None;
+        }
+        for i in 0..buf[0] as usize {
+            let at = |o: usize| buf.get((4 + i * size + o) / 4).copied().unwrap_or(0);
+            // the port stands in network order in the low half
+            out.entry(at(pid)).or_default().push((at(port) as u16).swap_bytes());
+        }
+    }
+    Some(out)
+}
+/// The services a process hosts (query rights on the service manager only).
+pub fn services_in(pid: u32) -> Vec<String> {
+    use windows_sys::Win32::System::Services::{CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, ENUM_SERVICE_STATUS_PROCESSW, SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_WIN32};
+    let mut out = vec![];
+    unsafe {
+        let m = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE);
+        if m as isize == 0 {
+            return out;
+        }
+        let mut buf = vec![0u64; 32 * 1024];
+        let (mut need, mut n, mut more) = (0u32, 0u32, 0u32);
+        // 256 KB is Windows' own limit for one answer; the rest comes with `more`
+        loop {
+            let ok = EnumServicesStatusExW(m, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, buf.as_mut_ptr() as *mut u8, (buf.len() * 8) as u32, &mut need, &mut n, &mut more, std::ptr::null()) != 0;
+            for s in std::slice::from_raw_parts(buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW, n as usize) {
+                if s.ServiceStatusProcess.dwProcessId == pid && !s.lpServiceName.is_null() {
+                    let len = (0..256).take_while(|i| *s.lpServiceName.add(*i) != 0).count();
+                    out.push(String::from_utf16_lossy(std::slice::from_raw_parts(s.lpServiceName, len)));
+                }
+            }
+            if ok || n == 0 || more == 0 {
+                break;
+            }
+        }
+        CloseServiceHandle(m);
+    }
+    out.sort();
     out
 }
 
@@ -1003,6 +1066,26 @@ mod front_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A port of this very process is found, on both kinds of address, and is gone once it is closed; its handles are counted.
+    #[test]
+    fn who_listens_on_a_port_and_what_a_process_has_open() {
+        let me = std::process::id();
+        let mine = || listening().expect("the list of ports").remove(&me).unwrap_or_default();
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(mine().contains(&port));
+        if let Ok(six) = std::net::TcpListener::bind(("::1", 0)) {
+            assert!(mine().contains(&six.local_addr().unwrap().port()));
+        }
+        drop(l);
+        assert!(!mine().contains(&port));
+        let s = snapshot();
+        let own = s.iter().find(|s| s.pid == me).unwrap();
+        assert!(own.handles > 10 && own.handles < 1_000_000);
+        // a service host is named by what it hosts, without opening it
+        let hosts: Vec<u32> = s.iter().filter(|s| s.exe.eq_ignore_ascii_case("svchost.exe")).map(|s| s.pid).collect();
+        assert!(hosts.iter().any(|p| !services_in(*p).is_empty()) && services_in(me).is_empty());
+    }
     #[test]
     fn windows_lists_its_graphics_cards() {
         let v = gpu_cards();

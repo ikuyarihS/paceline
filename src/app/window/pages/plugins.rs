@@ -59,9 +59,11 @@ pub fn page(a: &App) -> Node {
     let bus = a.d.bus.as_ref().unwrap_or(&none);
     let all = plugins::all();
     let running = all.iter().filter(|p| live(a, &p.name)).count();
+    // one read of plugins.json for the whole page
+    let switches = plugins::switches();
     let mut v = vec![card("Plugins", vec![text(format!("Each plugin is its own program. {running} of {} running. They only publish and read signals on Paceline's bus (127.0.0.1:{}); none calls another, and each works alone.", count(all.len(), "plugin"), crate::base::bus_port()), SM, C::T2)])];
     for p in &all {
-        let (on, up) = (plugins::is_on(p), live(a, &p.name));
+        let (on, up) = (switches.is_on(p), live(a, &p.name));
         let tag = if !on {
             state_tag(C::Watch, "Off")
         } else if up {
@@ -82,7 +84,7 @@ pub fn page(a: &App) -> Node {
     }
     v.push(memory_card(a));
     // a program without a plugin file may publish too: it is listed
-    let quiet: Vec<&str> = all.iter().filter(|p| !(live(a, &p.name) && plugins::is_on(p))).map(|p| p.name.as_str()).collect();
+    let quiet: Vec<&str> = all.iter().filter(|p| !(live(a, &p.name) && switches.is_on(p))).map(|p| p.name.as_str()).collect();
     let mut sig: Vec<Node> = bus["signals"].as_object().into_iter().flatten().filter(|(_, x)| !quiet.iter().any(|n| x["from"] == *n)).filter_map(|(k, x)| Some((k, x, signal(k, &x["value"])?))).map(|(k, x, (label, t))| col(vec![said(&label, &t, MD, C::T1), text(format!("{k} from {}, {} ago", or(&x["from"], "?"), dur(f(&x["age_s"]))), SM, C::T3)]).bot(SP2)).collect();
     if sig.is_empty() {
         sig.push(text("No signal yet: plugins publish within a few seconds of starting.", SM, C::T2));
@@ -172,7 +174,8 @@ impl Released {
     }
 }
 fn rule(m: &Value) -> String {
-    let free = num(&m["threshold_mb"]).filter(|t| *t > 0.0).map_or("under half of your RAM".into(), |t| format!("under {}", mb(t)));
+    // no figure from the engine yet: no guess
+    let free = num(&m["threshold_mb"]).filter(|t| *t > 0.0).map_or("low".into(), |t| format!("under {}", mb(t)));
     format!("Frees the standby list when it is over {} and free memory is {free}, checked every {:.0} s, so games do not stutter when Windows' file cache fills memory.", mb(num(&m["standby_min_mb"]).unwrap_or(1024.0)), num(&m["poll_secs"]).unwrap_or(5.0))
 }
 /// The Overview's line about it, under "What uses the memory now".
@@ -277,7 +280,8 @@ fn memory_card(a: &App) -> Node {
     })
     .on(!off)
     .off(a.busy("mem-switch"));
-    plugin_card("Memory", tag, sw, state, &rule(m), sees, cost, "purges Windows' standby list (file data cached in memory) through its helper service, when the rule above is met or you press Free memory now.", "nothing to undo: a purge only drops cached file data, which Windows reads from disk again when it is next needed. Switch it off to stop purging.", more)
+    let about = format!("{}{}", rule(m), if off { " Off unless you switch it on: on the PC it was tested on it caused more reads from the disk." } else { "" });
+    plugin_card("Memory", tag, sw, state, &about, sees, cost, "purges Windows' standby list (file data cached in memory) through its helper service, when the rule above is met or you press Free memory now.", "nothing to undo: a purge only drops cached file data, which Windows reads from disk again when it is next needed. Switch it off to stop purging.", more)
 }
 fn setup(a: &mut App) {
     a.act("mem-setup", || {
@@ -320,4 +324,15 @@ fn free_now(a: &mut App) {
         let o: Value = serde_json::from_str(&r).unwrap_or_default();
         if yes(&o["last_ok"]) { format!("Standby list freed. {} so far.", count(f(&o["purges"]) as usize, "purge")) } else { format!("Not freed: {}.", or(&o["last_error"], "the helper did not say why")) }
     }, |a, t| a.l.mem_say = t);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_cleaner_names_its_own_limit_and_never_half_of_the_ram() {
+        let r = |v: Value| rule(&v);
+        assert!(r(serde_json::json!({"threshold_mb": 2023, "standby_min_mb": 1024, "poll_secs": 5})).contains("free memory is under 2.0 GB"));
+        assert!(r(Value::Null).contains("free memory is low") && !r(Value::Null).contains("half"));
+    }
 }

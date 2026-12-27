@@ -456,6 +456,8 @@ pub const UP_TO_DATE: &str = "up_to_date";
 pub const DOWNLOADING: &str = "downloading";
 pub const READY: &str = "ready";
 pub const WAITING_GAME: &str = "waiting_game";
+/// No game, but some of your jobs are paused: they go on first (engine::Leaving).
+pub const WAITING_JOBS: &str = "waiting_jobs";
 pub const APPLYING: &str = "applying";
 pub const ERROR: &str = "error";
 /// This copy has no release key (a test build): no check can ever help, so the hub offers none.
@@ -479,9 +481,9 @@ pub const NET_ERR: &str = "download failed";
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Status {
-    /// checking | up_to_date | downloading | ready | waiting_game | applying | error | no_key
+    /// checking | up_to_date | downloading | ready | waiting_game | waiting_jobs | applying | error | no_key
     pub state: String,
-    /// The update's version (downloading, ready, waiting_game, applying).
+    /// The update's version (downloading, ready, waiting_game, waiting_jobs, applying).
     pub version: String,
     /// 0 to 100 while downloading.
     pub progress: f64,
@@ -525,8 +527,8 @@ pub fn start_status(st: &UpdateState, said: &Status, key: &str, now: u64) -> Opt
         // a check that ended with the engine before this one (Restart to update or Go back do not wait for it)
         CHECKING | DOWNLOADING => Some(state("")),
         UP_TO_DATE if said.version == st.current => None,
-        APPLYING | WAITING_GAME | READY if said.version == st.current && !st.gave_up_newer() => Some(Status { version: said.version.clone(), notes: said.notes.clone(), ..state(UP_TO_DATE) }),
-        APPLYING | WAITING_GAME | READY | UP_TO_DATE => Some(state("")),
+        APPLYING | WAITING_GAME | WAITING_JOBS | READY if said.version == st.current && !st.gave_up_newer() => Some(Status { version: said.version.clone(), notes: said.notes.clone(), ..state(UP_TO_DATE) }),
+        APPLYING | WAITING_GAME | WAITING_JOBS | READY | UP_TO_DATE => Some(state("")),
         _ => None,
     }
 }
@@ -1519,7 +1521,7 @@ mod tests {
         assert_eq!(at(&none, ERROR, "k"), None);
         // a line about a version stays only when that version is the one in use
         let on = |cur: &str, s: &str| start_status(&UpdateState { current: cur.into(), ..Default::default() }, &Status { version: "1.1.0".into(), ..said(s) }, "k", 5).map(|s| (s.state, s.notes));
-        for s in [READY, WAITING_GAME, APPLYING, UP_TO_DATE] {
+        for s in [READY, WAITING_GAME, WAITING_JOBS, APPLYING, UP_TO_DATE] {
             assert_eq!(on("1.0.0", s), Some(("".into(), "".into())), "{s} of another version");
         }
         for s in [READY, APPLYING] {

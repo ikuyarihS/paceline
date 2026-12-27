@@ -1165,6 +1165,20 @@ impl Acted {
         self.picked.push((a, b, Some(t0.max(0.0).ceil() as u32)));
         self.window = Some((a, b));
     }
+    /// When what is listed was, for the Time chip: the moment that was opened, narrowed by each column clicked after it. Of
+    /// two times where one holds the other the shorter one says it all; else both hold.
+    pub fn times(&self) -> Vec<(u32, u32)> {
+        let all: Vec<(u32, u32)> = if self.picked.is_empty() { self.window.into_iter().collect() } else { self.picked.iter().map(|p| (p.0, p.1)).collect() };
+        let holds = |x: &(u32, u32), y: &(u32, u32)| x.0 <= y.0 && y.1 <= x.1;
+        let mut v: Vec<(u32, u32)> = Vec::new();
+        for t in all {
+            if !v.iter().any(|x| holds(&t, x)) {
+                v.retain(|x| !holds(x, &t));
+                v.push(t);
+            }
+        }
+        v
+    }
     pub fn any_time(&mut self) {
         self.window = None;
         self.picked.clear();
@@ -1674,6 +1688,23 @@ mod tests {
             }
         }
         assert!(cases > 100 && moved > 50, "{cases} columns, {moved} where the time alone would list others");
+    }
+    /// One moment opened, then a column of its picture clicked: the chip still says the moment, which is what is listed.
+    #[test]
+    fn the_time_chip_says_what_is_listed() {
+        let open = |w: Option<(u32, u32)>, cols: &[(u32, u32)]| {
+            let mut l = Acted { window: w, ..Default::default() };
+            cols.iter().for_each(|c| l.pick(*c, 0.0));
+            l.times()
+        };
+        let (moment, minute) = ((30_050, 30_050), (30_000, 30_059));
+        assert_eq!(open(Some(moment), &[]), [moment]);
+        assert_eq!(open(Some(moment), &[minute]), [moment], "not the whole minute");
+        assert_eq!(open(None, &[(28_800, 32_399), minute]), [minute]);
+        assert_eq!(open(Some((30_000, 30_400)), &[(30_300, 30_359)]), [(30_300, 30_359)]);
+        // a column from before the moment, for what began then and ended in it: both are named
+        assert_eq!(open(Some(moment), &[(29_940, 29_999)]), [moment, (29_940, 29_999)]);
+        assert!(open(None, &[]).is_empty());
     }
     #[test]
     fn a_text_in_the_csv_is_never_a_formula() {

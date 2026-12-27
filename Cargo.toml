@@ -1,6 +1,6 @@
 [package]
 name = "paceline"
-version = "0.4.11"
+version = "0.4.12"
 edition = "2021"
 license = "MIT"
 description = "Paceline: adaptive process control for Windows with a learning core"
@@ -90,6 +90,9 @@ windows-sys = { version = "0.59", features = [
   "Wdk_System_Threading",
   # running kernel anti-cheat services: live::kernel_ac_running
   "Win32_System_Services",
+  # who listens on a port: live::listening
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
   # the helper keeps its release ledger in its service key: memory::ledger_write
   "Win32_System_Registry",
 ] }

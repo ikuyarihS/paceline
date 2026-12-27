@@ -13,6 +13,7 @@ pub fn part(k: &str) -> Option<(&'static str, &'static str)> {
         "learner" => ("Learning", "Tries one setting at a time per game, keeps what wins"),
         "jobs" => ("Low priority for your jobs", "Your background jobs run when nothing else needs the PC"),
         "hold-disk" => ("Busy-disk pause", "Pauses disk-heavy jobs while the disk is slow"),
+        "hold-start" => ("Wait for RAM", "New heavy jobs wait at their start while RAM is short"),
         "hold-memory" => ("Low-memory pause", "Pauses jobs that keep growing while RAM runs out"),
         "calm" => ("Choke relief", "Slows background apps when the PC chokes or a game runs"),
         "hold-choke" => ("Choke pause", "Pauses your jobs when slowing background apps was not enough"),
@@ -20,7 +21,7 @@ pub fn part(k: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 /// The parts for your own background jobs: shown only where they are switched on (src/jobs.rs).
-pub const JOB_PARTS: [&str; 4] = ["jobs", "hold-disk", "hold-memory", "hold-choke"];
+pub const JOB_PARTS: [&str; 5] = ["jobs", "hold-start", "hold-disk", "hold-memory", "hold-choke"];
 pub const PART_ORDER: [&str; 6] = ["rules", "restraint", "calm", "power", "hold", "learner"];
 /// The parts a page lists and counts now.
 pub fn parts_now(modes: &Value) -> Vec<&'static str> {

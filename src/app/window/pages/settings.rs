@@ -110,6 +110,7 @@ fn state_words(u: &Info) -> (C, String, String) {
         "downloading" => t(C::Acc, format!("Downloading version {v}: {}", pct(u.progress)), "In the background, so you can keep working. Paceline says when it is ready."),
         "ready" => t(C::Acc, format!("Update ready: version {v}"), "Downloaded and checked. Restart to update now, or it updates by itself the next time Paceline starts."),
         "waiting_game" => (C::Warn, "Waiting until your game closes".into(), format!("Paceline never switches versions while you play. It restarts into version {v} when the game closes.")),
+        "waiting_jobs" => (C::Warn, "Waiting until your paused jobs go on".into(), format!("Some of your background jobs are paused now. Paceline lets them go on a few at a time first, then it restarts into version {v}, within a few minutes.")),
         "applying" => t(C::Acc, format!("Restarting into version {v}"), "The engine and plugins restart. Your rules, data and settings stay."),
         "error" => t(C::Bad, if u.error.is_empty() { "The update check failed".into() } else { u.error.clone() }, "Paceline tries again at the next check. Check now tries at once."),
         "no_key" => t(C::Pc, "Updates start with the first signed release.".into(), "This is a test build."),
@@ -155,13 +156,14 @@ fn updates_card(a: &App) -> Node {
         if u.is_ready() || u.state == "applying" {
             let w = match u.state.as_str() {
                 "waiting_game" => "Waiting until your game closes",
+                "waiting_jobs" => "Waiting for your jobs",
                 "applying" => "Restarting",
                 _ => "Restart to update",
             };
             b.push(primary("restart-update", w, |a| ask_update(a, "apply")).off(u.state != "ready" || asking));
         }
         let working = matches!(u.state.as_str(), "checking" | "downloading" | "applying");
-        b.push(secondary("check-update", if u.state == "checking" { "Checking" } else { "Check now" }, |a| ask_update(a, "check")).off(working || u.state == "waiting_game" || asking));
+        b.push(secondary("check-update", if u.state == "checking" { "Checking" } else { "Check now" }, |a| ask_update(a, "check")).off(working || u.waits() || asking));
         b.push(text(if u.last_check > 0.0 { format!("Last checked {}", ago(u.last_check, a.time())) } else { "Never checked".into() }, SM, C::T3).one().pad(SP1, 9.0, 0.0, 9.0));
         v.push(wrap(SP2, SP2, b).m(SP4, SP4, 0.0, SP2));
     }

@@ -98,7 +98,7 @@
     "memory": {
       "type": "object",
       "additionalProperties": false,
-      "description": "the Memory plugin: purge the standby list when it is over standby_min_mb and free memory is under free_below_mb (0 = half of RAM); needs the one-time admin helper",
+      "description": "the Memory plugin: purge the standby list when it is over standby_min_mb and free memory is under free_below_mb (0 = half of RAM); off by default for a new install, a section or key that is missing here means the older default (on, 0); needs the one-time admin helper",
       "properties": {
         "enabled": { "type": "boolean" },
         "standby_min_mb": { "type": "integer", "minimum": 0 },

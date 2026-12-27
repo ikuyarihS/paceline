@@ -30,10 +30,22 @@ pub struct Info {
 impl Info {
     /// A go back that waits until the game closes: the line is shown, but no update is waiting.
     pub fn going_back(&self) -> bool {
-        self.state == "waiting_game" && !self.previous.is_empty() && self.version == self.previous
+        self.waits() && !self.previous.is_empty() && self.version == self.previous
     }
     pub fn is_ready(&self) -> bool {
-        self.state == "ready" || self.state == "waiting_game" && !self.going_back()
+        self.state == "ready" || self.waits() && !self.going_back()
+    }
+    /// The switch was asked for and waits: for the game, or for jobs that are paused.
+    pub fn waits(&self) -> bool {
+        matches!(self.state.as_str(), "waiting_game" | "waiting_jobs")
+    }
+    /// The tray menu's line.
+    pub fn tray_words(&self) -> &'static str {
+        match self.state.as_str() {
+            "waiting_game" => "Update waits until your game closes",
+            "waiting_jobs" => "Update waits until your paused jobs go on",
+            _ => "Update ready: restart",
+        }
     }
     /// `status`: update-status.json, `state`: update.json, `cfg_channel`: the config's update.channel; `now` for a stale line.
     pub fn from(status: &Value, state: &Value, cfg_channel: &str, now: f64) -> Info {
@@ -54,7 +66,7 @@ impl Info {
         let ch = s(&state["channel"]);
         u.channel = if ch == "stable" || ch == "beta" { ch } else if cfg_channel == "beta" { "beta" } else { "stable" }.to_string();
         // a download waiting (update.json) wins over an older line; a check that never finished says so
-        if !u.ready.is_empty() && !matches!(u.state.as_str(), "waiting_game" | "applying" | "checking" | "downloading") {
+        if !u.ready.is_empty() && !matches!(u.state.as_str(), "waiting_game" | "waiting_jobs" | "applying" | "checking" | "downloading") {
             if u.version != u.ready {
                 u.notes = t(&state["ready_notes"]);
             }
@@ -292,6 +304,11 @@ mod tests {
         assert_eq!((u.state.as_str(), u.version.as_str(), u.notes.as_str(), u.channel.as_str(), u.is_ready()), ("ready", "0.4.0", "new", "beta", true));
         let u = Info::from(&json!({"state": "downloading", "ts": 10.0, "progress": 40}), &json!({"current": "0.3.0"}), "", 2000.0);
         assert_eq!((u.state.as_str(), u.error.as_str()), ("error", "The last check did not finish"));
+        // the same while paused jobs are waited for; and with an update of its own it is one that waits
+        let u = Info::from(&json!({"state": "waiting_jobs", "version": "0.2.0"}), &json!({"current": "0.3.0", "previous": "0.2.0", "ready": "0.4.0"}), "", 0.0);
+        assert!(u.going_back() && !u.is_ready());
+        let u = Info::from(&json!({"state": "waiting_jobs", "version": "0.4.0"}), &json!({"current": "0.3.0", "previous": "0.2.0", "ready": "0.4.0"}), "", 0.0);
+        assert!(u.is_ready() && u.waits() && u.state == "waiting_jobs" && u.tray_words().contains("paused jobs"));
         let u = Info::from(&json!({"state": "waiting_game", "version": "0.2.0"}), &json!({"current": "0.3.0", "previous": "0.2.0", "ready": "0.4.0"}), "", 0.0);
         assert!(u.going_back() && !u.is_ready());
         let u = Info::from(&json!({"state": "up_to_date"}), &json!({"current": "0.3.0", "bad": ["0.3.1", "0.4.0-beta.2", "0.2.0"]}), "", 0.0);

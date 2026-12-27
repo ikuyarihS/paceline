@@ -381,7 +381,7 @@ impl Worker {
             let n = g.get_or_insert_with(Default::default);
             n.tip = format!("Paceline: {words}{}", if up.is_ready() { ", update ready" } else { "" });
             n.dot = up.is_ready();
-            n.update = up.is_ready().then(|| (if up.state == "waiting_game" { "Update waits until your game closes" } else { "Update ready: restart" }.to_string(), up.state == "ready"));
+            n.update = up.is_ready().then(|| (up.tray_words().to_string(), up.state == "ready"));
             n.engine = modes.is_some();
             if let Some(s) = st.filter(|_| modes.is_some()) {
                 n.learning = s["learning_off"] != Value::Bool(true);

@@ -105,7 +105,10 @@ pub fn page(a: &App) -> Node {
         let word = if g.is_none() { "" } else if on { "On." } else { "Off." };
         v.push(row(SP4, vec![col(vec![text(name, MD, C::T1).strong(), text(desc, SM, C::T2), said(word, &did, SM, C::T1).live().top(SP1)]).star(), sw.m(0.0, -SP2, 0.0, 0.0)]).bot(SP4));
     }
-    colg(SP4, vec![card("Your three goals", v), rules_card(a, d), import_card(a)])
+    let mut all = vec![card("Your three goals", v)];
+    all.extend(care::limit_card(a));
+    all.extend([rules_card(a, d), import_card(a)]);
+    colg(SP4, all)
 }
 
 fn field(a: &App, id: &str, name: &str) -> Node {

@@ -1,8 +1,8 @@
 //! Memory plugin: the
 //! standby list cleaner's default behaviour. Every `poll_secs` the engine reads the standby list
 //! and free memory (PDH counters, no admin needed); when the standby list is over
-//! `standby_min_mb` (1024 MB) AND free memory is under `free_below_mb` (0 = half of RAM, as the
-//! cleaner suggests) it asks the elevated helper to purge the standby list. Purging needs
+//! `standby_min_mb` (1024 MB) AND free memory is under `free_below_mb` (1 to 2 GB when it is switched on, 0 = half of
+//! RAM, the default until 0.4.11) it asks the elevated helper to purge the standby list. Purging needs
 //! SeProfileSingleProcessPrivilege (NtSetSystemInformation, SystemMemoryListInformation,
 //! MemoryPurgeStandbyList), so admin: a tiny helper service (`paceline-memsvc.exe`, installed
 //! once with one UAC prompt; no scheduled task) does only that, on 127.0.0.1, and keeps the
@@ -21,13 +21,16 @@ pub const HELPER_PORT: u16 = 47613;
 pub const SERVICE_NAME: &str = "PacelineMemory";
 pub const MAX_POLL_SECS: u64 = 60;
 
+/// A new install has it off (`default`): on the owner's PC it made more disk reads. A config.json that does not name it, or
+/// names only some of its keys, was written when it was on, and stays as it was (`MemoryCfg::before`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields, default = "MemoryCfg::before")]
 pub struct MemoryCfg {
     pub enabled: bool,
     /// purge only when the standby list holds more than this (MB)
     pub standby_min_mb: u64,
-    /// ... and free memory is under this (MB); 0 = half of the installed RAM
+    /// ... and free memory is under this (MB); 0 = half of the installed RAM, the old default. Switching it on puts
+    /// `suggested_mb` here instead of a 0
     pub free_below_mb: u64,
     pub poll_secs: u64,
     /// at least this long between two automatic purges
@@ -36,13 +39,26 @@ pub struct MemoryCfg {
     pub cpu_budget_pct: f64,
 }
 impl MemoryCfg {
-    pub fn is_default(&self) -> bool {
-        *self == MemoryCfg::default()
+    /// The default until 0.4.11.
+    pub fn before() -> MemoryCfg {
+        MemoryCfg { enabled: true, ..Default::default() }
     }
+    /// The owner's switch. One that has no limit of its own gets the suggested one; one that is on already stays as it is.
+    pub fn switch(&mut self, on: bool, total_mb: f64) {
+        if on && !self.enabled && self.free_below_mb == 0 {
+            self.free_below_mb = suggested_mb(total_mb);
+        }
+        self.enabled = on;
+    }
+}
+/// The limit a clean waits for when the owner switches it on: a sixteenth of the RAM, 1 to 2 GB. By then programs are about
+/// to run short; over it the cached files are worth more than the space.
+pub fn suggested_mb(total_mb: f64) -> u64 {
+    ((total_mb / 16.0) as u64).clamp(1024, 2048)
 }
 impl Default for MemoryCfg {
     fn default() -> Self {
-        MemoryCfg { enabled: true, standby_min_mb: 1024, free_below_mb: 0, poll_secs: 5, min_gap_secs: 30, cpu_budget_pct: 0.5 }
+        MemoryCfg { enabled: false, standby_min_mb: 1024, free_below_mb: 0, poll_secs: 5, min_gap_secs: 30, cpu_budget_pct: 0.5 }
     }
 }
 
@@ -849,7 +865,7 @@ mod tests {
 
     #[test]
     fn purges_only_when_both_conditions_hold() {
-        let c = MemoryCfg::default();
+        let c = MemoryCfg::before();
         let m = |standby: f64, free: f64| MemReading { standby_mb: standby, free_mb: free, total_mb: 16384.0, used_mb: 8000.0 };
         assert!(should_purge(&c, &m(4000.0, 2000.0), 0, 100));
         assert!(!should_purge(&c, &m(1000.0, 2000.0), 0, 100), "standby under 1024 MB");
@@ -858,6 +874,25 @@ mod tests {
         assert!(!should_purge(&MemoryCfg { enabled: false, ..c.clone() }, &m(4000.0, 2000.0), 0, 100));
         assert!(should_purge(&MemoryCfg { free_below_mb: 3000, ..c.clone() }, &m(4000.0, 2500.0), 0, 100));
         assert!(!should_purge(&MemoryCfg { free_below_mb: 3000, ..c }, &m(4000.0, 3500.0), 0, 100));
+    }
+
+    /// Off for a new install; switched on it has a small limit that fits the PC, and a limit somebody set stays.
+    #[test]
+    fn a_new_install_has_it_off_and_a_small_limit_when_on() {
+        assert!(!MemoryCfg::default().enabled);
+        for (total, mb) in [(32_372.0, 2023), (16_100.0, 1024), (65_000.0, 2048), (8_000.0, 1024)] {
+            let mut c = MemoryCfg::default();
+            c.switch(true, total);
+            assert!(c.enabled && c.free_below_mb == mb && free_threshold(&c, total) < total / 7.0, "{total}: {c:?}");
+        }
+        let mut c = MemoryCfg::before();
+        c.switch(true, 32_372.0);
+        assert_eq!(c, MemoryCfg::before(), "on already: as it was");
+        let mut c = MemoryCfg { free_below_mb: 6000, ..Default::default() };
+        c.switch(true, 32_372.0);
+        assert_eq!(c.free_below_mb, 6000);
+        let c: MemoryCfg = serde_json::from_str(r#"{"standby_min_mb": 2048}"#).unwrap();
+        assert!(c.enabled && c.free_below_mb == 0, "a section from before that names only one key");
     }
 
     /// The plugin's cost guard: over its budget it polls less often, under half of it it comes

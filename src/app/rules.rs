@@ -1,4 +1,4 @@
-//! paceline.exe from the app: your rules, games, goals, the memory switch, imports and update choices. The CLI builds the
+//! paceline.exe from the app: your rules, games, goals, the memory switch, choices about your jobs, imports and update choices. The CLI builds the
 //! new config and writes it through the validated path (src/rules.rs, ConfigStore::apply); this app never writes config.json.
 use crate::base::*;
 use serde_json::Value;

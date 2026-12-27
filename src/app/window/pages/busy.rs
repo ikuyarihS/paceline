@@ -79,6 +79,7 @@ pub fn page(a: &App) -> Node {
         games: games.clone(),
         changes: at("live"),
         undos: at("undo"),
+        did: d.ov.clone(),
         now: [num(&st["cpu_total"]), num(&st["ram"]["pct"]), num(&st["gpu"])],
         temps: [num(&st["temp_cpu"]), num(&st["temp_gpu"])],
         cards: list(&st["gpus"]).iter().take(2).map(|g| (g["label"].as_str().unwrap_or("GPU").to_string(), num(&g["pct"]))).collect(),
@@ -111,12 +112,14 @@ pub fn page(a: &App) -> Node {
     if let [a, b] = &names[..] {
         marks.splice(5..6, [(CARDS[0].0, a.as_str(), "dots"), (CARDS[1].0, b.as_str(), "far dots")]);
     }
+    let mut marks: Vec<Node> = marks.into_iter().map(|(r, w, s)| overview::swatch(r, w, s).hug_text()).collect();
+    marks.push(link("acted-from-load", "See everything Paceline did", move |a| super::super::acted::open(a, [0, 0, 2, 3][i], None, None, None)).m(-SP2, -6.0, 0.0, -6.0));
     let mut v = vec![
         wrap(SP1, SP1, pills).bot(SP2),
         // two lines in a narrow window, whatever the range: the chart stays where it is
         text(SUBS[i].1, SM, C::T2).min(if a.w < 600.0 { 2.0 * measure(&a.g, "X", SM, false).1 } else { 0.0 }).bot(SP2),
         c.node(name),
-        wrap(SP4, SP1, marks.into_iter().map(|(r, w, s)| overview::swatch(r, w, s).hug_text()).collect()).m(0.0, SP2, 0.0, SP3),
+        wrap(SP4, SP1, marks).m(0.0, SP2, 0.0, SP3),
         // under the chart, as its length changes all the time; with room for two lines, so what is below seldom moves
         text(reading(a), MD, C::T1).strong().live().min(2.0 * measure(&a.g, "X", MD, true).1).bot(SP2),
         if bold.is_empty() { text(rest, SM, C::T1) } else { said(&bold, &rest, SM, C::T1) }.bot(SP3),

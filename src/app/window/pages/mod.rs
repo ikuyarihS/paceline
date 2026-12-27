@@ -1,4 +1,5 @@
 //! The pages. Each is a function from what the window knows (App) to a tree of nodes; the words are the web view's.
+mod acted;
 mod busy;
 mod details;
 mod overview;
@@ -27,7 +28,7 @@ pub fn page(a: &App) -> Node {
         SETTINGS => settings::page(a),
         OVERVIEW => overview::page(a),
         DETAILS => details::page(a),
-        _ => details::log_page(a),
+        _ => acted::page(a),
     });
     row(0.0, vec![col(vec![]).star(), col(v).max(PAGE_MAX).w((a.w - 2.0 * SP4).min(PAGE_MAX)), col(vec![]).star()]).pad(SP4, SP4, SP4, SP4)
 }

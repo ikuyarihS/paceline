@@ -1,0 +1,1005 @@
+{
+ "status": {
+  "baseline_days": 2,
+  "bus": true,
+  "could_not_undo": [
+   {
+    "ts": 1798268490,
+    "exe": "a-program-with-a-very-long-name-indeed-0.10.4-x64.exe",
+    "pid": 5120,
+    "action": {
+     "restrain": "light"
+    },
+    "fix": "Set its priority back to Normal in Task Manager, or restart it"
+   }
+  ],
+  "cpu_pct_1m": 0.0674401613856033,
+  "cpu_total": 14.2,
+  "foreground": "PacelineApp.exe",
+  "game": null,
+  "game_session": false,
+  "games": [],
+  "kernel_anti_cheat": [],
+  "learning_off": false,
+  "modes": {
+   "hold": "live",
+   "learner": "live",
+   "power": "live",
+   "restraint": "live",
+   "rules": "live",
+   "calm": "live",
+   "jobs": "live",
+   "hold-choke": "live"
+  },
+  "on_ac": true,
+  "over_budget": false,
+  "promotion": {
+   "auto": true,
+   "conditions": [
+    {
+     "detail": "2 of 7 days stored",
+     "key": "days",
+     "label": "7 days of real data collected",
+     "met": false
+    },
+    {
+     "detail": "inside budget in all 23953 checks over 2 days",
+     "key": "budget",
+     "label": "Paceline stayed inside its own CPU and memory budget the whole time",
+     "met": true
+    },
+    {
+     "detail": "6 of 6 sessions agreed",
+     "key": "games",
+     "label": "Game detection agreed with governor2 in every game session",
+     "met": true
+    },
+    {
+     "detail": "0.00% CPU and 0 MB while capturing HeroesOfTheStorm_x64.exe",
+     "key": "presentmon",
+     "label": "Cost of frame-time capture measured",
+     "met": true
+    }
+   ],
+   "forced_live": false,
+   "ready": false
+  },
+  "ram_mb": 21.4609375,
+  "recording": false,
+  "temp_cpu": 78.5,
+  "topology": "uniform-8c16t",
+  "ts": 1798275600,
+  "version": "0.1.0",
+  "ram": {
+   "used_mb": 24500,
+   "total_mb": 32500,
+   "pct": 75.4,
+   "standby_mb": 5000,
+   "free_mb": 3000
+  }
+ },
+ "recent": [
+  {
+   "id": 7210,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 4412,
+   "exe": "brave.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7163,
+   "created": 134420004412013236
+  },
+  {
+   "id": 7211,
+   "ts": 1798274344,
+   "kind": "dropped",
+   "feature": "calm",
+   "pid": 27820,
+   "exe": "brave.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again; pid 27820 is gone or not openable: entry dropped, no write",
+   "before": "0x20,2",
+   "undo_of": 7164,
+   "created": 134420027820083460
+  },
+  {
+   "id": 7212,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 27820,
+   "exe": "brave.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7165,
+   "created": 134420027820083460
+  },
+  {
+   "id": 7213,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 17724,
+   "exe": "brave.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7166,
+   "created": 134420017724053172
+  },
+  {
+   "id": 7214,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 17724,
+   "exe": "brave.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7167,
+   "created": 134420017724053172
+  },
+  {
+   "id": 7215,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 57072,
+   "exe": "brave.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7168,
+   "created": 134420057072171216
+  },
+  {
+   "id": 7216,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 57072,
+   "exe": "brave.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7169,
+   "created": 134420057072171216
+  },
+  {
+   "id": 7217,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 3572,
+   "exe": "brave.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7170,
+   "created": 134420003572010716
+  },
+  {
+   "id": 7218,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 3572,
+   "exe": "brave.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7171,
+   "created": 134420003572010716
+  },
+  {
+   "id": 7219,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 42824,
+   "exe": "Discord.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7172,
+   "created": 134420042824128472
+  },
+  {
+   "id": 7220,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 42824,
+   "exe": "Discord.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7173,
+   "created": 134420042824128472
+  },
+  {
+   "id": 7221,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 23952,
+   "exe": "Discord.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7174,
+   "created": 134420023952071856
+  },
+  {
+   "id": 7222,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 23952,
+   "exe": "Discord.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7175,
+   "created": 134420023952071856
+  },
+  {
+   "id": 7223,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 58988,
+   "exe": "Discord.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7176,
+   "created": 134420058988176964
+  },
+  {
+   "id": 7224,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 58988,
+   "exe": "Discord.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7177,
+   "created": 134420058988176964
+  },
+  {
+   "id": 7225,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 10656,
+   "exe": "Discord.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7178,
+   "created": 134420010656031968
+  },
+  {
+   "id": 7226,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 10656,
+   "exe": "Discord.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7179,
+   "created": 134420010656031968
+  },
+  {
+   "id": 7227,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 38572,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7180,
+   "created": 134420038572115716
+  },
+  {
+   "id": 7228,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 38572,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7181,
+   "created": 134420038572115716
+  },
+  {
+   "id": 7229,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 20272,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7182,
+   "created": 134420020272060816
+  },
+  {
+   "id": 7230,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 20272,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7183,
+   "created": 134420020272060816
+  },
+  {
+   "id": 7231,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 36732,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7184,
+   "created": 134420036732110196
+  },
+  {
+   "id": 7232,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 36732,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7185,
+   "created": 134420036732110196
+  },
+  {
+   "id": 7233,
+   "ts": 1798274344,
+   "kind": "dropped",
+   "feature": "calm",
+   "pid": 49156,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again; pid 49156 is gone or not openable: entry dropped, no write",
+   "before": "0x20,2",
+   "undo_of": 7186,
+   "created": 134420049156147468
+  },
+  {
+   "id": 7234,
+   "ts": 1798274344,
+   "kind": "dropped",
+   "feature": "calm",
+   "pid": 49156,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again; pid 49156 is gone or not openable: entry dropped, no write",
+   "before": "",
+   "undo_of": 7187,
+   "created": 134420049156147468
+  },
+  {
+   "id": 7235,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 27700,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "restrain": "calm"
+   },
+   "reason": "the PC has room again",
+   "before": "0x20,2",
+   "undo_of": 7188,
+   "created": 134420027700083100
+  },
+  {
+   "id": 7236,
+   "ts": 1798274344,
+   "kind": "undo",
+   "feature": "calm",
+   "pid": 27700,
+   "exe": "RazerAppEngine.exe",
+   "action": {
+    "cpu_sets": [
+     256,
+     257,
+     258,
+     259,
+     260,
+     261,
+     262,
+     263,
+     264,
+     265,
+     266,
+     267
+    ]
+   },
+   "reason": "the PC has room again",
+   "before": "",
+   "undo_of": 7189,
+   "created": 134420027700083100
+  },
+  {
+   "id": 7237,
+   "ts": 1798274345,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 53596,
+   "exe": "python.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420053596160788
+  },
+  {
+   "id": 7238,
+   "ts": 1798274354,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 29868,
+   "exe": "git.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420029868089604
+  },
+  {
+   "id": 7239,
+   "ts": 1798274393,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 53596,
+   "exe": "python.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "python.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7237,
+   "created": 134420053596160788
+  },
+  {
+   "id": 7240,
+   "ts": 1798274411,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 29868,
+   "exe": "git.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "git.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7238,
+   "created": 134420029868089604
+  },
+  {
+   "id": 7241,
+   "ts": 1798274415,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 7232,
+   "exe": "node.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420007232021696
+  },
+  {
+   "id": 7242,
+   "ts": 1798274475,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 7232,
+   "exe": "node.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "node.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7241,
+   "created": 134420007232021696
+  },
+  {
+   "id": 7243,
+   "ts": 1798274475,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 7396,
+   "exe": "rustc.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420007396022188
+  },
+  {
+   "id": 7244,
+   "ts": 1798274515,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 7396,
+   "exe": "rustc.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "rustc.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7243,
+   "created": 134420007396022188
+  },
+  {
+   "id": 7245,
+   "ts": 1798274570,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 48340,
+   "exe": "powershell.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420048340145020
+  },
+  {
+   "id": 7246,
+   "ts": 1798274575,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 46700,
+   "exe": "bash.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "bash.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7152,
+   "created": 134420046700140100
+  },
+  {
+   "id": 7247,
+   "ts": 1798274613,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 48340,
+   "exe": "powershell.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "powershell.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7245,
+   "created": 134420048340145020
+  },
+  {
+   "id": 7248,
+   "ts": 1798274660,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 42352,
+   "exe": "bash.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420042352127056
+  },
+  {
+   "id": 7249,
+   "ts": 1798274711,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 20544,
+   "exe": "git.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420020544061632
+  },
+  {
+   "id": 7250,
+   "ts": 1798274759,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 42352,
+   "exe": "bash.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "bash.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7248,
+   "created": 134420042352127056
+  },
+  {
+   "id": 7251,
+   "ts": 1798274797,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 20544,
+   "exe": "git.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "git.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7249,
+   "created": 134420020544061632
+  },
+  {
+   "id": 7252,
+   "ts": 1798274959,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 46604,
+   "exe": "node.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420046604139812
+  },
+  {
+   "id": 7253,
+   "ts": 1798274983,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 46604,
+   "exe": "node.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "node.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7252,
+   "created": 134420046604139812
+  },
+  {
+   "id": 7254,
+   "ts": 1798275139,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 28348,
+   "exe": "node.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420028348085044
+  },
+  {
+   "id": 7255,
+   "ts": 1798275215,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 28348,
+   "exe": "node.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "node.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7254,
+   "created": 134420028348085044
+  },
+  {
+   "id": 7256,
+   "ts": 1798275323,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 32444,
+   "exe": "node.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420032444097332
+  },
+  {
+   "id": 7257,
+   "ts": 1798275429,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 32444,
+   "exe": "node.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "node.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7256,
+   "created": 134420032444097332
+  },
+  {
+   "id": 7258,
+   "ts": 1798275441,
+   "kind": "live",
+   "feature": "jobs",
+   "pid": 37196,
+   "exe": "conhost.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "background job: it runs when nothing else needs the CPU or the disk",
+   "before": "0x20,2",
+   "created": 134420037196111588
+  },
+  {
+   "id": 7259,
+   "ts": 1798275449,
+   "kind": "dropped",
+   "feature": "jobs",
+   "pid": 37196,
+   "exe": "conhost.exe",
+   "action": {
+    "restrain": "full"
+   },
+   "reason": "conhost.exe exited: nothing left to undo",
+   "before": "0x20,2",
+   "undo_of": 7258,
+   "created": 134420037196111588
+  }
+ ],
+ "history": []
+}

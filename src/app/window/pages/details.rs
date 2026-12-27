@@ -1,5 +1,6 @@
-//! Details: the health checks, what Paceline itself costs, its decisions as pictures, each part, right now, and what it
-//! could not undo. And the Decisions log: the raw log, last, one group per part.
+//! Details: the health checks, what Paceline itself costs, its decisions as pictures (each opens what it stands for in the
+//! Decisions log, acted.rs), each part, right now, and what it could not undo.
+use super::super::acted::{moment, open, part_of, range_for, Deed};
 use super::super::charts::*;
 use super::*;
 use crate::base::{f, s};
@@ -90,7 +91,7 @@ fn series(h: &Value, k: &str) -> Vec<(f64, f64)> {
 fn meter(label: &str, v: f64, max: f64, budget: f64, unit: &str, shown: String, bs: &str) -> Node {
     let name = format!("{label} {shown}{unit}, budget {bs}{unit}{}", if v > budget { ", over budget" } else { "" });
     col(vec![
-        row(SP2, vec![text(label, SM, C::T2).one().star(), runs(vec![Run { text: format!("{shown}{unit}"), strong: true, role: Some(budget_ink(v, budget)) }, Run { text: format!(" of {bs}{unit} budget"), strong: false, role: None }], SM, C::T2).one().tab()]),
+        row(SP2, vec![text(label, SM, C::T2).star(), runs(vec![Run { text: format!("{shown}{unit}"), strong: true, role: Some(budget_ink(v, budget)) }, Run { text: format!(" of {bs}{unit} budget"), strong: false, role: None }], SM, C::T2).one().tab()]),
         budget_bar(v, max, budget, name).top(SP1),
     ]).bot(SP3)
 }
@@ -139,19 +140,28 @@ fn decisions(a: &App, rows: &[&Value], none: Option<&str>) -> Vec<Node> {
         bar(mix(rows), rows.len(), 16.0, format!("Decisions by outcome: {}", mix_words(rows))).m(0.0, SP3, 0.0, SP4),
     ];
     d.extend(felt);
+    let from = range_for(first, now);
+    d.insert(3, link("acted-from-details", "See every action, one row each", move |a| open(a, from, None, None, None)).m(-SP2, -SP2, 0.0, SP3));
     // 12 slots from the first kept decision to now
     let span = (now - first).max(60.0);
     let slot = span / 12.0;
-    let b = (0..12).map(|i| mix(&rows.iter().filter(|r| (((num(&r["ts"]).unwrap_or(now) - (now - span)) / slot) as i32).clamp(0, 11) == i).copied().collect::<Vec<_>>())).collect();
+    let slots: Vec<Vec<&Value>> = (0..12).map(|i| rows.iter().filter(|r| (((num(&r["ts"]).unwrap_or(now) - (now - span)) / slot) as i32).clamp(0, 11) == i).copied().collect()).collect();
+    let words = slots.iter().map(|l| moment(&l.iter().map(|r| Deed { kind: s(&r["kind"]), exe: s(&r["exe"]), action: &r["action"], reason: s(&r["reason"]), n: 1, ts: num(&r["ts"]).unwrap_or(now) }).collect::<Vec<_>>(), 5)).collect();
+    // a column opens from its first to its last decision
+    let edges: Vec<(f64, f64)> = slots.iter().map(|l| l.iter().map(|r| num(&r["ts"]).unwrap_or(now)).fold((f64::MAX, 0.0f64), |(a, b), t| (a.min(t), b.max(t)))).collect();
+    let b = slots.iter().map(|l| mix(l)).collect();
     let time = card("Decisions over time", vec![
-        text(format!("Decisions per {}, stacked by outcome.", dur(slot)), SM, C::T2).m(0.0, -SP2, 0.0, SP3),
-        columns(b, span, 140.0, format!("Decisions over time, by outcome: {}", mix_words(rows))),
+        text(format!("Decisions per {}, stacked by outcome. Point at a column to see what was done, click it to see all of it.", dur(slot)), SM, C::T2).m(0.0, -SP2, 0.0, SP3),
+        columns_open(columns(b, span, 140.0, format!("Decisions over time, by outcome: {}", mix_words(rows))), "decisions-time", words, move |a, i| open(a, range_for(edges[i].0, now), Some(edges[i]), None, None)),
         wrap(SP4, SP1, k.iter().map(|(k, _)| key(fill(k), &out(k).1)).collect()).top(SP2),
     ]);
-    let mut p = grouped(rows, |r| part_name(s(&r["feature"])));
+    let mut p = grouped(rows, |r| part_of(s(&r["feature"])));
     p.sort_by_key(|g| std::cmp::Reverse(g.1.len()));
     let pmax = p.first().map_or(1, |g| g.1.len());
-    let by_part = p.iter().map(|(n, g)| bar_row(a, n, &mix_words(g), g, pmax, format!("{n}: {}", mix_words(g)))).collect();
+    let by_part = p.iter().map(|(n, g)| {
+        let k = n.clone();
+        bar_row(a, n, &mix_words(g), g, pmax, format!("{n}: {}", mix_words(g)), move |a| open(a, from, None, None, Some(&k)))
+    }).collect();
     let mut x = grouped(rows, |r| or(&r["exe"], "-").to_string());
     x.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
     let amax = x.first().map_or(1, |g| g.1.len());
@@ -159,7 +169,8 @@ fn decisions(a: &App, rows: &[&Value], none: Option<&str>) -> Vec<Node> {
         let mut w = grouped(g, |r| what(&r["action"]));
         w.sort_by_key(|x| std::cmp::Reverse(x.1.len()));
         let w = w.iter().map(|(k, v)| format!("{k} {}x", v.len())).collect::<Vec<_>>().join(", ");
-        bar_row(a, n, &w, g, amax, format!("{n}: {}; {w}", mix_words(g)))
+        let k = if n == "-" { String::new() } else { n.clone() };
+        bar_row(a, n, &w, g, amax, format!("{n}: {}; {w}", mix_words(g)), move |a| open(a, from, None, Some(&k), None))
     }).collect();
     if x.len() > 6 {
         by_app.push(text(format!("{} in the Decisions log.", count(x.len() - 6, "more app")), SM, C::T2));
@@ -172,13 +183,15 @@ fn runs_now(a: &App) -> bool {
 fn bar(parts: Vec<(C, usize)>, max: usize, h: f32, name: String) -> Node {
     share_bar(parts.into_iter().map(|(c, n)| (c, n as f64)).collect(), max as f64, h).name(name)
 }
-/// Name (and a second line), its bar, the count at the right.
-fn bar_row(a: &App, name: &str, sub: &str, rows: &[&Value], max: usize, words: String) -> Node {
-    row(SP3, vec![
-        col(vec![text(name, SM, C::T1).strong().one().tip(name), text(sub, XS, C::T2)]).w(if a.narrow() { 120.0 } else { 160.0 }).mid(),
+/// Name (and a second line), its bar, the count at the right; a click shows its actions.
+fn bar_row(a: &App, name: &str, sub: &str, rows: &[&Value], max: usize, words: String, click: impl Fn(&mut App) + 'static) -> Node {
+    let says = format!("{words}. Show its actions");
+    let r = row(SP3, vec![
+        col(vec![text(name, SM, C::T1).strong(), text(sub, XS, C::T2)]).w(if a.narrow() { 120.0 } else { 160.0 }).mid(),
         bar(mix(rows), max, 12.0, words).star().mid(),
         text(rows.len().to_string(), SM, C::T1).strong().one().tab().al(Al::Right).w(32.0).mid(),
-    ]).min(32.0).bot(SP3)
+    ]).min(32.0);
+    node(K::Ctl { look: Look::Plain, text: String::new(), on: false }, vec![r]).id(format!("acted-by-{name}")).name(says).tip("Show its actions").click(click).bot(SP3)
 }
 
 // ---------- the parts, right now, and what could not be undone ----------
@@ -232,93 +245,32 @@ fn stuck(a: &App, st: &Value, none: Option<&str>) -> Node {
     } else if l.is_empty() {
         empty("None", "Every change Paceline made was undone or is still tracked, so it can be undone.")
     } else {
-        let rows = l.iter().rev().map(|e| (None, vec![ago(ts(e), a.time()), or(&e["exe"], "-").into(), what(&e["action"]), or(&e["fix"], "-").into()])).collect();
+        let rows = l.iter().rev().map(|e| (ts(e), vec![ago(ts(e), a.time()), or(&e["exe"], "-").into(), what(&e["action"]), or(&e["fix"], "-").into()])).collect();
         table(a, &["When", "App", "What changed", "How to fix it"], &[110.0, 160.0, 180.0, 0.0], rows)
     };
     card("Changes Paceline could not undo", vec![body])
 }
 
-type Line2 = (Option<(C, String)>, Vec<String>);
-/// A table: a header, rows of 40 px or more with a hairline between. Narrow: each row is two lines (outcome, app and when;
-/// then the rest), so nothing is cut off. `rows`: an outcome for the second column, and the cells.
-fn table(a: &App, head: &[&str], widths: &[f32], rows: Vec<Line2>) -> Node {
-    let n = rows.len();
+/// A table: a header, rows of 40 px or more with a hairline between; a click on one opens its moment in the Decisions log.
+/// Narrow: each row is two lines (app and when; then the rest), so nothing is cut off. `rows`: when, and the cells.
+fn table(a: &App, head: &[&str], widths: &[f32], rows: Vec<(f64, Vec<String>)>) -> Node {
+    let (n, now) = (rows.len(), a.time());
+    let open = |i: usize, t: f64, c: &[String], k: Node| node(K::Ctl { look: Look::Plain, text: String::new(), on: false }, vec![k.under(i + 1 < n)]).id(format!("moment-{i}")).name(format!("{}, {}: {}. Show that moment in the Decisions log", c[1], c[0], c[2..].join(". "))).tip("Show that moment in the Decisions log").click(move |a| super::super::acted::open(a, super::super::acted::range_for(t, now), Some((t, t)), None, None));
     if a.narrow() {
-        return col(rows.into_iter().enumerate().map(|(i, (tag, c))| {
-            let app = text(if tag.is_some() { c[3].clone() } else { c[1].clone() }, MD, C::T1).strong().one().star().mid();
-            let rest = if tag.is_some() { format!("{}, {}: {}", c[2], c[4], c[5]) } else { format!("{}. {}", c[2], c[3]) };
-            let mut top: Vec<Node> = tag.map(|(r, w)| state_tag(r, &w).mid()).into_iter().collect();
-            top.extend([app, text(c[0].clone(), SM, C::T2).one().tab().mid()]);
-            col(vec![row(SP3, top), text(rest, SM, C::T2).top(SP1)]).pad(0.0, SP2, 0.0, SP2).under(i + 1 < n)
+        return col(rows.into_iter().enumerate().map(|(i, (t, c))| {
+            let top = vec![text(c[1].clone(), MD, C::T1).strong().star().mid(), text(c[0].clone(), SM, C::T2).one().tab().mid()];
+            open(i, t, &c, col(vec![row(SP3, top), text(format!("{}. {}", c[2], c[3]), SM, C::T2).top(SP1)]).pad(0.0, SP2, 0.0, SP2))
         }).collect());
     }
     let put = |cells: Vec<Node>, h: f32| row(SP3, cells.into_iter().zip(widths).map(|(c, w)| if *w == 0.0 { c.star() } else { c.w(*w - SP3) }.mid()).collect()).min(h);
     let mut v = vec![put(head.iter().map(|h| text(*h, XS, C::T2).strong()).collect(), 32.0).under(true)];
-    for (i, (tag, c)) in rows.into_iter().enumerate() {
+    for (i, (t, c)) in rows.into_iter().enumerate() {
         let last = c.len() - 1;
-        let mut tag = tag;
-        let cells = c.into_iter().enumerate().map(|(k, t)| {
-            if let Some((r, w)) = tag.take_if(|_| k == 1) {
-                return col(vec![state_tag(r, &w)]);
-            }
-            let x = text(t, SM, if k == 0 || k == last { C::T2 } else { C::T1 }).pad(0.0, SP2, 0.0, SP2);
+        let cells = c.iter().enumerate().map(|(k, t)| {
+            let x = text(t.clone(), SM, if k == 0 || k == last { C::T2 } else { C::T1 }).pad(0.0, SP2, 0.0, SP2);
             if k == 0 { x.one().tab() } else { x }
         }).collect();
-        v.push(put(cells, 40.0).under(i + 1 < n));
+        v.push(open(i, t, &c, put(cells, 40.0)));
     }
     col(v)
-}
-
-// ---------- the Decisions log ----------
-
-pub fn log_page(a: &App) -> Node {
-    let rows: Vec<&Value> = if status(a)["modes"].is_object() { list(&a.d.reply["recent"]).iter().collect() } else { vec![] };
-    if rows.is_empty() {
-        let e = if runs_now(a) { empty("No decisions yet", "Each time Paceline would change an app, or does, it shows here with the reason. Open a game or a busy app to see the first ones.") } else { empty("No data", "Start Paceline, then its decisions show here as they happen.") };
-        return card("Decisions log", vec![e]);
-    }
-    let now = a.time();
-    let mut v = vec![text(format!("The last {} Paceline kept, grouped by part. Open a part to see each app, what Paceline did or only logged (watch mode: what it would have done), and why.", count(rows.len(), "decision")), SM, C::T2).m(0.0, -SP2, 0.0, SP3)];
-    let mut g = grouped(&rows, |r| s(&r["feature"]).to_string());
-    g.sort_by_key(|x| PART_ORDER.iter().position(|p| *p == x.0).unwrap_or(99));
-    for (feature, l) in g {
-        let k = format!("log:{feature}");
-        let open = a.l.open.contains(&k);
-        let last = l.iter().map(|r| ts(r)).fold(0.0, f64::max);
-        let (name, n) = (part_name(&feature), count(l.len(), "decision"));
-        let chev = draw(12.0, move |c, r, _| {
-            let (x, y) = (r.x + 6.0, r.y + 6.0);
-            c.poly(&if open { [(x - 4.0, y - 2.0), (x, y + 2.0), (x + 4.0, y - 2.0)] } else { [(x - 2.0, y - 4.0), (x + 2.0, y), (x - 2.0, y + 4.0)] }, C::T2, 1.5);
-        }).w(20.0).mid();
-        let head = row(SP2, vec![chev, col(vec![text(format!("{name}: {n}"), MD, C::T1).strong(), text(mix_words(&l), SM, C::T2)]).star().mid(), text(format!("last {}", ago(last, now)), SM, C::T2).one().mid()]).bg(C::S2).rad(4.0).pad(SP3, SP2, SP3, SP2).min(44.0);
-        v.push(node(K::Ctl { look: Look::Plain, text: String::new(), on: open }, vec![head]).id(format!("open-{k}")).name(format!("{name}, {n}: {}", if open { "hide" } else { "show" })).click(move |a| {
-            if !a.l.open.remove(&k) {
-                a.l.open.insert(k.clone());
-            }
-        }).bot(if open { 0.0 } else { SP2 }));
-        if open {
-            // one row per app, action and outcome, with how many times and the latest reason
-            let mut agg: Vec<(String, String, String, usize, f64, String)> = Vec::new();
-            for r in &l {
-                let (app, kind) = (or(&r["exe"], "-"), s(&r["kind"]));
-                let w = if kind == "shadow" { would(&r["action"], s(&r["exe"]), r["before"].as_str()) } else { what(&r["action"]) };
-                match agg.iter_mut().find(|x| x.0 == app && x.1 == w && x.2 == kind) {
-                    Some(x) => {
-                        x.3 += 1;
-                        if ts(r) > x.4 {
-                            (x.4, x.5) = (ts(r), or(&r["reason"], "-").into());
-                        }
-                    }
-                    None => agg.push((app.into(), w, kind.into(), 1, ts(r), or(&r["reason"], "-").into())),
-                }
-            }
-            agg.sort_by(|x, y| y.4.total_cmp(&x.4));
-            let rows = agg.into_iter().map(|(app, w, kind, n, last, why)| {
-                let o = out(&kind);
-                (Some(o.clone()), vec![ago(last, now), o.1, count(n, "time"), app, w, why.strip_prefix("would do: ").unwrap_or(&why).to_string()])
-            }).collect();
-            v.push(table(a, &["Last", "Outcome", "Times", "App", "What", "Why"], &[104.0, 124.0, 72.0, 140.0, 140.0, 0.0], rows).m(SP3, SP2, 0.0, SP2));
-        }
-    }
-    card("Decisions log", v)
 }

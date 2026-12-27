@@ -34,7 +34,7 @@ try {
     if (!ready) await sleep(250);
   }
   if (!ready) throw new Error('setup: engine view never reported a sample');
-  edge = spawn(edgeExe, ['--headless=new', '--disable-gpu', `--user-data-dir=${path.join(root, 'edge-profile')}`, `--remote-debugging-port=${cdp}`, '--no-first-run', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+  edge = spawn(edgeExe, ['--headless=new', '--disable-features=msWindowTabManagerPublic', '--disable-gpu', `--user-data-dir=${path.join(root, 'edge-profile')}`, `--remote-debugging-port=${cdp}`, '--no-first-run', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
   let list = null;
   for (let i = 0; i < 60 && !list; i++) { try { list = await (await fetch(`http://127.0.0.1:${cdp}/json/list`)).json(); } catch { await sleep(250); } }
   const page = list && list.find((t) => t.type === 'page');

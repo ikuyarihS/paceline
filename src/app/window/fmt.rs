@@ -247,6 +247,10 @@ pub fn hm(ts: f64) -> String {
     let l = local(ts);
     format!("{:02}:{:02}", l.h, l.mi)
 }
+pub fn hms(ts: f64) -> String {
+    let l = local(ts);
+    format!("{:02}:{:02}:{:02}", l.h, l.mi, l.s)
+}
 pub fn weekday(ts: f64) -> &'static str {
     ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][local(ts).day.rem_euclid(7) as usize]
 }
@@ -272,6 +276,11 @@ pub fn count(n: usize, w: &str) -> String {
 }
 pub fn count2(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+/// 160000 -> "160,000"
+pub fn many_of(n: usize) -> String {
+    let t = n.to_string();
+    t.chars().enumerate().flat_map(|(i, c)| (i > 0 && (t.len() - i) % 3 == 0).then_some(',').into_iter().chain([c])).collect()
 }
 pub fn ms(v: f64) -> String {
     if v >= 1000.0 { format!("{:.1} s", v / 1000.0) } else { format!("{} ms", v.round().max(1.0)) }
@@ -317,6 +326,7 @@ mod tests {
         assert_eq!(plain_why("hold", "quiet window 60 s"), "the game had ended");
         assert_eq!(plain_why("restraint", "busy background app (12% CPU); more"), "busy background app");
         assert_eq!(sentence("live", "restraint", &json!({"restrain": "light"}), "busy"), "Slowed down a little: busy");
+        assert_eq!([0, 999, 1000, 1234567].map(many_of), ["0", "999", "1,000", "1,234,567"]);
         assert_eq!((count(1, "job"), count(3, "job")), ("1 job".into(), "3 jobs".into()));
         assert_eq!((ms(1540.0), ms(3.2), ms(0.1)), ("1.5 s".into(), "3 ms".into(), "1 ms".into()));
     }

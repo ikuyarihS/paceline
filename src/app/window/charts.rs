@@ -1,9 +1,11 @@
 //! The drawn views: the load over a range, small line charts, columns, bars and the check ring. Each is a node with its own
 //! drawing; what it shows is also said in words (its name), so a screen reader has it too.
+use super::acted::{moment, Deed};
 use super::fmt::*;
-use super::history::Step;
+use super::history::{Overview, Step};
 use super::ui::*;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Arc;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 
 /// The two limits of a band the user can move (Settings, Colour limits; app.json "colourLimits").
@@ -129,6 +131,10 @@ fn tip(c: &Canvas, r: R, t: &str, x: f32, y: f32) {
     let l: Vec<_> = pieces(t).into_iter().map(|p| (c.word(&p.text, XS, false), p.role.unwrap_or(C::T1))).collect();
     let (w, h) = l.iter().map(|x| Gfx::size(&x.0)).fold((0.0, 0.0), |a, s| (a.0 + s.0, s.1.max(a.1)));
     let (bw, bh) = (w + 2.0 * SP2, h + 2.0 * SP1);
+    if bw > r.w {
+        // wider than the chart: on more lines
+        return c.tips(vec![t.into()], (r.x + x, r.y + y));
+    }
     let b = R::new(r.x + (x - bw / 2.0).min(r.w - bw).max(0.0), r.y + (y - bh - SP2).max(0.0), bw, bh);
     c.round(b, 4.0, C::S1);
     c.frame(b, 4.0, C::Line, 1.0);
@@ -240,7 +246,7 @@ pub fn contrast(a: u32, b: u32) -> f64 {
     (l(a).max(l(b)) + 0.05) / (l(a).min(l(b)) + 0.05)
 }
 /// The number just above `v` that reads well on an axis.
-fn nice(v: usize) -> usize {
+pub fn nice(v: usize) -> usize {
     let mut m = 1;
     loop {
         for k in [1, 2, 5] {
@@ -277,6 +283,36 @@ pub fn columns(buckets: Vec<Vec<(C, usize)>>, span: f64, h: f32, name: String) -
         c.text("now", right - measure(c.g, "now", XS, false).0, r.bottom() - 16.0, XS, C::T3, false);
     })
     .name(name)
+}
+/// Columns that say on the pointer what they hold and open it with a click. `words`: each column's, empty = nothing in it.
+pub fn columns_open(mut n: Node, id: &'static str, words: Vec<Vec<String>>, open: impl Fn(&mut super::App, usize) + 'static) -> Node {
+    let k = words.len();
+    let at = move |r: R, x: f32| {
+        let (l, right) = (r.x + PAD_L, r.right() - SP2);
+        (x >= l && x < right).then(|| ((x - l) / (right - l) * k as f32) as usize)
+    };
+    let full: Vec<bool> = words.iter().map(|w| !w.is_empty()).collect();
+    if let K::Draw { f, .. } = &mut n.k {
+        let was = f.clone();
+        *f = std::rc::Rc::new(move |c, r, m| {
+            let i = m.and_then(|(x, _)| at(r, r.x + x)).filter(|i| !words[*i].is_empty());
+            if let Some(i) = i {
+                let w = (r.w - PAD_L - SP2) / k as f32;
+                c.fill(R::new(r.x + PAD_L + i as f32 * w, r.y + PAD_T, w, r.h - PAD_T - PAD_B), C::S3);
+            }
+            was(c, r, m);
+            if let (Some(i), Some((x, y))) = (i, m) {
+                let mut l = words[i].clone();
+                l.push("Click to see all of it.".into());
+                c.tips(l, (r.x + x, r.y + y));
+            }
+        });
+    }
+    n.id(id).hovers().hits(move |r, p| at(r, p.0).is_some_and(|i| full[i])).click(move |a| {
+        if let Some(i) = a.rect(id).zip(a.now.mouse).and_then(|(r, m)| at(r, m.0)) {
+            open(a, i);
+        }
+    })
 }
 /// The last hour's actions of one part: 12 bars of 5 minutes (an empty one is a hairline).
 pub fn strip(counts: Vec<usize>, role: C, name: String) -> Node {
@@ -321,6 +357,8 @@ pub struct Range {
     pub games: Vec<(f64, f64)>,
     pub changes: Vec<f64>,
     pub undos: Vec<f64>,
+    /// what was done, for the words at a mark
+    pub did: Arc<Overview>,
     /// CPU, RAM and graphics now, from the engine's status: never a stored step, which reaches the disk a minute late
     pub now: [Option<f64>; 3],
     /// CPU and graphics card temperature now, from the fan app; none = not said
@@ -353,7 +391,50 @@ impl End {
         self.temp.as_ref().map_or(self.words.clone(), |t| format!("{} {}", self.words, t.0))
     }
 }
+/// Paceline's marks under the axis: one stands for every change (or undo) from its first to its last moment, when they are
+/// closer than a mark is wide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    x: f32,
+    pub a: f64,
+    pub b: f64,
+    up: bool,
+}
+/// The load chart, and how near the pointer must be to a mark.
+pub const LOAD_ID: &str = "load-chart";
+const NEAR: f32 = 8.0;
 impl Range {
+    pub fn marks(&self, r: R) -> Vec<Mark> {
+        let mut v: Vec<Mark> = Vec::new();
+        for (l, up) in [(&self.changes, true), (&self.undos, false)] {
+            let from = v.len();
+            for t in l.iter().filter(|t| **t >= self.from && **t <= self.to) {
+                let x = self.x(r, *t);
+                match v[from..].last_mut() {
+                    Some(m) if x - m.x < 3.0 => m.b = *t,
+                    _ => v.push(Mark { x, a: *t, b: *t, up }),
+                }
+            }
+        }
+        v
+    }
+    /// The mark at or near a point (page coordinates).
+    fn mark_at(&self, r: R, (x, y): (f32, f32)) -> Option<Mark> {
+        let my = r.y + self.plot() + 3.0;
+        // in the plot the changes come first; between the marks the nearer row counts
+        let far = |m: &Mark| (m.x - x).abs() + if y < my { if m.up { 0.0 } else { 0.5 } } else { (my + if m.up { 3.0 } else { 10.0 } - y).abs() };
+        self.marks(r).into_iter().filter(|m| (m.x - x).abs() <= NEAR).min_by(|a, b| far(a).total_cmp(&far(b)))
+    }
+    fn on_marks(&self, r: R, y: f32) -> bool {
+        let my = r.y + self.plot();
+        y >= my - 2.0 && y <= my + 18.0
+    }
+    /// What was done at a mark, in words.
+    pub fn mark_words(&self, m: &Mark, most: usize) -> Vec<String> {
+        let l = &self.did.rows;
+        let (i, j) = (l.partition_point(|r| r.ts < m.a), l.partition_point(|r| r.ts <= m.b));
+        moment(&l[i..j.max(i)].iter().filter(|r| matches!(&*r.kind, "live" | "undo")).map(|r| Deed { kind: &r.kind, exe: &r.exe, action: &r.action, reason: &r.reason, n: r.n as usize, ts: r.ts }).collect::<Vec<_>>(), most)
+    }
     fn room(&self) -> f32 {
         if self.cards.is_empty() { RANGE_R } else { RANGE_R2 }
     }
@@ -451,7 +532,12 @@ impl Range {
     pub fn node(self, name: String) -> Node {
         let me = std::rc::Rc::new(self);
         let it = me.clone();
-        draw(RANGE_H, move |c, r, m| it.paint(c, r, m)).name(name).hovers().tells(move |g, r, _, _| me.tell(g, r))
+        let (hit, open) = (me.clone(), me.clone());
+        draw(RANGE_H, move |c, r, m| it.paint(c, r, m)).name(name).hovers().tells(move |g, r, _, _| me.tell(g, r)).id(LOAD_ID).hits(move |r, p| hit.on_marks(r, p.1) && hit.mark_at(r, p).is_some()).click(move |a| {
+            if let Some(m) = a.rect(LOAD_ID).zip(a.now.mouse).and_then(|(r, p)| open.mark_at(r, p)) {
+                super::acted::open(a, super::acted::range_for(m.a, open.to), Some((m.a, m.b)), None, None);
+            }
+        })
     }
     /// The words of each gap that fit into its shade: (gap, its words laid out, words, its box, their inset). Each gap says why it
     /// is there, only inside its own shade; the line under the chart says every reason in full.
@@ -594,17 +680,10 @@ impl Range {
         }
         // Paceline's changes (up) and undos (down) under the axis
         let my = pb + 3.0;
-        for (l, up) in [(&self.changes, true), (&self.undos, false)] {
-            let mut last = f32::MIN;
-            for t in l.iter().filter(|t| **t >= self.from && **t <= self.to) {
-                let tx = x(*t);
-                if tx - last < 3.0 {
-                    continue;
-                }
-                last = tx;
-                let p = if up { [(tx, my), (tx - 3.5, my + 6.0), (tx + 3.5, my + 6.0)] } else { [(tx, my + 13.0), (tx - 3.5, my + 7.0), (tx + 3.5, my + 7.0)] };
-                c.area(&p, if up { C::Acc } else { C::T3 }, 1.0);
-            }
+        for m in self.marks(r) {
+            let (tx, up) = (m.x, m.up);
+            let p = if up { [(tx, my), (tx - 3.5, my + 6.0), (tx + 3.5, my + 6.0)] } else { [(tx, my + 13.0), (tx - 3.5, my + 7.0), (tx + 3.5, my + 7.0)] };
+            c.area(&p, if up { C::Acc } else { C::T3 }, 1.0);
         }
         let (n, span) = (if r.w >= 640.0 { 5 } else { 3 }, self.to - self.from);
         for i in 0..n {
@@ -614,10 +693,20 @@ impl Range {
             c.text(&w, (x(t) - tw / 2.0).min(x1 - tw).max(x0 - 4.0), r.bottom() - 16.0, XS, C::T3, false);
         }
         // the step under the pointer
-        let Some((mx, _)) = mouse else { return };
-        let Some(s) = self.steps.iter().filter(|s| mid(s) >= self.from).min_by(|a, b| (x(mid(a)) - r.x - mx).abs().total_cmp(&(x(mid(b)) - r.x - mx).abs())) else { return };
+        let Some((mx, py)) = mouse else { return };
+        let mark = self.mark_at(r, (r.x + mx, r.y + py));
+        // what Paceline did there goes under the readings; with no reading near, it stands alone
+        let tell = |first: Option<String>| {
+            let Some(m) = &mark else { return };
+            c.circle(m.x, my + if m.up { 3.5 } else { 9.5 }, 7.0, C::T1, 1.5, &[]);
+            let mut l: Vec<String> = first.into_iter().collect();
+            l.extend(self.mark_words(m, 5));
+            l.push("Click the mark under the chart to see all of it.".into());
+            c.tips(l, (r.x + mx, r.y + py));
+        };
+        let Some(s) = self.steps.iter().filter(|s| mid(s) >= self.from).min_by(|a, b| (x(mid(a)) - r.x - mx).abs().total_cmp(&(x(mid(b)) - r.x - mx).abs())) else { return tell(None) };
         if (x(mid(s)) - r.x - mx).abs() > 24.0 {
-            return;
+            return tell(None);
         }
         c.fill(R::new(x(mid(s)) - 0.5, pt, 1.0, pb - pt), C::T3);
         let when = if span > 172_800.0 { format!("{} {}", weekday(s.t0), hm(s.t0)) } else { hm(s.t0) };
@@ -629,6 +718,9 @@ impl Range {
             if let Some(v) = v {
                 t += &format!(", {} {}", self.cards.get(i).map_or("GPU", |c| c.0.as_str()), load_pct(*v));
             }
+        }
+        if mark.is_some() {
+            return tell(Some(t));
         }
         tip(c, r, &t, x(mid(s)) - r.x, y(s.max) - r.y);
     }

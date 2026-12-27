@@ -1,0 +1,3 @@
+{"event":"config reloaded","probation":false,"ts":1798247200}
+{"event":"a slow step held up the samples","ms":1277,"step":"programs","ts":1798263200}
+{"event":"update check","result":"Ok(None)","ts":1798272600}

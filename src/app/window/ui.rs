@@ -187,6 +187,8 @@ pub struct Canvas<'a> {
     pub rt: ID2D1RenderTarget,
     pub dark: bool,
     brush: ID2D1SolidColorBrush,
+    /// words beside the pointer, drawn last: over everything
+    tips: RefCell<Option<(Vec<String>, (f32, f32))>>,
 }
 impl<'a> Canvas<'a> {
     /// Draws into a device context (a bitmap of the window's size); software, so no graphics driver is loaded.
@@ -199,8 +201,28 @@ impl<'a> Canvas<'a> {
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             rt.BeginDraw();
             let brush = rt.CreateSolidColorBrush(&Default::default(), None)?;
-            Ok(Canvas { g, rt, dark, brush })
+            Ok(Canvas { g, rt, dark, brush, tips: Default::default() })
         }
+    }
+    /// Lines of words beside the point (page coordinates), the first one strong.
+    pub fn tips(&self, lines: Vec<String>, at: (f32, f32)) {
+        *self.tips.borrow_mut() = Some((lines, at));
+    }
+    /// Draws them inside what is shown (`view`), beside the pointer and never under it.
+    pub fn tips_now(&self, view: R) {
+        let Some((lines, (x, y))) = self.tips.borrow_mut().take() else { return };
+        let mut n = col(lines.into_iter().enumerate().map(|(i, l)| if i == 0 { text(l, XS, C::T1).strong() } else { text(l, XS, C::T1) }).collect()).pad(SP2, SP1, SP2, 6.0).bg(C::S1).line(C::Ctrl).rad(4.0);
+        let w = n.nat(self.g).min(440.0).min(view.w - 2.0 * SP2);
+        let h = n.lay(self.g, 0.0, 0.0, w);
+        let (left, right) = (x - 14.0 - w, x + 14.0);
+        let (bx, by) = if right + w <= view.right() - SP1 || left >= view.x + SP1 {
+            (if right + w <= view.right() - SP1 { right } else { left }, y - h / 2.0)
+        } else {
+            // no room beside it: over it, or under it
+            ((x - w / 2.0).clamp(view.x + SP2, view.right() - SP2 - w), if y - h - 14.0 >= view.y { y - h - 14.0 } else { y + 18.0 })
+        };
+        n.shift(bx, by.min(view.bottom() - h - SP1).max(view.y + SP1));
+        n.paint(self, view, &Now::default());
     }
     pub fn end(&self) {
         unsafe {
@@ -375,6 +397,8 @@ pub struct Node {
     pub name: String,
     pub tip: String,
     pub act: Option<Act>,
+    /// a drawing only parts of which can be clicked: is this point (page coordinates) one? The keyboard has another way there
+    pub hit: Option<Hit>,
     pub off: bool,
     pub level: u8,
     pub live: bool,
@@ -383,10 +407,12 @@ pub struct Node {
     /// what a drawing says of itself in the text dump of a picture (src/app/window/mod.rs dump): (its box, what it is drawn on)
     pub tell: Option<Tell>,
 }
+/// (its box, the point)
+pub type Hit = Rc<dyn Fn(R, (f32, f32)) -> bool>;
 pub type Tell = Rc<dyn Fn(&Gfx, R, C, bool) -> String>;
 
 pub fn node(k: K, kids: Vec<Node>) -> Node {
-    Node { k, kids, r: R::default(), m: [0.0; 4], p: [0.0; 4], w: W::Auto, min_h: 0.0, max_w: f32::INFINITY, bg: None, line: None, rad: 0.0, under: false, vc: false, hug: false, id: String::new(), name: String::new(), tip: String::new(), act: None, off: false, level: 0, live: false, tag: "", hover: false, tell: None }
+    Node { k, kids, r: R::default(), m: [0.0; 4], p: [0.0; 4], w: W::Auto, min_h: 0.0, max_w: f32::INFINITY, bg: None, line: None, rad: 0.0, under: false, vc: false, hug: false, id: String::new(), name: String::new(), tip: String::new(), act: None, hit: None, off: false, level: 0, live: false, tag: "", hover: false, tell: None }
 }
 pub fn col(kids: Vec<Node>) -> Node {
     node(K::Col(0.0), kids)
@@ -559,6 +585,10 @@ impl Node {
     }
     pub fn click(mut self, act: impl Fn(&mut super::App) + 'static) -> Node {
         self.act = Some(Rc::new(act));
+        self
+    }
+    pub fn hits(mut self, f: impl Fn(R, (f32, f32)) -> bool + 'static) -> Node {
+        self.hit = Some(Rc::new(f));
         self
     }
     pub fn off(mut self, off: bool) -> Node {

@@ -5,6 +5,7 @@
 //! One thread draws and takes the mouse and the keyboard; the reader thread (data.rs) hands it what it read; an action
 //! (a button) runs on a thread of its own, and a window that is closed meanwhile only goes away once that is done.
 mod access;
+pub mod acted;
 mod charts;
 pub mod data;
 pub mod fmt;
@@ -65,6 +66,8 @@ pub struct Local {
     pub game_say: String,
     pub mem_say: String,
     pub ov_say: String,
+    /// the Decisions log: what it shows, and how
+    pub acted: acted::Acted,
     /// a render: every note dismissed
     pub hide_notes: bool,
 }
@@ -179,6 +182,9 @@ impl App {
     }
     /// Builds the page from the data and lays it out.
     pub fn build(&mut self) {
+        if self.page == LOG {
+            acted::ask(self);
+        }
         let mut root = pages::page(self);
         self.height = root.lay(&self.g, 0.0, 0.0, self.w);
         self.root = root;
@@ -203,6 +209,9 @@ impl App {
     }
     pub fn show_page(&mut self, i: usize) {
         if i != self.page {
+            if self.page == LOG {
+                acted::close(self);
+            }
             (self.page, self.scroll) = (i, 0.0);
             self.l.say.clear();
             self.l.said = None;
@@ -230,15 +239,20 @@ impl App {
     pub fn busy(&self, what: &str) -> bool {
         self.l.busy.iter().any(|b| b == what)
     }
-    /// A list of choices at the control; `pick` gets the chosen number.
-    pub fn choose(&mut self, at: &str, items: Vec<String>, now: usize, pick: impl Fn(&mut App, usize) + 'static) {
-        let mut r = R::default();
+    /// Where a control or a drawing is on the page.
+    pub fn rect(&self, id: &str) -> Option<R> {
+        let mut r = None;
         self.root.walk(&mut |n| {
-            if n.id == at {
-                r = n.r;
+            if n.id == id {
+                r = Some(n.r);
             }
             true
         });
+        r
+    }
+    /// A list of choices at the control; `pick` gets the chosen number.
+    pub fn choose(&mut self, at: &str, items: Vec<String>, now: usize, pick: impl Fn(&mut App, usize) + 'static) {
+        let r = self.rect(at).unwrap_or_default();
         let k = self.dpi / 96.0;
         let (h, x, y) = (self.hwnd, (r.x * k) as i32, ((r.bottom() + 2.0 - self.scroll) * k) as i32);
         self.later.push(Box::new(move || unsafe {
@@ -255,6 +269,14 @@ impl App {
     }
     /// The open-file dialog; `pick` gets the file.
     pub fn open_file(&mut self, title: &str, filter: &str, pick: impl Fn(&mut App, String) + 'static) {
+        self.ask_file(title, filter, None, pick)
+    }
+    /// The save-file dialog, with a name to start from and the ending a name without one gets; it asks before a file is
+    /// written over. `pick` gets the file.
+    pub fn save_file(&mut self, title: &str, filter: &str, name: &str, ending: &str, pick: impl Fn(&mut App, String) + 'static) {
+        self.ask_file(title, filter, Some((name.to_string(), ids(ending))), pick)
+    }
+    fn ask_file(&mut self, title: &str, filter: &str, save: Option<(String, Vec<u16>)>, pick: impl Fn(&mut App, String) + 'static) {
         let (h, title, filter) = (self.hwnd, ids(title), ids(&filter.replace('|', "\0")));
         self.later.push(Box::new(move || unsafe {
             use windows_sys::Win32::UI::Controls::Dialogs::*;
@@ -265,7 +287,16 @@ impl App {
             o.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
             (o.hwndOwner, o.lpstrFilter, o.lpstrFile, o.nMaxFile, o.lpstrTitle) = (h as HWND, f2.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, title.as_ptr());
             o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
-            if GetOpenFileNameW(&mut o) == 0 {
+            let got = match &save {
+                Some((name, ending)) => {
+                    name.encode_utf16().take(buf.len() - 1).enumerate().for_each(|(i, c)| buf[i] = c);
+                    (o.lpstrDefExt, o.lpstrFile) = (ending.as_ptr(), buf.as_mut_ptr());
+                    o.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+                    GetSaveFileNameW(&mut o)
+                }
+                None => GetOpenFileNameW(&mut o),
+            };
+            if got == 0 {
                 return None;
             }
             let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
@@ -288,6 +319,7 @@ impl App {
             c.clear(C::Bg);
             c.origin(-self.scroll);
             self.root.paint(&c, R::new(0.0, self.scroll, self.w, self.view_h), &self.now);
+            c.tips_now(R::new(0.0, self.scroll, self.w, self.view_h));
             c.origin(0.0);
             if let Some((t, since, (x, y))) = &self.tip {
                 if since.elapsed() >= Duration::from_millis(500) {
@@ -321,7 +353,7 @@ impl App {
                 return false;
             }
             if n.r.has(x, y) {
-                if n.act.is_some() {
+                if n.act.is_some() && n.hit.as_ref().is_none_or(|h| h(n.r, (x, y))) {
                     id = n.id.clone();
                 }
                 if !n.tip.is_empty() {
@@ -334,6 +366,9 @@ impl App {
     }
     fn mouse(&mut self, x: f32, y: f32) {
         let y = y + self.scroll;
+        if self.now.down == acted::BAR {
+            return acted::drag(self, y);
+        }
         let (id, tip) = self.at(x, y);
         let mut drawn = false;
         self.root.walk(&mut |n| {
@@ -371,7 +406,7 @@ impl App {
     fn stops(&self) -> Vec<String> {
         let mut v = Vec::new();
         self.root.walk(&mut |n| {
-            if n.act.is_some() && !n.off && !n.id.is_empty() {
+            if n.act.is_some() && n.hit.is_none() && !n.off && !n.id.is_empty() {
                 v.push(n.id.clone());
             }
             true
@@ -492,6 +527,22 @@ impl App {
         if self.input() && self.text_key(k, ctrl, shift) {
             return true;
         }
+        if self.now.focus == acted::BAR {
+            let page = self.l.acted.seen.get().saturating_sub(1).max(1) as i64;
+            let by = match k {
+                VK_DOWN => 1,
+                VK_UP => -1,
+                VK_NEXT | VK_SPACE => page,
+                VK_PRIOR => -page,
+                VK_HOME => i64::MIN / 4,
+                VK_END => i64::MAX / 4,
+                _ => 0,
+            };
+            if by != 0 {
+                acted::scroll(self, by);
+                return true;
+            }
+        }
         match k {
             VK_TAB => {
                 let v = self.stops();
@@ -534,22 +585,77 @@ impl App {
         self.build();
     }
 }
-fn copy(t: &str) {
+/// Text on its way to the clipboard; without a place for it, only its length. A zero would end the text there for every
+/// program that pastes it: a space stands in for it.
+struct Wide {
+    to: *mut u16,
+    room: usize,
+    n: usize,
+}
+impl std::io::Write for Wide {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        for c in String::from_utf8_lossy(b).encode_utf16() {
+            if !self.to.is_null() && self.n < self.room {
+                unsafe { *self.to.add(self.n) = if c == 0 { 32 } else { c } };
+            }
+            self.n += 1;
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+/// Copies a text of any length that `write` writes (whole texts at a time), twice: for its length, then into the clipboard's
+/// own memory, so it is held once.
+pub fn copy_long<T>(write: impl Fn(&mut dyn std::io::Write) -> std::io::Result<T>) -> Result<T, String> {
+    use windows_sys::Win32::{Foundation::GlobalFree, System::{DataExchange::*, Memory::*}};
+    let mut w = Wide { to: std::ptr::null_mut(), room: 0, n: 0 };
+    write(&mut w).map_err(|e| e.to_string())?;
+    let room = w.n;
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, (room + 1) * 2);
+        let to = if h.is_null() { std::ptr::null_mut() } else { GlobalLock(h) as *mut u16 };
+        if to.is_null() {
+            GlobalFree(h);
+            return Err(format!("it needs {} MB of memory, which is not free", room * 2 / 1_048_576 + 1));
+        }
+        let mut w = Wide { to, room, n: 0 };
+        let r = write(&mut w).map_err(|e| e.to_string());
+        *to.add(room) = 0;
+        GlobalUnlock(h);
+        let there = r.is_ok() && w.n == room && OpenClipboard(std::ptr::null_mut()) != 0;
+        let mut given = false;
+        if there {
+            EmptyClipboard();
+            given = !SetClipboardData(13, h).is_null(); // CF_UNICODETEXT; the memory is Windows' from here on
+            CloseClipboard();
+        }
+        if !given {
+            GlobalFree(h);
+        }
+        r.and_then(|n| if given { Ok(n) } else { Err("another program holds the clipboard".into()) })
+    }
+}
+/// false = it is not on the clipboard.
+fn copy(t: &str) -> bool {
     use windows_sys::Win32::System::{DataExchange::*, Memory::*};
     let w = ids(t);
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return;
+            return false;
         }
+        let mut there = false;
         let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
         let p = if h.is_null() { std::ptr::null_mut() } else { GlobalLock(h) as *mut u16 };
         if !p.is_null() {
             std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
             GlobalUnlock(h);
             EmptyClipboard();
-            SetClipboardData(13, h); // CF_UNICODETEXT; the memory is Windows' from here on
+            there = !SetClipboardData(13, h).is_null(); // CF_UNICODETEXT; the memory is Windows' from here on
         }
         CloseClipboard();
+        there
     }
 }
 fn clipboard() -> Option<String> {
@@ -626,6 +732,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 // a click takes the focus ring away; the text field keeps it, to be typed in
                 a.now.focus = if a.now.down.starts_with("in-") { a.now.down.clone() } else { String::new() };
                 a.tip = None;
+                if a.now.down == acted::BAR {
+                    acted::drag(a, xy().1 * 96.0 / a.dpi + a.scroll);
+                }
                 if a.input() {
                     a.cursor_at(xy().0 * 96.0 / a.dpi);
                 }
@@ -646,7 +755,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let d = (wp >> 16 & 0xffff) as i16 as f32 / 120.0;
             let mut lines = 3u32;
             SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &mut lines as *mut _ as _, 0);
-            with(|a| a.scroll_to(a.scroll - d * if lines > 100 { a.view_h * 0.9 } else { lines as f32 * 32.0 }));
+            with(|a| {
+                // over the list of the Decisions log the list moves, until its end
+                let mut list = false;
+                if let Some((x, y)) = a.now.mouse.filter(|_| a.page == LOG) {
+                    a.root.walk(&mut |n| {
+                        list |= n.tag == "acted-rows" && n.r.has(x, y);
+                        true
+                    });
+                }
+                let rows = if lines > 100 { a.l.acted.seen.get().max(2) as f32 - 1.0 } else { lines as f32 };
+                if !list || !acted::scroll(a, -(d * rows).round() as i64) {
+                    a.scroll_to(a.scroll - d * if lines > 100 { a.view_h * 0.9 } else { lines as f32 * 32.0 });
+                }
+            });
         }
         WM_VSCROLL => {
             with(|a| {
@@ -825,6 +947,7 @@ pub fn picture(a: &mut App, dpi: f32, png: &str) -> Result<(), String> {
     let c = Canvas::on(&a.g, windows::Win32::Graphics::Gdi::HDC(b.dc), w, h, dpi, a.dark).map_err(|e| e.to_string())?;
     c.clear(C::Bg);
     a.root.paint(&c, R::new(0.0, 0.0, a.w, a.height), &a.now);
+    c.tips_now(R::new(0.0, 0.0, a.w, a.height));
     c.end();
     let mut px = vec![0u8; (w * h * 4) as usize];
     unsafe {
@@ -871,6 +994,11 @@ impl App {
     }
     pub fn look(&mut self, hover: &str, focus: &str) {
         (self.now.hover, self.now.focus) = (hover.into(), focus.into());
+    }
+    /// The pointer on a place of a drawing, by its share of the box.
+    pub fn point(&mut self, id: &str, x: f32, y: f32) {
+        self.build();
+        self.now.mouse = self.rect(id).map(|r| (r.x + r.w * x, r.y + r.h * y));
     }
 }
 /// A PNG of BGRX pixels. Runs of one colour are packed (deflate, fixed codes): a page is mostly those.

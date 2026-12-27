@@ -48,7 +48,7 @@ try {
   const ts = Math.floor(Date.now() / 1000) - 3600, day = new Date(ts * 1000).toISOString().slice(0, 10);
   fs.writeFileSync(path.join(root, 'data', 'store', `journal-${day}.jsonl`), JSON.stringify({ id: 7, ts, kind: 'live', feature: 'rules', pid: ping.pid, exe: 'PING.EXE', action: { priority: 'below_normal' }, reason: 'rule PING.EXE', before: '0x20' }) + '\n');
   const prof = path.join(root, 'edge-profile');
-  edge = spawn(edgeExe, ['--headless=new', '--disable-gpu', `--user-data-dir=${prof}`, `--remote-debugging-port=${cdp}`, '--no-first-run', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+  edge = spawn(edgeExe, ['--headless=new', '--disable-features=msWindowTabManagerPublic', '--disable-gpu', `--user-data-dir=${prof}`, `--remote-debugging-port=${cdp}`, '--no-first-run', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
   let list = null;
   for (let i = 0; i < 60 && !list; i++) { try { list = await (await fetch(`http://127.0.0.1:${cdp}/json/list`)).json(); } catch { await sleep(250); } }
   const page = list && list.find((t) => t.type === 'page');

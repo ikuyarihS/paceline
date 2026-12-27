@@ -162,7 +162,8 @@ const PART: u64 = 4 << 20;
 fn day_of(p: &Path, kind: &str) -> Option<i64> {
     paceline::util::parse_day(p.file_name()?.to_str()?.strip_prefix(kind)?.strip_prefix('-')?.strip_suffix(".jsonl")?)
 }
-fn files(store: &Path, kind: &str) -> Vec<(PathBuf, i64)> {
+/// The files of one kind, oldest first, each with its day (UTC days since 1970).
+pub fn files(store: &Path, kind: &str) -> Vec<(PathBuf, i64)> {
     let mut v: Vec<_> = std::fs::read_dir(store).into_iter().flatten().flatten().map(|e| e.path()).filter_map(|p| day_of(&p, kind).map(|d| (p, d))).collect();
     v.sort();
     v

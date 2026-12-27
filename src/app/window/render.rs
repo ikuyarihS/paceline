@@ -125,17 +125,12 @@ pub fn all(out: &Path, fixture: Option<&str>) -> i32 {
     };
     let titles: Vec<String> = PAGES.iter().map(|p| p.to_lowercase().replace(' ', "-")).collect();
     let plain = |name, page, dark, w, dpi| Shot { name, page, dark, w, dpi, range: 1, off: false, tweak: None };
-    // every page of the main fixture; the Overview of every other one; the log with its first group open
-    let open_log = |a: &mut App| {
-        if let Some(x) = a.d.reply["recent"].as_array().and_then(|r| r.iter().map(|e| e["feature"].as_str().unwrap_or("")).min_by_key(|f| fmt::PART_ORDER.iter().position(|p| p == f).unwrap_or(99)).map(String::from)) {
-            a.l.open.insert(format!("log:{x}"));
-        }
-    };
+    // every page of the main fixture; the Overview of every other one
     let pages = if s.reply.is_some() && (stem == "status" || live) { PAGES.len() } else { 1 };
     for (p, name) in titles.iter().enumerate().take(pages) {
         for dark in [false, true] {
             for (w, dpi) in [(WIN_W, 96.0), (NARROW, 96.0), (WIN_W, 144.0)] {
-                s.shot(Shot { tweak: (p == LOG).then_some(&open_log), ..plain(name, p, dark, w, dpi) });
+                s.shot(plain(name, p, dark, w, dpi));
             }
         }
     }
@@ -185,10 +180,64 @@ pub fn all(out: &Path, fixture: Option<&str>) -> i32 {
             }
         }
         "status" => main_states(&mut s, &fdir),
+        "status-acted" => acted_states(&mut s),
         _ => {}
     }
     println!("rendered {} views into {}", s.n, out.display());
     (s.bad > 0) as i32
+}
+
+/// The time of ui/fixtures/acted.
+#[cfg(test)]
+pub const ACTED_NOW: f64 = 1_798_275_600.0;
+/// Everything Paceline did (the Decisions log): at every width, grouped, as plain data, pointed at, narrowed to a moment,
+/// empty, still reading; and the marks of the two charts that lead there.
+fn acted_states(s: &mut Set) {
+    let hour = |a: &mut App| a.l.range = 1;
+    let states: Vec<(&str, usize, Box<dyn Fn(&mut App)>)> = vec![
+        ("log", LOG, Box::new(|_| {})),
+        ("log-by-program", LOG, Box::new(|a| (a.l.acted.group, a.l.acted.pick_cols) = (1, true))),
+        ("log-by-why-scrolled", LOG, Box::new(|a| {
+            a.l.acted.group = 3;
+            a.build();
+            acted::scroll(a, 30);
+        })),
+        ("log-all-columns", LOG, Box::new(|a| (a.l.acted.cols, a.l.acted.sort, a.l.acted.range) = (0x1ff, 5, 4))),
+        ("log-data", LOG, Box::new(|a| a.l.acted.data = true)),
+        ("log-data-chokes", LOG, Box::new(|a| (a.l.acted.data, a.l.acted.log) = (true, 2))),
+        ("log-column-pointed", LOG, Box::new(|a| a.point("acted-pic", 0.75, 0.25))),
+        ("log-line-pointed", LOG, Box::new(|a| a.point("acted-pic", 0.97, 0.45))),
+        ("log-no-picture", LOG, Box::new(|a| (a.l.acted.hide_pic, a.l.acted.group) = (true, 5))),
+        ("log-nothing", LOG, Box::new(|a| {
+            a.l.text.insert(acted::FIND.into(), "no such program".into());
+        })),
+        ("log-reading", LOG, Box::new(|a| {
+            a.build();
+            (a.l.acted.view, a.l.acted.progress) = (None, 0.42);
+        })),
+        ("log-moment", LOG, Box::new(|a| {
+            let t = a.time() - 1330.0;
+            acted::open(a, 0, Some((t, t)), None, None);
+        })),
+        ("overview-mark", OVERVIEW, Box::new(move |a| {
+            hour(a);
+            a.build();
+            // on the mark of the last choke
+            let r = a.rect(charts::LOAD_ID).unwrap_or_default();
+            a.point(charts::LOAD_ID, (34.0 + (r.w - 150.0) * (3600.0 - 1330.0) / 3600.0) / r.w.max(1.0), 0.87);
+        })),
+        ("details-column", DETAILS, Box::new(|a| a.point("decisions-time", 0.12, 0.5))),
+    ];
+    for (n, page, t) in &states {
+        for w in [340.0, NARROW, 720.0, 1000.0, 1400.0] {
+            for dark in [true, false] {
+                if dark || matches!(*n, "log" | "log-by-program" | "log-moment" | "overview-mark") {
+                    s.shot(Shot { name: n, page: *page, dark, w, dpi: 96.0, range: 1, off: false, tweak: Some(t.as_ref()) });
+                }
+            }
+        }
+    }
+    s.shot(Shot { name: "log", page: LOG, dark: true, w: WIN_W, dpi: 144.0, range: 1, off: false, tweak: None });
 }
 
 /// The Memory plugin: measuring, an older helper, not set up, off, not heard from, its count lost, its last try failed.

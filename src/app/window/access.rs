@@ -61,8 +61,10 @@ pub fn tree(a: &App) -> TreeUpdate {
     let mut plain = 1u64;
     a.root.walk(&mut |n: &Part| {
         let words = n.words();
+        // a drawing with places to click is read as a picture; a control beside it does the same
+        let acts = n.act.is_some() && n.hit.is_none();
         let (role, label) = match &n.k {
-            _ if n.act.is_some() && !n.id.is_empty() => {
+            _ if acts && !n.id.is_empty() => {
                 let look = if let K::Ctl { look, .. } = &n.k { *look } else { Look::Plain };
                 let role = match look {
                     Look::Switch => Role::Switch,
@@ -80,7 +82,7 @@ pub fn tree(a: &App) -> TreeUpdate {
             _ => return true,
         };
         plain += 1;
-        let id = if n.act.is_some() { number(&n.id) } else { NodeId(plain) };
+        let id = if acts { number(&n.id) } else { NodeId(plain) };
         if nodes.iter().any(|(i, _)| *i == id) {
             return true;
         }
@@ -102,7 +104,7 @@ pub fn tree(a: &App) -> TreeUpdate {
                 _ => {}
             }
         }
-        if n.act.is_some() {
+        if acts {
             if n.off {
                 x.set_disabled();
             } else {

@@ -1,0 +1,2 @@
+{"ts":1798251240,"end":1798251298,"kinds":["cpu"],"words":"the disk is stuck (19 requests waiting)","calmed":["brave.exe (9 processes): 6% CPU","Discord.exe (4 processes): 1% CPU"],"paused":3,"already":false,"nothing":"","late_before":0.5594,"late_after":0.31,"front":"notepad.exe"}
+{"ts":1798274270,"end":1798274344,"kinds":["cpu"],"words":"the CPU is full (97%)","calmed":["brave.exe (9 processes): 6% CPU","Discord.exe (4 processes): 1% CPU"],"paused":5,"already":false,"nothing":"","late_before":0.5594,"late_after":0.31,"front":"notepad.exe"}

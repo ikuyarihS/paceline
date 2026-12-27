@@ -184,6 +184,9 @@ fn reader(rx: Receiver<()>) {
             if let Some(p) = p {
                 a.d.procs = p;
             }
+            if a.page == super::LOG {
+                super::acted::look();
+            }
         });
         // until the next look; while the window is minimised, until it is shown again
         if VISIBLE.load(SeqCst) {

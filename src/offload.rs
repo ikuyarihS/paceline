@@ -100,6 +100,10 @@ pub struct JournalFile {
     tx: Option<Sender<Job>>,
 }
 impl JournalFile {
+    #[cfg(test)]
+    pub fn at(dir: &Path) -> JournalFile {
+        JournalFile { dir: dir.into(), day: String::new(), f: None, tx: None }
+    }
     pub fn append<T: serde::Serialize>(&mut self, ts: u64, rec: &T) -> std::io::Result<()> {
         let mut line = serde_json::to_string(rec).map_err(std::io::Error::other)?;
         line.push('\n');
@@ -107,7 +111,7 @@ impl JournalFile {
         if self.f.is_none() || day != self.day {
             std::fs::create_dir_all(&self.dir)?;
             // kept open: opening it anew for every row reads the folder again
-            self.f = Some(std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(format!("journal-{day}.jsonl")))?);
+            self.f = Some(crate::storage::open_append(&self.dir.join(format!("journal-{day}.jsonl")))?);
             self.day = day;
         }
         let f = self.f.as_mut().ok_or_else(|| std::io::Error::other("no journal file"))?;

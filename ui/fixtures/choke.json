@@ -297,5 +297,108 @@
     }
    ]
   }
+ },
+ "long": {
+  "choke": {
+   "on": true,
+   "active": [
+    "cpu",
+    "memory"
+   ],
+   "cpu": 74,
+   "disk_queue": 0,
+   "free_mb": 4300,
+   "pageins": 1615,
+   "held": 520,
+   "held_apps": 14,
+   "now": {
+    "ts": -12240,
+    "end": 0,
+    "kinds": [
+     "cpu",
+     "memory"
+    ],
+    "words": "the CPU is full (92%), memory ran out (4.1 GB free, 2207 pages a second read back from disk)",
+    "calmed": [
+     "node.exe (323 processes): 64% CPU",
+     "git.exe (19 processes): 4% CPU",
+     "bash.exe (46 processes): 12% CPU"
+    ],
+    "slowed": 48210,
+    "paused": 0,
+    "nothing": "",
+    "late_before": 80.5,
+    "late_after": null,
+    "front": "editor.exe"
+   },
+   "for_game": [],
+   "today": {
+    "times": 9,
+    "secs": 18197,
+    "slowed_secs": 18197,
+    "acted": 9,
+    "nothing": 0,
+    "paused": 0,
+    "measured": 6,
+    "late_before": 28,
+    "late_after": 2
+   },
+   "past": [
+    {
+     "ts": -16100,
+     "end": -12700,
+     "cut": true,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (96%)",
+     "calmed": [
+      "node.exe (244 processes): 45% CPU"
+     ],
+     "paused": 0,
+     "nothing": "",
+     "late_before": 101,
+     "late_after": 2,
+     "front": "editor.exe"
+    }
+   ]
+  },
+  "stuck": {
+   "now": {
+    "ts": -14,
+    "end": null,
+    "exe": "editor.exe",
+    "pid": 4120,
+    "full": [
+     "memory"
+    ],
+    "how": "",
+    "words": null
+   },
+   "today": 2,
+   "past": [
+    {
+     "ts": -480,
+     "end": -451,
+     "exe": "browser.exe",
+     "pid": 5120,
+     "full": [
+      "cpu",
+      "memory"
+     ],
+     "how": "answered",
+     "words": "it answered again"
+    },
+    {
+     "ts": -3000,
+     "end": -2982,
+     "exe": "",
+     "pid": 0,
+     "full": [],
+     "how": "left",
+     "words": "then another app was in front"
+    }
+   ]
+  }
  }
 }

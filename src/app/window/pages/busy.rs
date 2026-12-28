@@ -69,7 +69,7 @@ pub fn page(a: &App) -> Node {
     if i == 0 {
         games.extend(live_games(&d.reply["history"]));
     }
-    let of = |k: &'static str| d.ov.rows.iter().filter(move |r| &*r.kind == k && r.ts >= from && r.ts <= now);
+    let of = |k: &'static str| d.ov.since(from).iter().filter(move |r| &*r.kind == k && r.ts <= now);
     let at = |k| of(k).map(|r| r.ts).collect::<Vec<_>>();
     let c = Range {
         from,
@@ -91,7 +91,7 @@ pub fn page(a: &App) -> Node {
     let n: f64 = c.steps.iter().map(|s| s.n as f64).sum();
     let inside: Vec<_> = games.iter().filter(|g| g.1 > from && g.0 < now).collect();
     let gm = inside.iter().map(|g| g.1.min(now) - g.0.max(from)).sum::<f64>() / 60.0;
-    let tail = format!("{} Paceline: {}, {}.", if inside.is_empty() { "No game sessions.".into() } else { format!("{} ({}).", count(inside.len(), "game session"), mins(gm)) }, count(total(of("live")), "change"), count(total(of("undo")), "undo"));
+    let tail = format!("{} {}", if inside.is_empty() { "No game sessions.".into() } else { format!("{} ({}).", count(inside.len(), "game session"), mins(gm)) }, if d.ov.unread { "Paceline: reading what it did.".into() } else { format!("Paceline: {}, {}.", count(total(of("live")), "change"), count(total(of("undo")), "undo")) });
     let (bold, rest) = if n == 0.0 {
         (String::new(), format!("No load samples in {}. {tail}", SUBS[i].0))
     } else {

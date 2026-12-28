@@ -349,10 +349,14 @@ fn choke_states(s: &mut Set, states: Option<Value>, memory: Option<Value>) {
             shift(&mut d["status"]["choke"]["now"]);
         }
         d["status"]["choke"]["past"].as_array_mut().into_iter().flatten().for_each(shift);
+        if d["status"]["stuck"]["now"].is_object() {
+            shift(&mut d["status"]["stuck"]["now"]);
+        }
+        d["status"]["stuck"]["past"].as_array_mut().into_iter().flatten().for_each(shift);
         s.reply = Some(d);
         for dark in [false, true] {
             for (w, dpi) in [(WIN_W, 96.0), (NARROW, 96.0), (WIN_W, 144.0)] {
-                if !dark || n == "now" {
+                if !dark || n == "now" || n == "long" {
                     s.shot(Shot { name: &format!("choke-{n}"), page: OVERVIEW, dark, w, dpi, range: 1, off: false, tweak: None });
                 }
             }

@@ -187,7 +187,7 @@ pub fn undo_left(root: &Path, from: &str, mut alive: impl FnMut()) -> Result<(),
         return Ok(());
     }
     let store = crate::storage::Store::new(&root.join("data").join("store"), 90, u64::MAX);
-    let rows: Vec<crate::shadow::Entry> = store.read_all("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let rows = crate::shadow::read_rows(store.read_all("journal"));
     if !left_open(&rows) {
         return Ok(());
     }
@@ -1015,10 +1015,13 @@ mod win {
     }
     /// What the window and `paceline status` tell about choking.
     fn choke_json(c: &pressure::Choke, past: &[pressure::Episode], cfg: &crate::config::Config, late: Option<f64>, now: u64) -> Value {
-        let all: Vec<pressure::Episode> = past.iter().chain(&c.now_ep).chain(c.game_now()).cloned().collect();
+        let all = pressure::whole(past, c.now_ep.iter().chain(c.game_now()));
         let l = &c.det.last;
+        let runs = c.now_ep.as_ref().map(|e| e.key());
         json!({"on": cfg.pressure.enabled && cfg.restraint.enabled, "active": c.det.active(), "now": c.now_ep, "for_game": c.for_game,
-            "today": pressure::today(&all, &crate::util::local_day_string(now)), "past": past.iter().rev().filter(|e| !e.game()).take(8).collect::<Vec<_>>(),
+            // programs that run slowed now, of how many apps
+            "held": c.held.0, "held_apps": c.held.1, "cpu": l.cpu.round(),
+            "today": pressure::today(&all, &crate::util::local_day_string(now)), "past": all.iter().rev().filter(|e| !e.game() && Some(e.key()) != runs).take(8).collect::<Vec<_>>(),
             "late_ms": late.map(f64::round), "disk_queue": l.disk.as_ref().map(|d| d.queue.round()), "disk_wait_ms": l.disk.as_ref().map(|d| d.wait_ms().round()),
             "free_mb": l.free_mb.map(f64::round), "pageins": l.pageins.map(f64::round)})
     }
@@ -1076,13 +1079,15 @@ mod win {
         }
         let topo = Topology { sets: live::cpu_sets() };
         let hw = topo.class_name();
-        let journal: Vec<Entry> = store.read_all("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let journal: Vec<Entry> = crate::shadow::read_rows(store.read_all("journal"));
         let mut enf = Enforcer::new(WinActuator { hybrid: topo.hybrid(), ..Default::default() }, journal.iter().map(|e| e.id).max().unwrap_or(0) + 1);
         // every journal row is written as it is made (a live one before its change), and synced behind it (offload)
         let jdir = store.dir().to_path_buf();
         let mut writer = crate::offload::Writer::start();
         let mut jfile = writer.journal(&jdir);
         enf.j.sink = Some(Box::new(move |e: &Entry| jfile.append(e.ts, e).map_err(|x| x.to_string())));
+        let mut jmany = writer.journal(&jdir);
+        enf.j.many = Some(Box::new(move |m: &crate::shadow::Many| jmany.append(m.ts, m).map_err(|x| x.to_string())));
         // the replay undoes through the same anti-cheat guard as the loop. Services
         // and known games are read first; while a kernel anti-cheat runs (or a row's process is
         // still young), the replay waits inside the loop so detected games and own jobs are in
@@ -1177,7 +1182,12 @@ mod win {
         let mut game_judge = collectors::GameJudge::default();
         // what chokes the PC (src/pressure.rs), what the owner feels of it, and what a memory clean does
         let (mut gauge_now, mut gauge_ms, mut rates, feel) = (live::ChokeGauge::new(), 0u64, live::Rates::default(), crate::feel::Feel::start());
-        let mut chokes: Vec<pressure::Episode> = ["chokes", "covers"].iter().flat_map(|k| store.read_stored_since(k, (now0 / 86400) as i64 - 2)).filter_map(|l| serde_json::from_str(&l).ok()).collect();
+        let mut chokes = pressure::Episode::read(["chokes", "covers"].iter().flat_map(|k| store.read_stored_since(k, (now0 / 86400) as i64 - 2)));
+        chokes.sort_by_key(|e| e.ts);
+        // the last engine ended in the middle of one: the same one goes on
+        choke.go_on(&chokes, now0);
+        // the app in front that does not respond (src/stuck.rs)
+        let mut stuck = crate::stuck::Watch::new(crate::stuck::Stuck::read(store.read_stored_since("events", (now0 / 86400) as i64 - crate::stuck::DAYS)));
         let mut study = crate::memory::CleanStudy::from_rows(store.read_stored("cleans").iter().filter_map(|l| serde_json::from_str(l).ok()).collect());
         // the last quarter of an hour in the window's own 20 s steps: what has not reached the disk yet
         let mut steps: VecDeque<Step20> = VecDeque::new();
@@ -1287,10 +1297,11 @@ mod win {
                     store.push("sessions", &row);
                 }
                 choke.finish(now).iter().for_each(|e| store.push(e.store(), e));
+                stuck.finish().iter().for_each(|s| store.push("events", &s.line()));
                 keep(&data, &mut store, &limiter, &mut limit_test, &leaks, now);
                 // journal rows were written as they were made (Enforcer::sink); synced before the stop is confirmed
                 let _ = enf.drain();
-                enf.j.sink = None;
+                (enf.j.sink, enf.j.many) = (None, None);
                 writer.finish();
                 let _ = store.flush(now);
                 save_json(&state_path, &st);
@@ -1412,7 +1423,9 @@ mod win {
             born.retain(|p, _| exe_of.contains_key(p));
             // a job's children are real ones only (governor2 v2.5)
             let job_pairs = collectors::real_children(&pairs, &|p| use_of.get(&p).map(|u| u.created));
-            let fg = live::foreground_pid();
+            // of an app that is stuck the app itself, not the stand-in window Windows shows for it
+            let front_now = live::front();
+            let fg = front_now.pid;
             let fg_tree = collectors::descendants(&pairs, &[fg].into_iter().collect());
             // governor2 job tree ($t): roots by a regex over the command line (minus $skip), same
             // user SID only, plus descendants. Command line and SID are read once per pid (cached
@@ -2125,11 +2138,18 @@ mod win {
                     turns: &turns,
                 };
                 choke.tick(&mut enf, &ctx);
+                // written down at once, the one that still runs too
+                for (kind, line) in choke.notes(now) {
+                    writer.append(store.one(kind, now, &line));
+                }
                 for e in choke.ended.drain(..) {
-                    store.push(e.store(), &e);
+                    chokes.retain(|x| x.key() != e.key());
                     chokes.push(e);
                 }
-                chokes.retain(|e| e.ts + 2 * 86_400 >= now);
+                chokes.retain(|e| e.end + 2 * 86_400 >= now);
+                for s in stuck.look(&crate::stuck::Look { now, ms: mono, front: front_now, exe: exe_of.get(&fg).map_or("", String::as_str), created: born.get(&fg).copied().unwrap_or(0), alive: &|p, c| born.get(&p) == Some(&c), full: &choke.det.active() }) {
+                    writer.append(store.one("events", now, &s.line()));
+                }
                 let game = playing.first().and_then(|g| exe_of.get(g)).map(String::as_str);
                 if let Some(n) = low_ram.tick(cfg.pressure.low_ram_note, game, choke.det.last.free_mb, choke.det.last.total_mb, now, || pressure::memory_holders(&rated, 3)) {
                     store.push("events", &json!({"ts": now, "event": "little free RAM at a game's start", "note": n}));
@@ -2455,6 +2475,7 @@ mod win {
                     out.extend(calm_off(&mut choke, &mut enf, &cfg, now, "restarting into the new version"));
                     out.extend(enf.undo_all(now, "restarting into the new version"));
                     choke.finish(now).iter().for_each(|e| store.push(e.store(), e));
+                    stuck.finish().iter().for_each(|s| store.push("events", &s.line()));
                     out.extend(put_back_late(&mut enf, &mut low, &names, &cfg.readonly, now, "restarting into the new version"));
                     hold_log.stop(now);
                     crate::engine::report_stranded(&mut store, &out, now);
@@ -2464,7 +2485,7 @@ mod win {
                     }
                     keep(&data, &mut store, &limiter, &mut limit_test, &leaks, now);
                     let _ = enf.drain();
-                    enf.j.sink = None;
+                    (enf.j.sink, enf.j.many) = (None, None);
                     writer.finish();
                     let _ = store.flush(now);
                     save_json(&state_path, &st);
@@ -2565,6 +2586,7 @@ mod win {
                     [0, 1].map(|i| json!({"label": l[i], "name": if l[i].starts_with("GPU") { format!("{}: {}", l[i], c[i].short()) } else { c[i].short() }, "pct": p[i].round()}))
                 }));
                 v.status["pressure_warning"] = json!(pressure_warning);
+                v.status["stuck"] = stuck.json();
                 v.status["choices_warning"] = json!(choices_warning);
                 v.status["job_list"] = jobs::list_json(&job_procs, &servers, &choices.never_pause, enf.open());
                 v.status["start_limit"] = json!({"on": limit_on, "waiting": limiter.waiting(), "waits": limiter.counts.waits, "waited_secs": limiter.counts.waited_ms / 1000, "heavy_done": limiter.counts.done, "wait_secs": choices.start_wait_secs, "test": limit_test.json()});

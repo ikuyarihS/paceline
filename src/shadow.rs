@@ -1,11 +1,12 @@
 //! Shadow-decision logger, undo journal, day-1 modes and the health report (no gate).
 //! Every decision is journaled: `shadow` (would do), `live` (done, with the before value),
-//! `denied` (safety), `failed` (OS refused), `undo` (reverted, `undo_of` = the entry id).
+//! `denied` (safety), `failed` (OS refused), `undo` (reverted, `undo_of` = the entry id). On disk one line can stand for
+//! many rows (`Many`), so whoever reads stored lines takes them through `read_rows`.
 use crate::actuate::{ActError, Actuator, Ident};
 use crate::config::Config;
 use crate::safety::{self, Action, Target};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,14 +36,135 @@ pub struct Entry {
 /// Durable journal writer: called for every entry as it is made, before a live change is applied.
 pub type Sink = Box<dyn FnMut(&Entry) -> Result<(), String>>;
 
+/// Kind of a stored line that stands for many rows (`Many`).
+pub const MANY: &str = "many";
+/// Many rows of the journal in one stored line: a whole app that is slowed in one look, what slowed apps started, or the
+/// programs that ended since the last look. A program slowed for a moment cost four lines of 240 bytes, and 500 of them a
+/// minute wrote 19 MB an hour; here it is about 120 bytes with its share of the line. The line is written before the first of its changes is made and
+/// names each process as a row of its own does, so an undo after a crash finds the same as before. Its first fields are
+/// those of an `Entry`: 0.4.13 and older read it as a report that changes nothing, and know its number as used.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Many {
+    /// the highest number of the rows it stands for
+    pub id: u64,
+    pub ts: u64,
+    pub kind: String,
+    pub feature: String,
+    pid: u32,
+    exe: String,
+    action: Action,
+    pub reason: String,
+    pub before: String,
+    /// What was done to each of `new`; with `cores` it was moved to these too, a row with the next number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act: Option<Action>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cores: Vec<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cores_why: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new: Vec<New>,
+    /// The programs that ended: by name, the numbers of their rows from .. to. The ends are numbered up to `id` in this order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gone: BTreeMap<String, Vec<(u64, u64)>>,
+}
+/// Number, pid, creation time, program; with its own undo values where they are not the line's `before` and none.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum New {
+    Same(u64, u32, u64, String),
+    Own(u64, u32, u64, String, String, String),
+}
+impl New {
+    /// (number, pid, creation time, program)
+    pub fn who(&self) -> (u64, u32, u64, &str) {
+        match self {
+            New::Same(i, p, c, e) | New::Own(i, p, c, e, ..) => (*i, *p, *c, e),
+        }
+    }
+}
+impl Many {
+    fn of(ts: u64, feature: &str, reason: &str) -> Many {
+        Many { id: 0, ts, kind: MANY.into(), feature: feature.into(), pid: 0, exe: String::new(), action: Action::Report, reason: reason.into(), before: String::new(), act: None, cores: vec![], cores_why: String::new(), new: vec![], gone: BTreeMap::new() }
+    }
+    /// The line, when it is one of these (the kind stands near its start).
+    pub fn read(line: &str) -> Option<Many> {
+        let b = line.as_bytes();
+        b[..b.len().min(110)].windows(13).any(|w| w == b"\"kind\":\"many\"").then(|| serde_json::from_str(line).ok()).flatten()
+    }
+    /// The lowest number of the rows it stands for.
+    pub fn first(&self) -> u64 {
+        self.new.first().map(|n| n.who().0).or_else(|| self.ends().next().map(|e| e.0)).unwrap_or(self.id)
+    }
+    /// The changes it stands for, in their order.
+    pub fn lives(&self) -> impl Iterator<Item = Entry> + '_ {
+        self.new.iter().flat_map(move |n| {
+            let (id, pid, created, exe) = n.who();
+            let (before, cores_before) = match n {
+                New::Same(..) => (self.before.as_str(), ""),
+                New::Own(.., b, c) => (b.as_str(), c.as_str()),
+            };
+            let row = move |id, action, reason: &str, before: &str| Entry { id, ts: self.ts, kind: "live".into(), feature: self.feature.clone(), pid, exe: exe.into(), action, reason: reason.into(), before: before.into(), undo_of: None, created };
+            let first = self.act.clone().map(|a| row(id, a, &self.reason, before));
+            first.into_iter().chain((!self.cores.is_empty()).then(|| row(id + 1, Action::CpuSets(self.cores.clone()), &self.cores_why, cores_before)))
+        })
+    }
+    /// The ends it stands for, in their order: (its number, the number of the change, program).
+    pub fn ends(&self) -> impl Iterator<Item = (u64, u64, &str)> {
+        let n: u64 = self.gone.values().flatten().map(|(a, b)| (b + 1).saturating_sub(*a)).sum();
+        let first = (self.id + 1).saturating_sub(n);
+        self.gone.iter().flat_map(|(exe, v)| v.iter().flat_map(move |(a, b)| (*a..=*b).map(move |of| (of, exe.as_str())))).enumerate().map(move |(i, (of, exe))| (first + i as u64, of, exe))
+    }
+}
+/// Why a change of a program that ended is closed.
+pub fn exited(exe: &str) -> String {
+    format!("{exe} exited: nothing left to undo")
+}
+/// The rows of the stored journal lines, oldest first: the one way every reader of whole rows takes them.
+pub fn read_rows<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    // where the changes are that a line of ends may name
+    let mut at: HashMap<u64, usize> = HashMap::new();
+    for l in lines {
+        let l = l.as_ref();
+        if let Some(m) = Many::read(l) {
+            for e in m.lives() {
+                at.insert(e.id, out.len());
+                out.push(e);
+            }
+            for (id, of, exe) in m.ends() {
+                // (the change itself can be on no file any more)
+                let was = at.remove(&of).map(|i| out[i].clone());
+                let was = was.unwrap_or(Entry { id: 0, ts: 0, kind: String::new(), feature: String::new(), pid: 0, exe: exe.into(), action: Action::Report, reason: String::new(), before: String::new(), undo_of: None, created: 0 });
+                out.push(Entry { id, ts: m.ts, kind: "dropped".into(), feature: m.feature.clone(), reason: exited(exe), undo_of: Some(of), ..was });
+            }
+        } else if let Ok(e) = serde_json::from_str::<Entry>(l) {
+            match e.undo_of {
+                Some(of) => {
+                    at.remove(&of);
+                }
+                None if e.kind == "live" => {
+                    at.insert(e.id, out.len());
+                }
+                None => {}
+            }
+            out.push(e);
+        }
+    }
+    out
+}
+
 /// Journal writer: ids, the pending rows for the view, and the durable sink.
 pub struct Journal {
     pending: Vec<Entry>,
     next_id: u64,
     /// The engine's durable journal (fsync per row). None = in-memory only (tests, tools).
     pub sink: Option<Sink>,
+    /// Writes a line of many rows into the same file. None = every row is a line of its own.
+    pub many: Option<ManySink>,
     sink_err: Option<String>,
 }
+pub type ManySink = Box<dyn FnMut(&Many) -> Result<(), String>>;
 
 impl Journal {
     #[allow(clippy::too_many_arguments)]
@@ -78,7 +200,7 @@ pub const REPLAY_WHY: &str = "replay after engine restart";
 
 impl<A: Actuator> Enforcer<A> {
     pub fn new(act: A, next_id: u64) -> Self {
-        Enforcer { act, j: Journal { pending: vec![], next_id: next_id.max(1), sink: None, sink_err: None }, open: vec![], reopened: HashSet::new(), collateral: vec![] }
+        Enforcer { act, j: Journal { pending: vec![], next_id: next_id.max(1), sink: None, many: None, sink_err: None }, open: vec![], reopened: HashSet::new(), collateral: vec![] }
     }
     pub fn set_sink(&mut self, s: Sink) {
         self.j.sink = Some(s);
@@ -137,6 +259,77 @@ impl<A: Actuator> Enforcer<A> {
                 }
             }
         }
+    }
+    /// The value an undo of `a` would put back, read the way `change` reads it, with nothing changed.
+    fn peek(&mut self, t: &Target, a: &Action) -> Option<String> {
+        let mut was = None;
+        let _ = self.act.change(t.pid, Ident { exe: &t.exe, created: t.created }, a, &mut |b: &str| {
+            was = Some(b.to_string());
+            Err("only read".into())
+        });
+        was
+    }
+    /// `action` on many processes for one reason, and `cores` (ids, why) on each it was made on: one stored line, written
+    /// before the first change. An undo value that is given counts, not the one read. What cannot be read, is refused or
+    /// waits for the replay takes the way of a single row, which says why. Returns whose `action` is in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn act_many(&mut self, feature: &str, list: &[(Target, Option<String>)], action: &Action, reason: &str, cores: Option<(&[u32], &str)>, readonly: &[String], now: u64) -> HashSet<u32> {
+        let mut done = HashSet::new();
+        let mut v: Vec<(&Target, String, String)> = Vec::new();
+        for (t, undo_to) in list {
+            let sets = cores.map(|c| Action::CpuSets(c.0.to_vec()));
+            let fine = self.j.many.is_some() && std::iter::once(action).chain(&sets).all(|a| safety::check(a, t, readonly).is_ok() && !self.waits_for_replay(t, a));
+            let was = if fine { self.peek(t, action).and_then(|b| Some((b, sets.as_ref().map_or(Some(String::new()), |s| self.peek(t, s))?))) } else { None };
+            if let Some((b, c)) = was {
+                v.push((t, undo_to.clone().unwrap_or(b), c));
+            } else if self.act_as(Mode::Live, feature, t, action.clone(), reason, readonly, now, undo_to.as_deref()).kind == "live" {
+                done.insert(t.pid);
+                if let (Some(s), Some(c)) = (sets, cores) {
+                    self.act(Mode::Live, feature, t, s, c.1, readonly, now);
+                }
+            }
+        }
+        if v.is_empty() {
+            return done;
+        }
+        let mut m = Many::of(now, feature, reason);
+        // the undo value most of them share stands once
+        let mut n: HashMap<&str, usize> = HashMap::new();
+        v.iter().for_each(|x| *n.entry(&x.1).or_default() += 1);
+        m.before = n.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0))).map_or(String::new(), |x| x.0.to_string());
+        m.act = Some(action.clone());
+        if let Some((ids, why)) = cores.filter(|c| !c.0.is_empty()) {
+            (m.cores, m.cores_why) = (ids.to_vec(), why.into());
+        }
+        let step = 1 + !m.cores.is_empty() as u64;
+        for (i, (t, b, c)) in v.iter().enumerate() {
+            let id = self.j.next_id + i as u64 * step;
+            m.new.push(if *b == m.before && c.is_empty() { New::Same(id, t.pid, t.created, t.exe.clone()) } else { New::Own(id, t.pid, t.created, t.exe.clone(), b.clone(), c.clone()) });
+        }
+        self.j.next_id += v.len() as u64 * step;
+        m.id = self.j.next_id - 1;
+        let written = self.j.many.as_mut().map_or(Err("no journal".into()), |s| s(&m));
+        let rows: Vec<Entry> = m.lives().collect();
+        self.j.pending.extend(rows.iter().cloned());
+        for (r, (t, _, _)) in rows.chunks(step as usize).zip(&v) {
+            // the first that is not made takes the ones after it along: never moved without being slowed
+            let mut no: Option<String> = written.as_ref().err().map(|x| format!("journal write failed, change not applied: {x}"));
+            for e in r {
+                if no.is_none() {
+                    match self.act.change(t.pid, Ident { exe: &t.exe, created: t.created }, &e.action, &mut |_: &str| Ok(())) {
+                        Ok(_) => {
+                            self.open.push(e.clone());
+                            done.insert(t.pid);
+                            continue;
+                        }
+                        Err(x) => no = Some(x.to_string()),
+                    }
+                }
+                let why = format!("{}; {}", e.reason, no.as_deref().unwrap_or(""));
+                self.j.entry(now, "failed", feature, t.pid, &t.exe, e.action.clone(), why, String::new(), Some(e.id), t.created);
+            }
+        }
+        done
     }
     /// Ends a job shell (the memory rule): checked, then journaled as `ended`, then done. Never an open row: there
     /// is nothing to undo.
@@ -292,9 +485,39 @@ impl<A: Actuator> Enforcer<A> {
             .into_iter()
             .partition(|e| e.pid != 0 && !self.reopened.contains(&e.id) && e.created != 0 && created_now(e.pid).is_some_and(|c| c != e.created));
         self.open = keep;
-        gone.into_iter()
-            .map(|e| self.j.entry(now, "dropped", &e.feature, e.pid, &e.exe, e.action.clone(), format!("{} exited: nothing left to undo", e.exe), e.before.clone(), Some(e.id), e.created))
-            .collect()
+        // the many short programs a slowed app starts: their ends are one line together
+        let (many, one): (Vec<Entry>, Vec<Entry>) = gone.into_iter().partition(|e| self.j.many.is_some() && e.feature == crate::pressure::CALM);
+        let mut out: Vec<Entry> = one.into_iter()
+            .map(|e| self.j.entry(now, "dropped", &e.feature, e.pid, &e.exe, e.action.clone(), exited(&e.exe), e.before.clone(), Some(e.id), e.created))
+            .collect();
+        out.extend(self.ended_together(many, now));
+        out
+    }
+    fn ended_together(&mut self, rows: Vec<Entry>, now: u64) -> Vec<Entry> {
+        if rows.is_empty() {
+            return rows;
+        }
+        let mut m = Many::of(now, crate::pressure::CALM, "programs that ended: nothing left to undo");
+        let mut of: HashMap<u64, Entry> = HashMap::new();
+        let mut ids: Vec<(String, u64)> = rows.iter().map(|e| (e.exe.clone(), e.id)).collect();
+        ids.sort();
+        for (exe, id) in ids {
+            let v = m.gone.entry(exe).or_default();
+            match v.last_mut().filter(|l| l.1 + 1 == id) {
+                Some(l) => l.1 = id,
+                None => v.push((id, id)),
+            }
+        }
+        self.j.next_id += rows.len() as u64;
+        m.id = self.j.next_id - 1;
+        rows.into_iter().for_each(|e| drop(of.insert(e.id, e)));
+        // a line that cannot be written leaves the rows open on disk: the next start closes them, the programs are gone
+        if let Some(s) = self.j.many.as_mut() {
+            let _ = s(&m);
+        }
+        let out: Vec<Entry> = m.ends().filter_map(|(id, o, exe)| of.remove(&o).map(|e| Entry { id, ts: now, kind: "dropped".into(), reason: exited(exe), undo_of: Some(o), ..e })).collect();
+        self.j.pending.extend(out.iter().cloned());
+        out
     }
     /// "Felt worse": revert the last change on this pid.
     pub fn undo_last_pid(&mut self, pid: u32, now: u64, why: &str) -> Option<Entry> {
@@ -548,6 +771,58 @@ mod tests {
         assert_eq!(e.open().iter().map(|x| x.id).collect::<Vec<_>>(), vec![s.id, other.id]);
         assert_eq!(e.take_collateral().iter().map(|x| x.id).collect::<Vec<_>>(), vec![h.id]);
         assert!(e.take_collateral().is_empty());
+    }
+
+    /// Many programs in one line: written before the first change; one that is refused, or gone by the time its turn comes,
+    /// is closed on its own; an older version reads the line as one that changes nothing and knows its number as used.
+    #[test]
+    fn many_changes_are_one_line_before_the_first_is_made() {
+        use std::{cell::RefCell, rc::Rc};
+        let log: Rc<RefCell<Vec<String>>> = Default::default();
+        let (a, b) = (log.clone(), log.clone());
+        let mut e = Enforcer::new(FakeActuator { before: Some("0x20,2".into()), ..Default::default() }, 5);
+        e.j.sink = Some(Box::new(move |x: &Entry| Ok(a.borrow_mut().push(serde_json::to_string(x).unwrap()))));
+        e.j.many = Some(Box::new(move |m| Ok(b.borrow_mut().push(serde_json::to_string(m).unwrap()))));
+        let act = Action::Restrain(crate::safety::Restraint::Calm);
+        let cores: Option<(&[u32], &str)> = Some((&[1, 2], "cores"));
+        let list = [(t(100), None), (Target { foreground_tree: true, ..t(101) }, None), (t(102), Some("0x8000,2".to_string()))];
+        let done = e.act_many("calm", &list, &act, "why", cores, &[], 7);
+        assert_eq!(done, HashSet::from([100, 102]), "the one in front is refused");
+        let lines = log.borrow().clone();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("denied"));
+        let old: Entry = serde_json::from_str(&lines[1]).expect("0.4.13 reads it as a row");
+        assert_eq!((old.kind.as_str(), old.id, old.undo_of, &old.action), (MANY, 9, None, &Action::Report));
+        assert_eq!(e.open().iter().map(|r| (r.id, r.pid, r.before.as_str())).collect::<Vec<_>>(), [(6, 100, "0x20,2"), (7, 100, "0x20,2"), (8, 102, "0x8000,2"), (9, 102, "0x20,2")]);
+        assert_eq!(read_rows(&lines), e.drain());
+        // the disk takes nothing: nothing is changed
+        let n = e.act.applied.len();
+        let was = e.j.many.replace(Box::new(|_| Err("disk full".into())));
+        assert!(e.act_many("calm", &[(t(103), None)], &act, "why", cores, &[], 8).is_empty() && e.act.applied.len() == n);
+        assert_eq!(e.drain().iter().filter(|r| r.kind == "failed" && r.reason.contains("disk full")).count(), 2);
+        // a program that ends between the look and its change: its rows are closed, nothing stays open
+        struct Gone(FakeActuator, u32);
+        impl Actuator for Gone {
+            fn change(&mut self, pid: u32, who: Ident, a: &Action, j: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<String, ActError> {
+                self.1 += 1;
+                if self.1 > 2 { Err(ActError::NotSame("gone".into())) } else { self.0.change(pid, who, a, j) }
+            }
+            fn undo(&mut self, pid: u32, who: Ident, a: &Action, b: &str) -> Result<(), ActError> {
+                self.0.undo(pid, who, a, b)
+            }
+            fn end(&mut self, pid: u32, who: Ident, j: &mut dyn FnMut() -> Result<(), String>) -> Result<(), ActError> {
+                self.0.end(pid, who, j)
+            }
+        }
+        e.j.many = was;
+        log.borrow_mut().clear();
+        let mut g = Enforcer::new(Gone(FakeActuator::default(), 0), 50);
+        (g.j.sink, g.j.many) = (e.j.sink.take(), e.j.many.take());
+        assert!(g.act_many("calm", &[(t(104), None)], &act, "why", cores, &[], 9).is_empty() && g.open().is_empty());
+        let mut next = Enforcer::new(FakeActuator::default(), 90);
+        assert!(next.reopen(&read_rows(&*log.borrow())).is_empty(), "nothing to undo after a crash either");
+        // a line cut off by a crash is no row
+        assert!(read_rows([&lines[1][..lines[1].len() - 5]]).is_empty());
     }
 
     #[test]

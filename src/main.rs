@@ -376,7 +376,7 @@ fn status(root: &Path) -> Result<(), String> {
     println!("your jobs: {} job patterns, busy-disk hold {}, memory rule {}, low priority {}, jobs under claude.exe {}, pause file {file}, log {log}", h.roots().len(), on(h.disk), on(h.memory), on(h.low_priority), if h.claude_jobs { "held too" } else { "left out" });
     let (c, warning) = paceline::config::Choices::load_checked(&d, None);
     println!("heavy jobs wait for RAM: {}{}{}", on(c.start_limit), if c.test_minutes(paceline::util::now_secs()) > 0 { format!(", tested in blocks of {} minutes", c.start_test_minutes) } else { String::new() }, warning.map(|w| format!(" (warning: {w})")).unwrap_or_default());
-    let journal: Vec<paceline::shadow::Entry> = store.read_stored("journal").iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let journal = paceline::shadow::read_rows(store.read_stored("journal"));
     let closed: std::collections::HashSet<u64> = journal.iter().filter_map(|e| e.undo_of).collect();
     let open: Vec<_> = journal
         .iter()
@@ -569,7 +569,7 @@ fn rules_list(root: &Path, as_json: bool) -> Result<(), String> {
     // page's read stays small however long the store keeps journals
     let now = paceline::util::now_secs();
     let week = paceline::util::parse_day(&paceline::util::day_string(now)).map(|t| t - 7).unwrap_or(i64::MIN);
-    let journal: Vec<paceline::shadow::Entry> = store.read_stored_since("journal", week).iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let journal = paceline::shadow::read_rows(store.read_stored_since("journal", week));
     let running: Vec<String> = paceline::collectors::live::processes().into_iter().map(|p| p.exe).collect();
     let topo = paceline::collectors::Topology { sets: paceline::collectors::live::cpu_sets() };
     let best = paceline::rules::best_cpu_set(&topo, &paceline::rules::cpu_brand());

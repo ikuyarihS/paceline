@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW,
     IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow};
 
 #[derive(Clone, Debug)]
 pub struct Proc {
@@ -117,10 +117,45 @@ pub fn system_times() -> Option<(u64, u64)> {
     }
 }
 
-pub fn foreground_pid() -> u32 {
-    unsafe {
-        window_app(GetForegroundWindow())
-    }
+/// The app in front, and whether it responds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Front {
+    /// 0: none, or Windows does not say which app is behind its stand-in window
+    pub pid: u32,
+    /// Its window has not answered for 5 s, by Windows' own count.
+    pub stuck: bool,
+}
+/// Class of the stand-in Windows (dwm.exe) shows for a window that does not respond.
+const STAND_IN: &str = "Ghost";
+/// Nothing here sends the window a message, so a stuck one never holds this up.
+pub fn front() -> Front {
+    front_of(unsafe { GetForegroundWindow() })
+}
+fn front_of(w: HWND) -> Front {
+    let hung = |w: HWND| unsafe { IsHungAppWindow(w) != 0 };
+    read_front(&class_of(w), hung(w) || hung(app_window(w)), window_app(w), || window_app(behind(w)))
+}
+/// Of a stand-in the app is the one behind it. Every other window is itself, whatever owns it: the desktop's own windows
+/// (Alt+Tab, Task View, dwm.exe's) respond, so nothing is told of them.
+fn read_front(class: &str, hung: bool, owner: u32, behind: impl FnOnce() -> u32) -> Front {
+    // (an app may call a window of its own Ghost: Windows' stand-ins always count as stuck)
+    if class == STAND_IN && hung { Front { pid: behind(), stuck: true } } else { Front { pid: owner, stuck: hung && owner != 0 } }
+}
+/// The stuck window behind a stand-in; null when Windows does not say (the call is in no header, so it may be missing).
+fn behind(w: HWND) -> HWND {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type Real = unsafe extern "system" fn(HWND) -> HWND;
+    static F: std::sync::OnceLock<Option<Real>> = std::sync::OnceLock::new();
+    let f = F.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "user32.dll".encode_utf16().chain(Some(0)).collect();
+        GetProcAddress(GetModuleHandleW(dll.as_ptr()), c"HungWindowFromGhostWindow".as_ptr() as *const u8).map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Real>(f))
+    });
+    f.map_or(std::ptr::null_mut(), |f| unsafe { f(w) })
+}
+fn class_of(w: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(w, buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
 }
 
 /// The process of the app a window shows. The frame of a Microsoft Store app belongs to ApplicationFrameHost.exe; the app
@@ -132,12 +167,10 @@ fn window_app(w: HWND) -> u32 {
 }
 /// The app's own window in the frame of a Store app; any other window, and a frame that is still empty, is itself.
 fn app_window(w: HWND) -> HWND {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetClassNameW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW;
     let class: Vec<u16> = "Windows.UI.Core.CoreWindow".encode_utf16().chain(Some(0)).collect();
     unsafe {
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(w, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
-        if String::from_utf16_lossy(&buf[..n]) == "ApplicationFrameWindow" {
+        if class_of(w) == "ApplicationFrameWindow" {
             let core = FindWindowExW(w, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
             if !core.is_null() {
                 return core;
@@ -1062,6 +1095,75 @@ mod front_tests {
         assert!(!core.is_null() && !other.is_null());
         assert_eq!((super::app_window(frame), super::app_window(plain)), (core, plain));
         unsafe { (DestroyWindow(frame), DestroyWindow(plain)) };
+    }
+
+    /// Alt+Tab, Task View and dwm.exe's own windows respond: not stuck. A stand-in is the app behind it.
+    #[test]
+    fn only_a_stand_in_or_a_stuck_window_is_told_as_stuck() {
+        let (dwm, app) = (900, 42);
+        let read = |class: &str, hung: bool, owner: u32| {
+            let mut asked = false;
+            let f = super::read_front(class, hung, owner, || { asked = true; app });
+            (f.pid, f.stuck, asked)
+        };
+        assert_eq!(read("Ghost", true, dwm), (app, true, true));
+        for c in ["XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "Dwm", "", "Shell_TrayWnd"] {
+            assert_eq!(read(c, false, dwm), (dwm, false, false), "{c}");
+        }
+        assert_eq!(read("Ghost", false, app), (app, false, false), "an app's own window of that name");
+        assert_eq!(read("Chrome_WidgetWin_1", true, app), (app, true, false), "stuck before the stand-in is there, or with none");
+        assert_eq!(super::front_of(std::ptr::null_mut()), super::Front::default(), "nothing in front");
+    }
+    /// The real thing, with a window of this test's own: off every screen, no button in the taskbar, never active. Its
+    /// thread stops answering; Windows puts its stand-in there, and the look names this process, at once.
+    #[test]
+    fn windows_own_stand_in_names_the_app_behind_it() {
+        use std::time::{Duration, Instant};
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let (go, end) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || unsafe {
+            let c: Vec<u16> = "PacelineTestStuck".encode_utf16().chain(Some(0)).collect();
+            let mut k: WNDCLASSW = std::mem::zeroed();
+            k.lpfnWndProc = Some(window);
+            k.lpszClassName = c.as_ptr();
+            RegisterClassW(&k);
+            let none = std::ptr::null_mut();
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, c.as_ptr(), c.as_ptr(), WS_POPUP | WS_VISIBLE, -31_000, -31_000, 40, 40, none, none, none, std::ptr::null());
+            let mut m: MSG = std::mem::zeroed();
+            let mut pump = || while PeekMessageW(&mut m, none, 0, 0, PM_REMOVE) != 0 { DispatchMessageW(&m); };
+            pump();
+            tx.send(h as usize).unwrap();
+            let _ = end.recv();
+            pump();
+            DestroyWindow(h);
+        });
+        let h = rx.recv().unwrap() as HWND;
+        assert_eq!(super::front_of(h), super::Front { pid: std::process::id(), stuck: false });
+        unsafe extern "system" fn each(h: HWND, l: LPARAM) -> i32 {
+            if super::class_of(h) == super::STAND_IN {
+                (*(l as *mut Vec<usize>)).push(h as usize);
+            }
+            1
+        }
+        let (t0, mut seen, mut slowest) = (Instant::now(), None, Duration::ZERO);
+        while seen.is_none() && t0.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(200));
+            unsafe { PostMessageW(h, WM_APP, 0, 0) };
+            let mut v: Vec<usize> = vec![];
+            unsafe { EnumWindows(Some(each), &mut v as *mut _ as LPARAM) };
+            let at = Instant::now();
+            let own = super::front_of(h);
+            // (another program on this PC may hang too: only the one that stands for this window counts)
+            seen = v.into_iter().map(|w| w as HWND).find(|w| super::behind(*w) == h).map(|w| (super::front_of(w), super::window_app(w), own));
+            slowest = slowest.max(at.elapsed());
+        }
+        go.send(()).unwrap();
+        t.join().unwrap();
+        let Some((stand_in, owner, own)) = seen else { return eprintln!("not measured: this Windows shows no stand-in window") };
+        let me = super::Front { pid: std::process::id(), stuck: true };
+        assert_eq!((stand_in, own), (me, me));
+        assert!(super::snapshot().iter().any(|s| s.pid == owner && s.exe.eq_ignore_ascii_case("dwm.exe")), "the stand-in is dwm.exe's");
+        assert!(slowest < Duration::from_secs(1), "a look waits for nobody: {slowest:?}");
     }
 }
 

@@ -173,7 +173,9 @@ pub fn system_dark() -> bool {
 impl App {
     pub fn new(headless: bool, dark: bool, w: f32) -> App {
         let g = Gfx::new().expect("Windows' drawing (Direct2D) did not start");
-        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: WIN_H, scroll: 0.0, height: 0.0, page: 0, d: Data::default(), l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, explorer: if headless { || Err("no window, no restart".into()) } else { || paceline::explorer::restart(&root(), "button") }, back: None }
+        // a window opens before its reader has read the files (data.rs)
+        let ov = std::sync::Arc::new(history::Overview { unread: !headless, ..Default::default() });
+        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: WIN_H, scroll: 0.0, height: 0.0, page: 0, d: Data { ov, ..Default::default() }, l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, explorer: if headless { || Err("no window, no restart".into()) } else { || paceline::explorer::restart(&root(), "button") }, back: None }
     }
     /// The width of a card's content on this page.
     pub fn inner(&self) -> f32 {

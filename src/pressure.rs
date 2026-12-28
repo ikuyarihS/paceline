@@ -563,7 +563,23 @@ pub struct Episode {
     pub late_before: Option<f64>,
     pub late_after: Option<f64>,
     pub front: String,
+    /// Programs (processes) that ran slowed at any time of it.
+    pub slowed: u32,
+    /// The engine ended before it was over: it ended with it, or crashed (then `end` is the last time it was seen).
+    pub cut: bool,
+    /// Taken up again after a restart of the engine, and when the engine before was last seen in it.
+    #[serde(skip)]
+    resumed: bool,
+    #[serde(skip)]
+    end_before: u64,
 }
+/// While it runs, an overload is written down this often, seconds: a crash loses no more of it.
+const KEEP_SECS: u64 = 60;
+/// An engine that starts within this many seconds of the last one's end goes on with the overload that one was in: it is
+/// one overload, not two (the last mark is up to KEEP_SECS old, and the launcher waits before it starts an engine again).
+const RESUME_SECS: u64 = 180;
+/// ... and only when it chokes again within this many seconds of its own start: later it is a new one.
+const RESUME_START_SECS: u64 = 60;
 
 /// Episode::kinds of the times a game ran and background apps were slowed for it: nothing choked.
 const GAME: &str = "game";
@@ -577,6 +593,39 @@ impl Episode {
     /// The kind it is stored as: 0.4.1 and older would count a game among the chokes.
     pub fn store(&self) -> &'static str {
         if self.game() { "covers" } else { "chokes" }
+    }
+    /// Its line in the store. One that still runs has no end there, only when it was last seen: a version up to 0.4.13
+    /// leaves such a line out, and `read` takes the last line of each.
+    pub fn line(&self, runs: bool) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).unwrap_or_default();
+        if runs {
+            (v["end"], v["seen"]) = (serde_json::Value::Null, self.end.into());
+        }
+        v
+    }
+    /// The stored ones, each once, however many lines were written while it ran.
+    pub fn read<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Vec<Episode> {
+        let mut out: Vec<Episode> = Vec::new();
+        let mut at: HashMap<(u64, bool), usize> = HashMap::new();
+        for l in lines {
+            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(l.as_ref()) else { continue };
+            if v["end"].is_null() && v["seen"].is_u64() {
+                (v["end"], v["cut"]) = (v["seen"].take(), true.into());
+            }
+            let Ok(e) = serde_json::from_value::<Episode>(v) else { continue };
+            match at.get(&e.key()) {
+                Some(i) => out[*i] = e,
+                None => {
+                    at.insert(e.key(), out.len());
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+    /// What makes it the same one: when it began, and whether it is a game's.
+    pub fn key(&self) -> (u64, bool) {
+        (self.ts, self.game())
     }
     fn names(&self) -> impl Iterator<Item = &str> {
         self.calmed.iter().map(|x| app_name(x))
@@ -628,6 +677,16 @@ pub struct Choke {
     waiting: usize,
     /// slowed by an engine that crashed, with no row of their own (left_slowed)
     pub orphans: Vec<(u32, u64)>,
+    /// what the last engine was in when it ended, a moment ago (`resume`)
+    cut: Vec<Episode>,
+    cut_until: u64,
+    /// when each that runs was last written down, by Episode::game
+    noted: [Option<(u64, u64, usize)>; 2],
+    /// slowed at this look: (pid, creation time); and those counted for the overload, while they run
+    made: Vec<(u32, u64)>,
+    counted: HashSet<(u32, u64)>,
+    /// programs that run slowed now, and how many names they have
+    pub held: (usize, usize),
 }
 /// After an undo, programs that started in that very moment are looked for this long.
 const LATE_CHILD_MS: u64 = 10_000;
@@ -664,23 +723,18 @@ fn inherited_0_4_0(p: (u32, u32, u32)) -> bool {
 fn may(t: &Target) -> bool {
     t.refused.is_none() && t.writable && !t.service
 }
-/// Low CPU priority, memory priority a step lower, and off the kept cores; never the disk priority. False: refused.
-fn calm_one<A: Actuator>(enf: &mut Enforcer<A>, h: &Hands, pid: u32, reason: &str, undo_to: Option<&str>) -> bool {
-    // the single-process calming of the same program goes first: one change per setting
-    if enf.open().iter().any(|e| e.pid == pid && e.feature == "restraint") {
-        enf.undo_where(h.now, "calmed together with its app instead", |e| e.pid == pid && e.feature == "restraint");
+/// Low CPU priority, memory priority a step lower, and off the kept cores; never the disk priority: each process with the
+/// undo value that is known better than what is read on it. Returns the ones it was done to; the others were refused.
+fn calm<A: Actuator>(enf: &mut Enforcer<A>, h: &Hands, pids: Vec<(u32, Option<String>)>, reason: &str) -> HashSet<u32> {
+    let mut v = Vec::new();
+    for (pid, undo_to) in pids {
+        // the single-process calming of the same program goes first: one change per setting
+        if enf.open().iter().any(|e| e.pid == pid && e.feature == "restraint") {
+            enf.undo_where(h.now, "calmed together with its app instead", |e| e.pid == pid && e.feature == "restraint");
+        }
+        v.extend(Some((h.target)(pid)).filter(may).map(|t| (t, undo_to)));
     }
-    let t = (h.target)(pid);
-    if !may(&t) {
-        return false;
-    }
-    if enf.act_as(Mode::Live, CALM, &t, Action::Restrain(Restraint::Calm), reason, h.readonly, h.now, undo_to).kind != "live" {
-        return false;
-    }
-    if let Some(ids) = h.steer {
-        enf.act(Mode::Live, CALM, &t, Action::CpuSets(ids.to_vec()), "off the cores kept for the app in front", h.readonly, h.now);
-    }
-    true
+    enf.act_many(CALM, &v, &Action::Restrain(Restraint::Calm), reason, h.steer.map(|s| (s, "off the cores kept for the app in front")), h.readonly, h.now)
 }
 
 impl Choke {
@@ -746,6 +800,7 @@ impl Choke {
                 let a = &apps[i];
                 let mut any = false;
                 let had = known.contains(app_name(&a.who())) || a.pids.iter().filter_map(|p| by.get(p)).any(|p| have.contains(&(p.pid, p.created)));
+                let mut take: Vec<&&P> = Vec::new();
                 for p in a.pids.iter().filter_map(|p| by.get(p)) {
                     let key = (p.pid, p.created);
                     if have.contains(&key) {
@@ -757,11 +812,16 @@ impl Choke {
                         continue;
                     }
                     n += 1;
-                    let reason = format!("{why}: {}, {}", a.who(), a.what(&kinds));
-                    if calm_one(enf, h, p.pid, &reason, None) {
+                    take.push(p);
+                }
+                let done_to = if take.is_empty() { HashSet::new() } else { calm(enf, h, take.iter().map(|p| (p.pid, None)).collect(), &format!("{why}: {}, {}", a.who(), a.what(&kinds))) };
+                for p in take {
+                    let key = (p.pid, p.created);
+                    if done_to.contains(&p.pid) {
                         self.since.get_or_insert(h.now);
                         self.let_go_ms = None;
                         have.insert(key);
+                        self.made.push(key);
                         any = true;
                         fresh |= !had;
                     } else {
@@ -776,7 +836,7 @@ impl Choke {
             }
             if kinds.is_empty() {
                 if !done.is_empty() {
-                    let e = self.game_ep.get_or_insert_with(|| Episode { ts: h.now, kinds: vec![GAME.into()], words: why, ..Default::default() });
+                    let e = self.game_ep.get_or_insert_with(|| resume(&mut self.cut, true, h.now, self.cut_until).unwrap_or(Episode { ts: h.now, kinds: vec![GAME.into()], words: why, ..Default::default() }));
                     e.end = h.now;
                     e.slowed(&done, fresh);
                 }
@@ -810,6 +870,47 @@ impl Choke {
         }
         self.pauses(enf, c, &kinds, &by);
         self.feel(c, choked);
+        self.count(enf, h.now, &by);
+    }
+    /// How many programs run slowed now, and how many did since the overload began: each once, however often it was let go
+    /// and slowed again.
+    fn count<A: Actuator>(&mut self, enf: &Enforcer<A>, now: u64, by: &HashMap<u32, &P>) {
+        // (the row of a program that ended is closed up to a minute later)
+        let held: HashMap<(u32, u64), &str> = rows(enf, CALM).filter(|e| by.get(&e.pid).is_some_and(|p| p.created == e.created)).map(|e| ((e.pid, e.created), e.exe.as_str())).collect();
+        self.held = (held.len(), held.values().collect::<HashSet<_>>().len());
+        let mut made = std::mem::take(&mut self.made);
+        let Some(e) = &mut self.now_ep else { return self.counted.clear() };
+        if e.ts == now || e.resumed && self.counted.is_empty() {
+            // what ran slowed already when it began (a game) is part of it
+            made.extend(held.keys());
+        }
+        // an engine before this one counted what ran until it was last seen
+        let from = if e.resumed { e.end_before } else { 0 };
+        let new = made.into_iter().filter(|k| self.counted.insert(*k) && (from == 0 || crate::safety::filetime_secs(k.1) > from)).count();
+        e.slowed += new as u32;
+        self.counted.retain(|(p, c)| by.get(p).is_some_and(|x| x.created == *c));
+    }
+    /// What the last engine was in when it ended: this one goes on with it when the PC chokes again at once.
+    pub fn go_on(&mut self, stored: &[Episode], now: u64) {
+        self.cut_until = now + RESUME_START_SECS;
+        self.cut = stored.iter().filter(|e| e.cut && now.abs_diff(e.end) <= RESUME_SECS).cloned().collect();
+    }
+    /// The lines to store now: (kind, line). One that runs is written when it begins, when one more thing is full, and once
+    /// a minute, so that it is on record while it lasts and after a crash.
+    pub fn notes(&mut self, now: u64) -> Vec<(&'static str, serde_json::Value)> {
+        let mut v: Vec<_> = self.ended.iter().map(|e| (e.store(), e.line(false))).collect();
+        for (i, e) in [&self.now_ep, &self.game_ep].into_iter().enumerate() {
+            let was = &mut self.noted[i];
+            let Some(e) = e else {
+                *was = None;
+                continue;
+            };
+            if was.is_none_or(|(ts, at, kinds)| ts != e.ts || kinds != e.kinds.len() || now.abs_diff(at) >= KEEP_SECS) {
+                *was = Some((e.ts, now, e.kinds.len()));
+                v.push((e.store(), e.line(true)));
+            }
+        }
+        v
     }
 
     /// Sorts the turns measured since the last look; all of them lie before what this look did. `choked`: before this look.
@@ -833,7 +934,7 @@ impl Choke {
             let n = self.after.len();
             self.after.drain(..n.saturating_sub(MAX_TURNS));
         }
-        if self.before.len() >= 10 {
+        if self.before.len() >= 10 && !(e.resumed && e.late_before.is_some()) {
             e.late_before = crate::feel::late_of(&mut self.before.clone());
         }
     }
@@ -872,7 +973,7 @@ impl Choke {
             .filter(|p| !have.contains(&(p.pid, p.created)) && !self.own_pace.contains(&(p.pid, p.created)))
             .collect();
         young.sort_by_key(|p| p.created);
-        let mut n = 0;
+        let mut take: Vec<(u32, Option<String>)> = Vec::new();
         self.waiting = 0;
         for p in young {
             // it takes its parent's priority when it starts, never later: one look is enough
@@ -885,9 +986,14 @@ impl Choke {
                 continue;
             }
             let to = before.get(&p.ppid).filter(|b| b.0 <= p.created).map(|b| b.1.clone()).unwrap_or_else(|| crate::actuate::encode_restraint_before(0x20, 2));
-            n += calm_one(enf, h, p.pid, "started by an app that runs slowed now", Some(&to)) as usize;
+            take.push((p.pid, Some(to)));
         }
-        n
+        if take.is_empty() {
+            return 0;
+        }
+        let done = calm(enf, h, take, "started by an app that runs slowed now");
+        self.made.extend(done.iter().filter_map(|p| by.get(p)).map(|p| (p.pid, p.created)));
+        done.len()
     }
 
     /// Programs a crashed engine left slowed: what they had before is not known, so they go back to normal. One that
@@ -904,7 +1010,7 @@ impl Choke {
                 return false;
             }
             let steer = Hands { steer: None, ..*h };
-            if !may(&(h.target)(*pid)) || !calm_one(enf, &steer, *pid, "left slowed by a Paceline that ended without its stop", Some(&normal)) {
+            if calm(enf, &steer, vec![(*pid, Some(normal.clone()))], "left slowed by a Paceline that ended without its stop").is_empty() {
                 return true;
             }
             enf.undo_where(h.now, crate::shadow::REPLAY_WHY, |e| e.pid == *pid && e.feature == CALM);
@@ -1005,7 +1111,7 @@ impl Choke {
         if acted && self.acted_ms.is_none() {
             self.acted_ms = Some(c.ms);
         }
-        let e = self.now_ep.get_or_insert_with(|| Episode { ts: c.h.now, words: words.clone(), ..Default::default() });
+        let e = self.now_ep.get_or_insert_with(|| resume(&mut self.cut, false, c.h.now, self.cut_until).unwrap_or(Episode { ts: c.h.now, words: words.clone(), ..Default::default() }));
         for k in kinds.iter().map(|k| k.word().to_ascii_lowercase()) {
             if !e.kinds.contains(&k) {
                 e.kinds.push(k);
@@ -1047,7 +1153,8 @@ impl Choke {
             if e.already {
                 (e.late_before, self.after) = (None, vec![]);
             }
-            e.late_after = if self.after.len() < 10 { None } else { crate::feel::late_of(&mut self.after) };
+            // (after a restart: what was measured before it)
+            e.late_after = if self.after.len() < 10 { e.late_after.filter(|_| e.resumed) } else { crate::feel::late_of(&mut self.after) };
             self.ended.push(e);
         }
         self.acted_ms = None;
@@ -1055,12 +1162,25 @@ impl Choke {
         self.before.clear();
         self.after.clear();
     }
-    /// The engine stops: a choke that runs is stored as it is.
+    /// The engine stops: a choke that runs is stored as it is, and the next engine may go on with it (`go_on`).
     pub fn finish(&mut self, now: u64) -> Vec<Episode> {
+        [&mut self.now_ep, &mut self.game_ep].into_iter().flatten().for_each(|e| e.cut = true);
         self.end_episode(now);
         self.end_game(now);
         std::mem::take(&mut self.ended)
     }
+}
+
+/// The overload (or the game) of the last engine that this one is still in.
+fn resume(cut: &mut Vec<Episode>, game: bool, now: u64, until: u64) -> Option<Episode> {
+    let i = cut.iter().rposition(|e| e.game() == game && now <= until)?;
+    let e = cut.remove(i);
+    Some(Episode { cut: false, resumed: true, end_before: e.end, fresh: !e.already && !e.calmed.is_empty(), ..e })
+}
+/// The episodes that ended and the ones that run, each once.
+pub fn whole<'e>(past: &'e [Episode], runs: impl IntoIterator<Item = &'e Episode>) -> Vec<Episode> {
+    let runs: Vec<&Episode> = runs.into_iter().collect();
+    past.iter().filter(|e| !runs.iter().any(|r| r.key() == e.key())).chain(runs.iter().copied()).cloned().collect()
 }
 
 /// After a crash: what a calmed program started just before it, and has no row, is put back too.
@@ -1099,14 +1219,17 @@ pub fn background_cores(topo: &crate::collectors::Topology, reserve: u32) -> Opt
 
 /// The first page's answer (O.5): how often, what was done, and the delay before and after.
 pub fn today(eps: &[Episode], local_day: &str) -> serde_json::Value {
-    let (games, v): (Vec<&Episode>, Vec<&Episode>) = eps.iter().filter(|e| crate::util::local_day_string(e.ts) == local_day).partition(|e| e.game());
+    // one that began yesterday and went on past midnight is one of today too, with today's part of its time
+    let of_today = |t: u64| crate::util::local_day_string(t) == local_day;
+    let (games, v): (Vec<&Episode>, Vec<&Episode>) = eps.iter().filter(|e| of_today(e.ts) || of_today(e.end)).partition(|e| e.game());
+    let midnight = |t: u64| t - (t as i64 + crate::util::local_offset_secs(t)).rem_euclid(86_400) as u64;
     let acted: Vec<&&Episode> = v.iter().filter(|e| !e.calmed.is_empty() && (!e.already || e.paused > 0)).collect();
     // apps slowed for a game already, and our own jobs paused on top
     let held = acted.iter().filter(|e| e.already).count();
     let nothing = v.iter().filter(|e| e.calmed.is_empty()).count();
     let pair: Vec<(f64, f64)> = acted.iter().filter_map(|e| Some((e.late_before?, e.late_after?))).collect();
     let med = |f: fn(&(f64, f64)) -> f64| crate::util::median(&pair.iter().map(f).collect::<Vec<_>>()).map(f64::round);
-    let secs = |all: bool| v.iter().filter(|e| all || !e.calmed.is_empty()).map(|e| e.end.saturating_sub(e.ts)).sum::<u64>();
+    let secs = |all: bool| v.iter().filter(|e| all || !e.calmed.is_empty()).map(|e| e.end.saturating_sub(if of_today(e.ts) { e.ts } else { midnight(e.end) })).sum::<u64>();
     serde_json::json!({"times": v.len(), "secs": secs(true), "slowed_secs": secs(false), "acted": acted.len(), "nothing": nothing, "held": held, "already": v.len() - acted.len() - nothing, "games": games.iter().filter(|e| !e.already).count(),
         "paused": v.iter().filter(|e| e.paused > 0).count(), "measured": pair.len(), "late_before": med(|p| p.0), "late_after": med(|p| p.1)})
 }
@@ -1686,6 +1809,140 @@ mod tests {
             assert!(left_slowed(&boot, &journal, &mark).is_empty(), "{old:?} after a restart of the PC");
         }
         assert!(left_slowed(&procs, &[], &prio).is_empty(), "nothing was slowed: nothing is touched");
+    }
+
+    /// The lines an engine would have stored, as it stores them.
+    type Lines = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+    fn journaled(pc: &mut Pc) -> Lines {
+        let l: Lines = Default::default();
+        let (a, b) = (l.clone(), l.clone());
+        pc.e.j.sink = Some(Box::new(move |e| Ok(a.borrow_mut().push(serde_json::to_string(e).unwrap()))));
+        pc.e.j.many = Some(Box::new(move |m| Ok(b.borrow_mut().push(serde_json::to_string(m).unwrap()))));
+        l
+    }
+    fn keep(pc: &mut Pc, to: &mut Vec<String>) {
+        to.extend(pc.c.notes(T0 + pc.ms / 1000).into_iter().map(|x| x.1.to_string()));
+        pc.c.ended.clear();
+    }
+    /// The laptop of 28 December: it choked for hours. It is on record from its first moment, as one, and a version from
+    /// before this one leaves the lines of a running one out instead of counting each.
+    #[test]
+    fn an_overload_that_lasts_for_hours_is_one_record_while_it_runs() {
+        let procs = evening(92.0, false);
+        let (mut pc, mut store) = (Pc::new(), Vec::new());
+        let look = |pc: &mut Pc, secs: u64, cpu: f64, store: &mut Vec<String>| for _ in 0..secs / 5 {
+            pc.look(5_000, &calm_reading(cpu), &procs);
+            keep(pc, store);
+        };
+        look(&mut pc, 20, 100.0, &mut store);
+        let began = Episode::read(&store);
+        assert!(began.len() == 1 && !began[0].calmed.is_empty(), "on record within seconds: {store:?}");
+        look(&mut pc, 3 * 3_600, 100.0, &mut store);
+        let runs = Episode::read(&store);
+        let now = T0 + pc.ms / 1000;
+        assert_eq!((runs.len(), runs[0].ts), (1, began[0].ts));
+        assert!(runs[0].cut && now - runs[0].end <= 60, "after a crash now: known up to the last minute");
+        assert!((150..200).contains(&store.len()), "a line a minute: {}", store.len());
+        assert!(store.iter().all(|l| serde_json::from_str::<Episode>(l).is_err()), "no end yet: 0.4.13 reads none of these");
+        let t = today(&whole(&runs, pc.c.now_ep.iter()), &crate::util::local_day_string(now));
+        assert_eq!((&t["times"], &t["acted"]), (&1.into(), &1.into()));
+        // it ends: the one record has its end
+        look(&mut pc, 120, 10.0, &mut store);
+        let all = Episode::read(&store);
+        assert!(all.len() == 1 && !all[0].cut && all[0].end > runs[0].end && pc.c.now_ep.is_none());
+        assert_eq!(store.iter().filter(|l| serde_json::from_str::<Episode>(l).is_ok()).count(), 1);
+        // it came again after that: two
+        look(&mut pc, 600, 10.0, &mut store);
+        look(&mut pc, 60, 100.0, &mut store);
+        assert_eq!(Episode::read(&store).len(), 2);
+    }
+    /// The engine ends in the middle, by a crash or a stop: the next one goes on with the same overload. After a longer
+    /// time, or when nothing chokes any more, it stays what it was.
+    #[test]
+    fn a_restart_in_the_middle_counts_one_overload() {
+        let procs = evening(92.0, false);
+        let run = |stop: bool, away: u64, fine: u64, full: bool| {
+            let (mut pc, mut store) = (Pc::new(), Vec::new());
+            for _ in 0..300 {
+                pc.look(1_000, &calm_reading(100.0), &procs);
+                keep(&mut pc, &mut store);
+            }
+            let slowed = pc.c.now_ep.as_ref().unwrap().slowed;
+            assert_eq!(slowed as usize, pc.slowed().len());
+            if stop {
+                store.extend(pc.c.finish(T0 + pc.ms / 1000).iter().map(|e| serde_json::to_string(e).unwrap()));
+            }
+            let mut next = Pc::new();
+            next.ms = pc.ms + away * 1000;
+            let stored = Episode::read(&store);
+            next.c.go_on(&stored, T0 + next.ms / 1000);
+            next.run(fine, &calm_reading(10.0), &procs);
+            for _ in 0..30 {
+                next.look(1_000, &calm_reading(if full { 100.0 } else { 10.0 }), &procs);
+                keep(&mut next, &mut store);
+            }
+            let all = whole(&Episode::read(&store), next.c.now_ep.iter());
+            (all.len(), all.last().unwrap().cut, all.last().unwrap().slowed == slowed)
+        };
+        for stop in [false, true] {
+            assert_eq!(run(stop, 15, 5, true), (1, false, true), "the same one, and the same programs are not counted twice");
+            assert_eq!(run(stop, 900, 5, true), (2, false, true));
+            assert_eq!(run(stop, 15, 70, true), (2, false, true), "over a minute of room in between: a new one");
+            assert_eq!(run(stop, 15, 5, false), (1, true, true));
+        }
+    }
+    #[test]
+    fn an_overload_over_midnight_is_one_of_both_days() {
+        let midnight = (T0 as i64 / 86_400 * 86_400 - crate::util::local_offset_secs(T0)) as u64;
+        let e = Episode { ts: midnight - 3_600, end: midnight + 1_800, calmed: vec!["x.exe".into()], ..Default::default() };
+        let t = today(std::slice::from_ref(&e), &crate::util::local_day_string(midnight + 10));
+        assert_eq!((&t["times"], &t["acted"], &t["secs"]), (&1.into(), &1.into(), &1_800.into()), "not 0 while it runs since yesterday");
+        assert_eq!(today(&[Episode { end: midnight - 10, ..e }], &crate::util::local_day_string(midnight + 10))["times"], 0);
+    }
+    /// 500 short programs a minute, as web tests start them, and the engine dies in the middle: the log is a fraction of
+    /// what it was, its rows are the same ones, and every program that still runs gets its own values back.
+    #[test]
+    fn five_hundred_short_programs_a_minute_cost_little_and_all_are_put_back() {
+        let mut pc = Pc::new();
+        pc.steer = Some(vec![256, 257, 258, 259, 260, 261, 262, 263]);
+        let log = journaled(&mut pc);
+        let base = evening(92.0, false);
+        let (mut short, mut pid, mut started): (Vec<P>, u32, u32) = (vec![], 20_000, 0);
+        let mut rows = Vec::new();
+        for i in 0..300u64 {
+            // every 2 s 17 new ones; each lives for 6 s
+            short.retain(|p| p.pid + 51 > pid);
+            for k in 0..17 {
+                (pid, started) = (pid + 1, started + 1);
+                pc.prio.insert(pid, (0x4000, 2, CALM_MEMORY));
+                short.push(P { created: (T0 + pc.ms / 1000 + 2 + 11_644_473_600) * 10_000_000 + k, ..p(pid, 4000, ["node.exe", "conhost.exe", "git.exe"][k as usize % 3]) });
+            }
+            let now: Vec<P> = base.iter().chain(&short).cloned().collect();
+            pc.look(2_000, &calm_reading(100.0), &now);
+            if i % 30 == 29 {
+                let alive: HashMap<u32, u64> = now.iter().map(|p| (p.pid, p.created)).collect();
+                pc.e.close_exited(T0 + pc.ms / 1000, |p| Some(alive.get(&p).copied().unwrap_or(0)));
+            }
+            rows.extend(pc.e.drain());
+        }
+        let ep = pc.c.now_ep.clone().unwrap();
+        // the first two looks were before it choked: what they started has ended
+        assert!(ep.slowed >= started - 34 && ep.slowed as usize <= started as usize + base.len(), "{} of {started}", ep.slowed);
+        assert_eq!(pc.c.held.0, pc.slowed().len());
+        // the same rows, in a fraction of the room
+        let lines = log.borrow().clone();
+        assert_eq!(crate::shadow::read_rows(&lines), rows);
+        let (was, is): (usize, usize) = (rows.iter().map(|e| serde_json::to_string(e).unwrap().len() + 1).sum(), lines.iter().map(|l| l.len() + 1).sum());
+        println!("{started} programs: {was} bytes as a line for each row, {is} now ({} bytes a program)", is / started as usize);
+        assert!(rows.len() > started as usize * 3 && is * 6 < was, "{is} of {was} bytes");
+        // it is killed here: the next engine reads the file, and puts back what is still in place, with its own value
+        let open: Vec<Entry> = pc.e.open().to_vec();
+        let mut next = Pc::new();
+        next.e.replay(&crate::shadow::read_rows(&lines), T0);
+        let sorted = |mut v: Vec<(u32, String, String)>| { v.sort(); v };
+        let want = sorted(open.iter().map(|e| (e.pid, format!("{:?}", e.action), e.before.clone())).collect());
+        assert_eq!(sorted(next.e.act.undone.iter().map(|u| (u.0, format!("{:?}", u.1), u.2.clone())).collect()), want);
+        assert!(open.iter().any(|e| e.pid >= 20_000 && e.before == "0x20,2") && next.e.open().is_empty());
     }
 
     #[test]

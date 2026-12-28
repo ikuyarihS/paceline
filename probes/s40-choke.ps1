@@ -73,7 +73,20 @@ function Get-Prio([int]$p) {
 function Test-Paused([int]$p) { $q = Get-Process -Id $p -ErrorAction SilentlyContinue; if (-not $q) { return $false }; @($q.Threads | Where-Object { -not ($_.ThreadState -eq 'Wait' -and $_.WaitReason -eq 'Suspended') }).Count -eq 0 }
 function Wait-For([scriptblock]$c, [double]$sec) { $t = [Diagnostics.Stopwatch]::StartNew(); while ($t.Elapsed.TotalSeconds -lt $sec) { if (& $c) { return $true }; Start-Sleep -Milliseconds 200 }; [bool](& $c) }
 function Get-State { try { (Invoke-RestMethod "http://127.0.0.1:$Port/api/status" -TimeoutSec 2).status } catch { $null } }
-function Read-Journal { @(Get-ChildItem "$R\data\store" -Filter 'journal-*.jsonl' -ErrorAction SilentlyContinue | Get-Content | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json }) }
+# one object a row: a line of kind "many" stands for many (src/shadow.rs, Many)
+function Read-Journal {
+  @(Get-ChildItem "$R\data\store" -Filter 'journal-*.jsonl' -ErrorAction SilentlyContinue | Get-Content | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json } | ForEach-Object {
+    if ($_.kind -ne 'many') { return $_ }
+    $m = $_
+    foreach ($n in $m.new) {
+      $own = @($n).Count -gt 4
+      [pscustomobject]@{ id = $n[0]; ts = $m.ts; kind = 'live'; feature = $m.feature; pid = $n[1]; exe = $n[3]; action = $m.act; reason = $m.reason; before = $(if ($own) { $n[4] } else { $m.before }) }
+      if ($m.cores) { [pscustomobject]@{ id = $n[0] + 1; ts = $m.ts; kind = 'live'; feature = $m.feature; pid = $n[1]; exe = $n[3]; action = $m.cores; reason = $m.cores_why; before = $(if ($own) { $n[5] } else { '' }) } }
+    }
+    if ($m.gone) { foreach ($g in $m.gone.PSObject.Properties) { foreach ($r in $g.Value) { foreach ($i in $r[0]..$r[1]) { [pscustomobject]@{ ts = $m.ts; kind = 'dropped'; feature = $m.feature; exe = $g.Name; undo_of = $i } } } } }
+  })
+}
+function Read-Chokes { @(Get-Content "$R\data\store\chokes-*.jsonl" -ErrorAction SilentlyContinue | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json }) }
 function Set-Readings([string]$json) { [IO.File]::WriteAllText("$R\state\r.tmp", '{"only":"' + $x + '",' + $json + '}'); Move-Item -Force "$R\state\r.tmp" "$R\state\probe-readings.json" }
 $fine = '"cpu":9,"disk_ms":0.4,"queue":0,"free_mb":900,"pageins":20,"late":2'
 $stuck = '"cpu":9,"disk_ms":180,"queue":109,"per_sec":600,"free_mb":3900,"pageins":2400,"late":80'
@@ -113,6 +126,7 @@ try {
   Test-Row ($row.reason -match "109 requests waiting.*${x}app\.exe \(2 processes\).*MB/s disk") "disk: why: $($row.reason)"
   [void](Wait-For { (Get-State).choke.now } 4); $c = (Get-State).choke
   Test-Row (@($c.active) -contains 'disk' -and @($c.now.calmed).Count -ge 1 -and $c.now.nothing -eq '') "disk: status says '$($c.now.words)', slowed $(@($c.now.calmed) -join ' | ')"
+  Test-Row (Wait-For { $r = @(Read-Chokes); $r.Count -ge 1 -and $null -eq $r[-1].end -and $r[-1].seen -ge $r[-1].ts } 4) 'disk: on record while it still runs, with no end yet'
   # child
   Set-Content "$N\spawn-0" ''
   [void](Wait-For { Get-Child1 $app "${x}kid.exe" } 5); $kid = Get-Child1 $app "${x}kid.exe"
@@ -124,6 +138,8 @@ try {
   Set-Readings $fine
   $e = Start-Engine
   $back = { @($app, $part, $kid, $late, $job | Where-Object { (Get-Prio $_) -ne $was }).Count -eq 0 }
+  $cut = @((Get-State).choke.past)[0]
+  Test-Row ($cut.cut -eq $true -and $cut.ts -eq $c.now.ts) 'kill: the overload it was in is known after the restart, as one that was cut off'
   Test-Row (Wait-For $back 75) "kill: after the restart $(Get-Prio $app), $(Get-Prio $part), $(Get-Prio $kid), started with no engine there ($lp): $(Get-Prio $late)"
   # pause
   Set-Readings $stuck
@@ -161,7 +177,7 @@ try {
   Test-Row ((Wait-For { $e.HasExited } 75) -and (& $back)) "stop: $mid before, $(Get-Prio $app) after, the engine gone"
   $rows = Read-Journal; $closed = @($rows | Where-Object undo_of | ForEach-Object undo_of)
   Test-Row (@($rows | Where-Object { $_.kind -eq 'live' -and $closed -notcontains $_.id }).Count -eq 0) "stop: no change left open among $($rows.Count) journal rows"
-  $ep = @(Get-Content "$R\data\store\chokes-*.jsonl" | ForEach-Object { $_ | ConvertFrom-Json })
+  $ep = Read-Chokes
   Test-Row ($ep.Count -ge 2 -and $ep[-1].late_before -eq 80) "stop: $($ep.Count) times it choked are stored, with the delay before ($($ep[-1].late_before) ms)"
 } finally {
   foreach ($p in $mine) { try { Stop-Process -Id $p -Force -ErrorAction Stop } catch {} }

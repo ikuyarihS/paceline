@@ -5,6 +5,8 @@
 use super::fmt::*;
 use super::history::files;
 use super::App;
+use paceline::shadow::Many as Batch;
+use paceline::stuck::Stuck;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
@@ -97,8 +99,13 @@ pub struct What {
     pub by_handle: bool,
 }
 impl What {
+    /// Seen, not done: an app in front that did not respond.
+    pub fn seen(&self) -> bool {
+        &*self.kind == SEEN
+    }
     pub fn app(&self) -> &str {
         match &*self.exe {
+            "" if self.seen() => "An app Windows did not name",
             "system" => "Whole PC",
             "" => "-",
             x => x,
@@ -117,6 +124,7 @@ impl What {
             "dropped" => format!("Ended, was {d}"),
             "unrestorable" => format!("Could not put back, was {d}"),
             "reported" => "Reported, nothing changed".into(),
+            SEEN => "Did not respond, only seen".into(),
             "ended" => "Ended the program".into(),
             _ => cap(d),
         }
@@ -128,6 +136,7 @@ pub fn part_of(feature: &str) -> String {
         "memory" => "Memory".into(),
         "recording" => "Recording goes first".into(),
         "explorer" => "Restart Explorer".into(),
+        "stuck" => "App in front".into(),
         f => part_name(f),
     }
 }
@@ -135,7 +144,7 @@ fn cat(kind: &str, action: &Value) -> u8 {
     let key = action.as_str().or_else(|| action.as_object().and_then(|o| o.keys().next()).map(|k| k.as_str())).unwrap_or("");
     match (kind, key) {
         ("denied" | "failed", _) => 6,
-        ("shadow" | "reported", _) => 5,
+        ("shadow" | "reported" | SEEN, _) => 5,
         (_, "restrain") => 0,
         (_, "cpu_sets") => 1,
         (_, "suspend") => 2,
@@ -182,6 +191,11 @@ struct Head {
     #[serde(default)]
     id: u64,
     ts: f64,
+    /// of a choke: when it was over, or last seen while it runs
+    #[serde(default)]
+    end: Option<f64>,
+    #[serde(default)]
+    seen: Option<f64>,
 }
 #[derive(Deserialize)]
 struct Clean {
@@ -198,6 +212,11 @@ fn parse<T>(l: &[u8], take: impl FnOnce(Line) -> T) -> Option<T> {
         Err(_) if std::str::from_utf8(l).is_err() => serde_json::from_str::<Line>(&String::from_utf8_lossy(l)).ok().map(take),
         Err(_) => None,
     }
+}
+
+/// A line that stands for many rows (src/shadow.rs).
+fn batch_of(l: &[u8]) -> Option<Batch> {
+    std::str::from_utf8(l).ok().and_then(Batch::read)
 }
 
 /// The end of a change whose own row was not read yet.
@@ -230,6 +249,8 @@ pub struct Index {
     keys: HashMap<([usize; 5], bool), u32>,
     /// changes with no end yet
     open: HashMap<u64, u32>,
+    /// apps that did not respond, by when it began and process
+    stuck: HashMap<(u64, u32), u32>,
     broken: usize,
     /// ends whose start is on no file any more
     no_start: usize,
@@ -243,9 +264,12 @@ fn day_words(d: i64) -> String {
     format!("{} to {}", day_hm(t), day_hm(t + 86400.0))
 }
 /// The logs the table, the picture and the actions' plain data are made of: what one of them lacks is said for all three.
-/// Of the events only the restarts of Explorer (src/explorer.rs).
+/// Of the events only the restarts of Explorer (src/explorer.rs) and the apps in front that did not respond (src/stuck.rs).
 const ACTIONS: [&str; 3] = ["journal", "cleans", "events"];
 const RESTART: &[u8] = b"\"explorer\":{";
+const STUCK: &[u8] = b"\"stuck\":{";
+/// Kind of a row that tells what was seen; nothing was done.
+const SEEN: &str = "seen";
 /// The days one log has a file for; an emptied one holds no more than a missing one.
 fn days_of(dir: &Path, kind: &str) -> Vec<i64> {
     files(&dir.join("store"), kind).into_iter().filter(|f| std::fs::metadata(&f.0).is_ok_and(|m| m.len() > 0)).map(|f| f.1).collect()
@@ -265,7 +289,7 @@ impl Index {
     pub fn load(dir: &Path, range: usize, now: f64, tick: &mut dyn FnMut(f32) -> bool) -> Option<Index> {
         let secs = RANGES[range].1;
         let from = if secs.is_finite() { now - secs } else { kept_from(dir, &ACTIONS, now) };
-        let mut x = Index { dir: dir.into(), range, from, rows: Many::default(), whats: Many::default(), files: vec![], texts: HashSet::new(), keys: HashMap::new(), open: HashMap::new(), broken: 0, no_start: 0, unread: vec![] };
+        let mut x = Index { dir: dir.into(), range, from, rows: Many::default(), whats: Many::default(), files: vec![], texts: HashSet::new(), keys: HashMap::new(), open: HashMap::new(), stuck: HashMap::new(), broken: 0, no_start: 0, unread: vec![] };
         x.read(tick).then_some(x)
     }
     /// The start of a range that slides with the clock.
@@ -282,9 +306,10 @@ impl Index {
         if self.stale() {
             return None;
         }
-        let was = (self.rows.len(), self.open.len(), self.broken, self.unread.len());
+        // `whats` grows too when an app in front that did not respond is over: no row comes or goes then
+        let was = (self.rows.len(), self.open.len(), self.broken, self.unread.len(), self.whats.len());
         self.read(&mut |_| true);
-        Some(was != (self.rows.len(), self.open.len(), self.broken, self.unread.len()))
+        Some(was != (self.rows.len(), self.open.len(), self.broken, self.unread.len(), self.whats.len()))
     }
     fn read(&mut self, tick: &mut dyn FnMut(f32) -> bool) -> bool {
         let since = self.from - SLACK;
@@ -361,25 +386,91 @@ impl Index {
         t
     }
     fn what(&mut self, r: &Line) -> u32 {
-        let t = [&*r.kind, &*r.feature, &*r.exe, &*r.reason, r.action.get()].map(|x| self.text(x));
-        let by_handle = r.before == paceline::actuate::PAUSED_BY_HANDLE;
+        self.what_of([&r.kind, &r.feature, &r.exe, &r.reason, r.action.get()], &r.before)
+    }
+    /// Kind, part, program, reason and action (as it is written), and what was there before.
+    fn what_of(&mut self, t: [&str; 5], before: &str) -> u32 {
+        let t = t.map(|x| self.text(x));
+        let by_handle = before == paceline::actuate::PAUSED_BY_HANDLE;
         let key = ([0, 1, 2, 3, 4].map(|i| t[i].as_ptr() as usize), by_handle);
         if let Some(w) = self.keys.get(&key) {
             return *w;
         }
         let action: Value = serde_json::from_str(&t[4]).unwrap_or_default();
-        let did = if &*r.kind == "shadow" { would(&action, &r.exe, Some(&r.before)) } else { did(&action) };
+        let did = if &*t[0] == "shadow" { would(&action, &t[2], Some(before)) } else { did(&action) };
         let did = self.text(&did);
-        let cat = cat(&r.kind, &action);
+        let cat = cat(&t[0], &action);
         let [kind, feature, exe, reason, _] = t;
         let reason = self.text(&words_of(&reason));
         let w = self.whats.push(What { kind, feature, exe, reason, did, cat, by_handle });
         self.keys.insert(key, w);
         w
     }
+    /// The changes of a line that stands for many: (number, process, what).
+    fn lives(&mut self, m: &Batch) -> Vec<(u64, u32, u32)> {
+        let (act, cores) = (serde_json::json!(m.act).to_string(), serde_json::json!({"cpu_sets": m.cores}).to_string());
+        let mut seen: HashMap<&str, [Option<u32>; 2]> = HashMap::new();
+        let mut v = Vec::with_capacity(m.new.len() * 2);
+        for n in &m.new {
+            let (id, pid, _, exe) = n.who();
+            let w = *seen.entry(exe).or_insert_with(|| [Some(self.what_of(["live", &m.feature, exe, &m.reason, &act], "")), (!m.cores.is_empty()).then(|| self.what_of(["live", &m.feature, exe, &m.cores_why, &cores], ""))]);
+            v.extend(w.iter().flatten().enumerate().map(|(i, w)| (id + i as u64, pid, *w)));
+        }
+        v
+    }
+    fn many(&mut self, m: &Batch, file: u16, off: u32, late: &mut Vec<Late>) {
+        let ts = m.ts as u32;
+        for (id, pid, what) in self.lives(m) {
+            let i = self.rows.push(Row { id, ts, end: 0, pid, what, end_what: NONE, off, end_off: 0, file, end_file: 0 });
+            self.open.insert(id, i);
+        }
+        let mut last: Option<(&str, u32)> = None;
+        for (id, of, exe) in m.ends() {
+            let what = match last {
+                Some((e, w)) if e == exe => w,
+                _ => self.what_of(["dropped", &m.feature, exe, &paceline::shadow::exited(exe), "{\"restrain\":\"calm\"}"], ""),
+            };
+            last = Some((exe, what));
+            match self.open.remove(&of) {
+                Some(i) => self.close(i, ts, what, file, off),
+                None => late.push(Late { of, id, ts, pid: 0, what, off, file }),
+            }
+        }
+    }
+    /// An app in front that did not respond: written when it began and again when it was over.
+    fn seen(&mut self, s: &Stuck, file: u16, off: u32) {
+        let i = match self.stuck.get(&(s.ts, s.pid)) {
+            Some(i) => *i,
+            None => {
+                let full = s.full.iter().map(|k| if k == "cpu" { "CPU" } else { k }).collect::<Vec<_>>().join(" and ");
+                let what = self.seen_as(s, format!("Windows had no answer from it for 5 s or more{}", if full.is_empty() { String::new() } else { format!("; the PC was short of {full} then") }));
+                let i = self.rows.push(Row { id: OTHER_LOG | (file as u64) << 40 | off as u64, ts: s.ts as u32, end: 0, pid: s.pid, what, end_what: NONE, off, end_off: 0, file, end_file: 0 });
+                self.stuck.insert((s.ts, s.pid), i);
+                i
+            }
+        };
+        if let Some((secs, words)) = s.over() {
+            let what = self.seen_as(s, cap(words));
+            self.close(i, (s.ts + secs) as u32, what, file, off);
+        }
+    }
+    fn seen_as(&mut self, s: &Stuck, reason: String) -> u32 {
+        let did = self.text("did not respond");
+        self.whats.push(What { kind: SEEN.into(), feature: "stuck".into(), exe: s.exe.as_str().into(), reason: reason.into(), did, cat: 5, by_handle: false })
+    }
     /// One line into the rows; false = it cannot be read.
     fn line(&mut self, l: &[u8], log: usize, file: u16, off: u32, late: &mut Vec<Late>) -> bool {
+        if log == 0 {
+            if let Some(m) = batch_of(l) {
+                self.many(&m, file, off, late);
+                return true;
+            }
+        }
         if log == 2 {
+            if l.windows(STUCK.len()).any(|w| w == STUCK) {
+                let s = serde_json::from_slice::<Value>(l).ok().as_ref().and_then(Stuck::of);
+                return s.map(|s| self.seen(&s, file, off)).is_some();
+            }
             if !l.windows(RESTART.len()).any(|w| w == RESTART) {
                 return true;
             }
@@ -452,8 +543,8 @@ impl Index {
     fn starts(&mut self, up: Vec<Late>) {
         let first = |p: &Path| -> Option<u64> {
             let mut b = Vec::new();
-            std::fs::File::open(p).ok()?.take(1 << 16).read_to_end(&mut b).ok()?;
-            b.split(|c| *c == b'\n').find_map(|l| serde_json::from_slice::<Head>(l).ok()).map(|h| h.id)
+            std::fs::File::open(p).ok()?.take(1 << 20).read_to_end(&mut b).ok()?;
+            b.split(|c| *c == b'\n').find_map(|l| batch_of(l).map(|m| m.first()).or_else(|| serde_json::from_slice::<Head>(l).ok().map(|h| h.id)))
         };
         let fs: Vec<(PathBuf, u64)> = if up.is_empty() { vec![] } else { files(&self.dir.join("store"), "journal").into_iter().filter_map(|f| first(&f.0).map(|i| (f.0, i))).collect() };
         let mut up = up.into_iter().peekable();
@@ -493,7 +584,13 @@ impl Index {
                 }
                 let mut o = at;
                 for l in b[..end].split_inclusive(|c| *c == b'\n') {
-                    if let Some((id, ts, pid, what)) = parse(l, |r| (r.id, r.ts as u32, r.pid, self.what(&r))) {
+                    // (a line of many has the highest of its numbers first: one that is all lower is passed over)
+                    let found: Vec<(u64, u32, u32, u32)> = match batch_of(l) {
+                        Some(m) if up.peek().is_some_and(|w| w.of > m.id) => vec![],
+                        Some(m) => self.lives(&m).into_iter().map(|(id, pid, what)| (id, m.ts as u32, pid, what)).collect(),
+                        None => parse(l, |r| (r.id, r.ts as u32, r.pid, self.what(&r))).into_iter().collect(),
+                    };
+                    for (id, ts, pid, what) in found {
                         while up.peek().is_some_and(|w| w.of < id) {
                             gone(self, up.next().unwrap());
                         }
@@ -633,6 +730,8 @@ pub struct View {
     /// actions shown, and in the range before any filter
     pub n: usize,
     pub all: usize,
+    /// of these, what was only seen (an app that did not respond): no action
+    pub seen: (usize, usize),
     /// per colour, under every other filter
     pub cats: [usize; 7],
     pub raw: Vec<Raw>,
@@ -731,7 +830,7 @@ impl Index {
         let found: Vec<bool> = if find.is_empty() { vec![] } else { w.iter().map(|x| hit(format!("{}\n{}\n{}\n{}", x.app(), x.done(false), x.reason, x.part()))).collect() };
         let picked = if q.picked.is_empty() { q.window.iter().map(|w| (w.0, w.1, None)).collect() } else { q.picked.clone() };
         let has_end = |r: &Row| r.end_what != NONE;
-        let (mut n, mut all, mut cats, mut ahead) = (0, 0, [0; 7], 0);
+        let (mut n, mut all, mut cats, mut ahead, mut seen) = (0, 0, [0; 7], 0, (0, 0));
         let mut keep: Vec<u32> = Vec::new();
         for (i, r) in self.rows.iter().enumerate() {
             if (r.ts as f64) < from && !(has_end(r) && r.end as f64 >= from) {
@@ -743,6 +842,8 @@ impl Index {
                 continue;
             }
             all += 1;
+            let only = w.get(r.what).seen() as usize;
+            seen.1 += only;
             if !fits[r.what as usize] || !picks(&picked, r) || q.ended > 0 && ended(w, r) != q.ended {
                 continue;
             }
@@ -753,11 +854,12 @@ impl Index {
             cats[c] += 1;
             if q.hide >> c & 1 == 0 {
                 n += 1;
+                seen.0 += only;
                 keep.push(i as u32);
             }
         }
         let files: Vec<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
-        let mut v = View { ask: q.clone(), now, from, rows: self.rows.clone(), whats: w.clone(), files: Arc::new(files), items: vec![], groups: vec![], n, all, cats, raw: vec![], pic: Pic::default(), notes: self.notes(from, now, q) };
+        let mut v = View { ask: q.clone(), now, from, rows: self.rows.clone(), whats: w.clone(), files: Arc::new(files), items: vec![], groups: vec![], n, all, seen, cats, raw: vec![], pic: Pic::default(), notes: self.notes(from, now, q) };
         if ahead > 0 && !(q.data && q.log > 0) {
             v.notes.push(format!("{} stamped later than now, as the PC's clock was set back: shown when that time comes.", count2(ahead, "action is", "actions are")));
         }
@@ -765,6 +867,8 @@ impl Index {
         if q.data {
             if q.log == 0 { v.raw = self.raw(&keep, from, q) } else { self.other(&mut v, &find) }
             v.raw.sort_unstable_by_key(|r| (r.ts, r.file, r.off));
+            // a line that stands for many actions is there once
+            v.raw.dedup();
             if q.desc || q.sort != 0 {
                 v.raw.reverse();
             }
@@ -791,6 +895,9 @@ impl Index {
         let q = &v.ask;
         let mut fs = (*v.files).clone();
         let mut broken = 0;
+        // a choke that runs is written down every minute: its last line counts, and the time it lasted, not when it began
+        let spans = matches!(q.log, 2 | 3);
+        let mut last: HashMap<u64, Option<Raw>> = HashMap::new();
         for (p, day) in files(&self.dir.join("store"), LOGS[q.log].0) {
             if (day + 1) as f64 * 86400.0 <= v.from {
                 continue;
@@ -804,8 +911,14 @@ impl Index {
             };
             let (file, mut o) = (fs.len() as u16, 0);
             for l in b.split_inclusive(|c| *c == b'\n').filter(|l| l.ends_with(b"\n")) {
+                let found = || find.is_empty() || String::from_utf8_lossy(l).to_lowercase().contains(find);
                 match serde_json::from_slice::<Head>(l) {
-                    Ok(h) if h.ts >= v.from && q.window.is_none_or(|(a, b)| h.ts >= a as f64 && h.ts <= b as f64) && (find.is_empty() || String::from_utf8_lossy(l).to_lowercase().contains(find)) => v.raw.push(Raw { ts: h.ts as u32, off: o, file }),
+                    Ok(h) if spans => {
+                        let to = h.end.or(h.seen).unwrap_or(h.ts).max(h.ts);
+                        let fits = to >= v.from && q.window.is_none_or(|(a, b)| to >= a as f64 && h.ts <= b as f64) && found();
+                        last.insert(h.ts as u64, fits.then_some(Raw { ts: h.ts as u32, off: o, file }));
+                    }
+                    Ok(h) if h.ts >= v.from && q.window.is_none_or(|(a, b)| h.ts >= a as f64 && h.ts <= b as f64) && found() => v.raw.push(Raw { ts: h.ts as u32, off: o, file }),
                     Err(_) if !l.iter().all(|c| c.is_ascii_whitespace()) => broken += 1,
                     _ => {}
                 }
@@ -813,6 +926,7 @@ impl Index {
             }
             fs.push(p);
         }
+        v.raw.extend(last.into_values().flatten());
         if broken > 0 {
             v.notes.push(damaged(broken));
         }
@@ -1005,7 +1119,7 @@ impl Index {
             }
         }
         // one note for both: a quiet day has neither
-        let none: Vec<String> = [(ACTIONS[1], "memory cleans have"), (ACTIONS[2], "restarts of Explorer have")].iter().filter_map(|(k, w)| no_file(&self.dir, k, w, from, now)).map(|n| n.trim_end_matches('.').to_string()).collect();
+        let none: Vec<String> = [(ACTIONS[1], "memory cleans have"), (ACTIONS[2], "times an app did not respond and restarts of Explorer have")].iter().filter_map(|(k, w)| no_file(&self.dir, k, w, from, now)).map(|n| n.trim_end_matches('.').to_string()).collect();
         v.extend((!none.is_empty()).then(|| none.join("; ") + "."));
         v.extend(self.unread.iter().cloned());
         if self.broken > 0 {
@@ -1599,6 +1713,104 @@ mod tests {
         assert!(v.notes[0].starts_with("The log on disk starts at") && v.notes[1].contains("is missing"));
         assert!(load(&d, 4, T0 + 5).view(&q(4), T0 as f64 + 5.0).notes.len() == 4, "all that is kept: nothing older is missed");
         assert!(load(&d, 0, T0 - 2 * 86400 + 1).view(&q(0), T0 as f64 - 2.0 * 86400.0 + 1.0).notes.iter().any(|n| n.contains("is missing")));
+    }
+    /// The "0" of 2026-12-28: a choke that ran for half an hour was no line of "Times the PC choked", because its line was
+    /// written only at its end; and one that began before the hour that is shown is one of it while it goes on.
+    #[test]
+    fn a_choke_that_runs_is_in_its_log_once() {
+        let d = paceline::util::test_dir("acted-chokes");
+        let s = d.join("store");
+        std::fs::create_dir_all(&s).unwrap();
+        let f = s.join(format!("chokes-{}.jsonl", paceline::util::day_string(T0)));
+        let now = T0 + 40_000;
+        let open = |ts: u64, seen: u64| format!("{}\n", json!({"ts": ts, "end": null, "seen": seen, "kinds": ["cpu"], "words": format!("seen {seen}"), "calmed": ["a.exe: 3% CPU"]}));
+        let over = |ts: u64, end: u64| format!("{}\n", json!({"ts": ts, "end": end, "kinds": ["cpu"], "words": format!("over {end}"), "calmed": []}));
+        // one long over; one that began two hours ago, written down every minute, and still runs
+        let runs = now - 7_200;
+        let text = over(T0 + 100, T0 + 200) + &(0..120).map(|i| open(runs, runs + i * 60)).collect::<String>();
+        std::fs::write(&f, &text).unwrap();
+        let look = |range: usize, ask: &dyn Fn(Ask) -> Ask| {
+            let v = load(&d, range, now).view(&ask(Ask { data: true, log: 2, ..q(range) }), now as f64);
+            lines(&v, 0).1.into_iter().filter(|l| l.starts_with('{')).collect::<Vec<_>>()
+        };
+        let last = open(runs, runs + 119 * 60).trim_end().to_string();
+        assert_eq!(look(0, &|a| a), [last.clone()], "one line in the last hour: its newest");
+        assert_eq!(look(2, &|a| a).len(), 2);
+        assert_eq!(look(0, &|a| Ask { find: "seen".into(), ..a }), [last]);
+        assert!(look(0, &|a| Ask { find: "over".into(), ..a }).is_empty());
+        assert_eq!(look(2, &|a| Ask { window: Some(((runs + 60) as u32, (runs + 90) as u32)), ..a }).len(), 1, "it ran at that moment");
+        // it ends: one record, not two
+        std::fs::write(&f, text + &over(runs, now - 10)).unwrap();
+        assert_eq!(look(0, &|a| a), [over(runs, now - 10).trim_end()]);
+    }
+    /// What the engine writes for many programs at once (shadow::Many) lists the same actions as a line for each, with the
+    /// beginning found in a line of the day before.
+    #[test]
+    fn a_line_of_many_lists_each_action() {
+        use paceline::shadow::Many;
+        let head = |id: u64, ts: u64, more: Value| {
+            let mut o = format!("{{\"id\":{id},\"ts\":{ts},\"kind\":\"many\",\"feature\":\"calm\",\"pid\":0,\"exe\":\"\",\"action\":\"report\",\"reason\":\"r\",\"before\":\"0x20,2\"");
+            more.as_object().unwrap().iter().for_each(|(k, v)| o += &format!(",\"{k}\":{v}"));
+            o + "}\n"
+        };
+        let new = |from: u64, n: u64| (0..n).map(|i| json!([from + i * 2, 100 + i, 5, (["node.exe", "git.exe"][i as usize % 2])])).collect::<Vec<_>>();
+        let act = |from: u64, n: u64| json!({"act": {"restrain": "calm"}, "cores": [1, 2], "cores_why": "off the cores", "new": new(from, n)});
+        let (d, file) = store("acted-many");
+        // yesterday: 40 programs (1 to 80) behind 3 MB of other rows' numbers, one more line of them after
+        let mut old: String = String::new();
+        old += &head(80, T0 - 80_000, act(1, 40));
+        for i in 0..12_000 {
+            old += &row(100 + i, T0 - 79_000 + i * 6, "denied", "x.exe", None);
+        }
+        old += &head(12_203, T0 - 60, act(12_200, 2));
+        file(T0 - 86_400, &old);
+        // today: 3 programs, then the ends of two of them, of one of yesterday's, and of one nobody knows
+        let day = head(20_005, T0 + 10, act(20_000, 3)) + &head(20_011, T0 + 60, json!({"gone": {"git.exe": [[43, 44], [20_002, 20_003]], "node.exe": [[20_000, 20_000]], "old.exe": [[19_000, 19_000]]}}));
+        assert!(day.lines().chain(old.lines().take(1)).all(|l| Many::read(l).is_some()));
+        file(T0, &day);
+        let v = load(&d, 0, T0 + 3000).view(&q(0), T0 as f64 + 3000.0);
+        let got: Vec<_> = v.rows().filter(|r| r.id >= 19_000 || r.id < 100).map(|r| (r.id, v.what(r).app().to_string(), r.pid, v.done(r), v.ended(r))).collect();
+        let (slow, moved) = ("Slowed down a little", "Moved to 2 chosen cores");
+        let is = |id, exe: &str, pid, done: &str, ended| (id, exe.to_string(), pid, done.to_string(), ended);
+        assert_eq!(got, [
+            is(20_009 + 1, "old.exe", 0, "Ended, was slowed down a little", 3),
+            is(20_005, "node.exe", 102, moved, 1), is(20_004, "node.exe", 102, slow, 1),
+            is(20_003, "git.exe", 101, moved, 3), is(20_002, "git.exe", 101, slow, 3),
+            is(20_001, "node.exe", 100, moved, 1), is(20_000, "node.exe", 100, slow, 3),
+            is(44, "git.exe", 121, moved, 3), is(43, "git.exe", 121, slow, 3),
+        ].map(|x| if x.0 == 20_010 { (20_011, x.1, x.2, x.3, x.4) } else { x }));
+        assert!(v.notes.iter().any(|n| n.starts_with("1 row is the end")), "{:?}", v.notes);
+        // the plain data has each stored line once
+        let v = load(&d, 0, T0 + 3000).view(&Ask { data: true, find: "git.exe".into(), ..q(0) }, T0 as f64 + 3000.0);
+        assert_eq!(lines(&v, 0).1, [day.lines().nth(1).unwrap(), day.lines().next().unwrap(), old.lines().last().unwrap()]);
+        assert_eq!(csv(&v, &mut std::io::sink()).unwrap(), 3);
+    }
+    /// An app in front that did not respond is a row that says it was only seen; its two lines are one row, and it is no action.
+    #[test]
+    fn an_app_that_did_not_respond_is_seen_not_done() {
+        let (d, file) = store("acted-stuck");
+        file(T0, &row(1, T0 + 10, "live", "a.exe", None));
+        let ev = d.join("store").join(format!("events-{}.jsonl", paceline::util::day_string(T0)));
+        let s = Stuck { ts: T0 + 20, exe: "stuckapp.exe".into(), pid: 77, full: vec!["memory".into()], ..Default::default() };
+        let begin = s.line().to_string() + "\n";
+        std::fs::write(&ev, &begin).unwrap();
+        let now = T0 as f64 + 100.0;
+        let mut x = load(&d, 2, T0 + 100);
+        let told = |x: &Index| x.view(&q(2), now).rows().map(|r| (r.pid, r.end as u64)).collect::<Vec<_>>();
+        assert_eq!(told(&x), [(77, 0), (8, 0)], "there while it lasts");
+        let more = Stuck { end: Some(T0 + 49), how: "answered".into(), ..s.clone() }.line().to_string() + "\n";
+        std::fs::write(&ev, begin.clone() + &more).unwrap();
+        assert_eq!((x.look(), x.look()), (Some(true), Some(false)), "its end is news, once");
+        for x in [&x, &load(&d, 2, T0 + 100)] {
+            assert_eq!(told(x), [(77, T0 + 49), (8, 0)]);
+            let v = x.view(&q(2), now);
+            let r = v.rows().next().unwrap();
+            assert_eq!((v.n, v.all, v.seen, v.done(r).as_str(), v.cat(r), v.ended(r)), (2, 2, (1, 1), "Did not respond, only seen", 5, 5));
+            assert!(v.what(r).reason.contains("short of memory") && v.end(r).unwrap().reason.contains("answered again"));
+        }
+        // only its end is on disk
+        std::fs::write(&ev, &more).unwrap();
+        assert_eq!(told(&load(&d, 2, T0 + 100)), [(77, T0 + 49), (8, 0)]);
     }
     /// Any file of any log gone or emptied, on any day, in every range and view: whenever that takes a line away, the page
     /// says something it did not say before.

@@ -29,6 +29,8 @@ pub mod shadow;
 pub mod startlimit;
 pub mod startup;
 pub mod storage;
+#[cfg(windows)]
+pub mod stuck;
 pub mod updater;
 pub mod util;
 pub mod web;

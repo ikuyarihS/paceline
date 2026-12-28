@@ -10,7 +10,7 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const RAM_CAP: usize = 8 * 1024 * 1024;
@@ -147,6 +147,10 @@ impl Store {
     pub fn flush(&mut self, now: u64) -> std::io::Result<usize> {
         fs::create_dir_all(&self.dir)?;
         append_all(&self.take(now))
+    }
+    /// One record as (its file, its line), for `offload::Writer`: on disk in a moment, not at the next flush.
+    pub fn one<T: Serialize>(&self, kind: &str, now: u64, rec: &T) -> Vec<(PathBuf, String)> {
+        serde_json::to_string(rec).map(|l| (self.dir.join(format!("{kind}-{}.jsonl", crate::util::day_string(now))), l + "\n")).into_iter().collect()
     }
     /// (day number, path, size) of every store file.
     pub fn files(&self) -> Vec<(i64, PathBuf, u64)> {
@@ -288,7 +292,14 @@ impl Store {
                 continue;
             }
             let Ok(t) = fs::read_to_string(&p) else { continue };
-            for v in t.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+            for l in t.lines() {
+                // many rows in one line
+                if let Some(m) = crate::shadow::Many::read(l) {
+                    live.extend(m.lives().map(|e| (e.id, p.clone())));
+                    closed.extend(m.ends().map(|e| (e.1, p.clone())));
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
                 if let Some(u) = v["undo_of"].as_u64() {
                     closed.insert(u, p.clone());
                 }
@@ -347,6 +358,21 @@ impl Store {
     }
 }
 
+/// A file of lines, opened to add to its end. A half line that a power cut or a full disk left there is closed first, so
+/// that it takes no whole line with it.
+pub fn open_append(p: &Path) -> std::io::Result<fs::File> {
+    let mut f = fs::OpenOptions::new().create(true).read(true).append(true).open(p)?;
+    let mut last = [b'\n'];
+    if f.seek(SeekFrom::End(0))? > 0 {
+        f.seek(SeekFrom::End(-1))?;
+        f.read_exact(&mut last)?;
+    }
+    if last != [b'\n'] {
+        f.write_all(b"\n")?;
+    }
+    Ok(f)
+}
+
 /// Appends each text to its file.
 pub fn append_all(files: &[(PathBuf, String)]) -> std::io::Result<usize> {
     let _g = store_lock();
@@ -355,7 +381,7 @@ pub fn append_all(files: &[(PathBuf, String)]) -> std::io::Result<usize> {
         if let Some(d) = p.parent() {
             fs::create_dir_all(d)?;
         }
-        fs::OpenOptions::new().create(true).append(true).open(p)?.write_all(s.as_bytes())?;
+        open_append(p)?.write_all(s.as_bytes())?;
         written += s.len();
     }
     Ok(written)
@@ -369,8 +395,7 @@ pub fn append_durable<T: Serialize>(dir: &Path, kind: &str, ts: u64, rec: &T) ->
     fs::create_dir_all(dir)?;
     let mut line = serde_json::to_string(rec).map_err(std::io::Error::other)?;
     line.push('\n');
-    let p = dir.join(format!("{kind}-{}.jsonl", crate::util::day_string(ts)));
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(p)?;
+    let mut f = open_append(&dir.join(format!("{kind}-{}.jsonl", crate::util::day_string(ts))))?;
     f.write_all(line.as_bytes())?;
     f.sync_data()
 }
@@ -390,6 +415,27 @@ mod tests {
         assert_eq!(s.pending_bytes(), 0);
         let after_crash = Store::new(&d, 30, u64::MAX);
         assert_eq!(after_crash.read_all("journal").len(), 1);
+    }
+
+    /// A power cut leaves half a line: the next line written is whole, by each way that adds to a file.
+    #[test]
+    fn a_half_line_takes_no_other_with_it() {
+        let d = crate::util::test_dir("halfline");
+        let now = 20_000 * 86400 + 60;
+        let day = crate::util::day_string(now);
+        for (kind, by) in [("events", 0), ("chokes", 1), ("journal", 2)] {
+            let p = d.join(format!("{kind}-{day}.jsonl"));
+            fs::write(&p, "{\"id\": 1}\n{\"id\": 2, \"ki").unwrap();
+            for id in [3, 4] {
+                let r = serde_json::json!({ "id": id });
+                match by {
+                    0 => drop(append_all(&[(p.clone(), format!("{r}\n"))]).unwrap()),
+                    1 => append_durable(&d, kind, now, &r).unwrap(),
+                    _ => crate::offload::JournalFile::at(&d).append(now, &r).unwrap(),
+                }
+            }
+            assert_eq!(fs::read_to_string(&p).unwrap(), "{\"id\": 1}\n{\"id\": 2, \"ki\n{\"id\":3}\n{\"id\":4}\n", "{kind}");
+        }
     }
 
     #[test]
@@ -452,6 +498,23 @@ mod tests {
     /// the pin follows the chain of closing rows. File A
     /// holds open row 1 and row 2; row 2 closes in file B, which also holds row 4; row 4 closes in
     /// file C. All three are kept, so replay never undoes row 4 a second time.
+    /// A line of many rows keeps its file as long as one of them is still in place, and the file with the ends of the others.
+    #[test]
+    fn a_line_of_many_pins_its_file_while_one_change_is_in_place() {
+        let d = crate::util::test_dir("pins-many");
+        let day = |n: &str, more: &str| {
+            let p = d.join(format!("journal-{n}.jsonl"));
+            fs::write(&p, format!("{{\"id\":8,\"ts\":5,\"kind\":\"many\",\"feature\":\"calm\",\"pid\":0,\"exe\":\"\",\"action\":\"report\",\"reason\":\"r\",\"before\":\"\",{more}}}\n")).unwrap();
+            p
+        };
+        let a = day("2026-01-01", "\"act\":{\"restrain\":\"calm\"},\"new\":[[7,100,5,\"a.exe\"],[8,101,5,\"b.exe\"]]");
+        let b = day("2026-01-02", "\"gone\":{\"a.exe\":[[7,7]]}");
+        let c = day("2026-01-03", "\"gone\":{\"z.exe\":[[3,3]]}");
+        let s = Store::new(&d, 30, 1 << 30);
+        assert_eq!(s.journal_pins(), [a, b].into());
+        fs::write(&c, fs::read_to_string(&c).unwrap().replace("[3,3]", "[8,8]")).unwrap();
+        assert!(s.journal_pins().is_empty(), "all of them are closed");
+    }
     #[test]
     fn journal_pins_follow_the_whole_chain_of_closing_rows() {
         let d = crate::util::test_dir("rotate-journal-chain");

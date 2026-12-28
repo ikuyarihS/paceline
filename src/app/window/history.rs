@@ -3,7 +3,8 @@
 //! from where the last read stopped; a file no longer on disk leaves the memory.
 use super::fmt::{list, num, yes};
 use crate::base::{f, s};
-use serde_json::Value;
+use paceline::shadow::Many;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -74,18 +75,41 @@ impl Texts {
         self.v.retain(|_, v| Arc::strong_count(v) > 1);
         self.t.retain(|t| Arc::strong_count(t) > 1);
     }
-    /// A line of the journal, and the id of the change it closes.
-    fn row(&mut self, line: &str) -> Option<(JRow, Option<i64>)> {
-        let mut o: Value = serde_json::from_str(line).ok().filter(|o: &Value| o.is_object())?;
-        let action = self.value(o["action"].take());
-        let mut t = |k: &str| self.text(s(&o[k]));
-        let (kind, feature, exe, reason) = (t("kind"), t("feature"), t("exe"), t("reason"));
-        let by_handle = o["before"] == paceline::actuate::PAUSED_BY_HANDLE;
+    fn what(&mut self, kind: &str, feature: &str, exe: &str, reason: &str, action: Arc<Value>, by_handle: bool) -> Arc<What> {
+        let [kind, feature, exe, reason] = [kind, feature, exe, reason].map(|t| self.text(t));
         let who = self.text(&exe.to_ascii_lowercase());
         let p = |t: &Arc<str>| t.as_ptr() as usize;
         // texts are held once, so the same address is the same text
         let key = ([p(&kind), p(&feature), p(&exe), p(&reason), Arc::as_ptr(&action) as usize], by_handle);
-        let what = self.w.entry(key).or_insert_with(|| Arc::new(What { kind, feature, exe, reason, action, by_handle, who })).clone();
+        self.w.entry(key).or_insert_with(|| Arc::new(What { kind, feature, exe, reason, action, by_handle, who })).clone()
+    }
+    /// The rows of a line that stands for many: each change and each end with its own number.
+    fn many(&mut self, m: &Many) -> Vec<(JRow, Option<i64>)> {
+        let mut out = Vec::new();
+        let (act, cores) = (self.value(json!(m.act)), self.value(json!({"cpu_sets": m.cores})));
+        // what a program's rows share, looked up once a line
+        let mut seen: HashMap<&str, [Option<Arc<What>>; 2]> = HashMap::new();
+        for n in &m.new {
+            let (id, pid, _, exe) = n.who();
+            let w = seen.entry(exe).or_insert_with(|| [Some(self.what("live", &m.feature, exe, &m.reason, act.clone(), false)), (!m.cores.is_empty()).then(|| self.what("live", &m.feature, exe, &m.cores_why, cores.clone(), false))]);
+            out.extend(w.iter().flatten().enumerate().map(|(i, w)| (JRow { id: id as i64 + i as i64, ts: m.ts as f64, pid, n: 1, what: w.clone() }, None)));
+        }
+        let gone = self.value(json!({"restrain": "calm"}));
+        let mut last: Option<(&str, Arc<What>)> = None;
+        for (id, of, exe) in m.ends() {
+            if last.as_ref().is_none_or(|l| l.0 != exe) {
+                last = Some((exe, self.what("dropped", &m.feature, exe, &paceline::shadow::exited(exe), gone.clone(), false)));
+            }
+            let what = last.as_ref().unwrap().1.clone();
+            out.push((JRow { id: id as i64, ts: m.ts as f64, pid: 1, n: 1, what }, Some(of as i64)));
+        }
+        out
+    }
+    /// A line of the journal, and the id of the change it closes.
+    fn row(&mut self, line: &str) -> Option<(JRow, Option<i64>)> {
+        let mut o: Value = serde_json::from_str(line).ok().filter(|o: &Value| o.is_object())?;
+        let action = self.value(o["action"].take());
+        let what = self.what(s(&o["kind"]), s(&o["feature"]), s(&o["exe"]), s(&o["reason"]), action, o["before"] == paceline::actuate::PAUSED_BY_HANDLE);
         let r = JRow { id: num(&o["id"]).unwrap_or(-1.0) as i64, ts: f(&o["ts"]), pid: f(&o["pid"]) as u32, n: 1, what };
         Some((r, num(&o["undo_of"]).map(|u| u as i64)))
     }
@@ -96,8 +120,9 @@ impl Texts {
 struct Journal {
     tail: Tail,
     rows: Vec<Arc<JRow>>,
-    /// where each program's last row of the newest second is
-    at: HashMap<usize, usize>,
+    /// where the last row of the newest second is, for each program and each thing done to it: slowed and moved to other
+    /// cores by turns, a hundred processes are two rows
+    at: HashMap<(usize, usize), usize>,
     second: f64,
 }
 impl Journal {
@@ -106,7 +131,7 @@ impl Journal {
             self.second = r.ts;
             self.at.clear();
         }
-        let who = r.who.as_ptr() as usize;
+        let who = (r.who.as_ptr() as usize, Arc::as_ptr(&r.action) as usize);
         if let Some(i) = self.at.get(&who) {
             let l = &mut self.rows[*i];
             if Arc::ptr_eq(&l.what, &r.what) && (l.pid == 0) == (r.pid == 0) {
@@ -172,6 +197,8 @@ pub fn files(store: &Path, kind: &str) -> Vec<(PathBuf, i64)> {
 /// What the pages show of the store.
 #[derive(Default, Clone)]
 pub struct Overview {
+    /// The files are still to be read: until then nothing here does not mean "none".
+    pub unread: bool,
     /// the journal of the last ROWS_WINDOW, oldest first
     pub rows: Vec<Arc<JRow>>,
     /// changes in place now: live rows no later row closes
@@ -180,6 +207,12 @@ pub struct Overview {
     pub meter: Vec<(f64, f64, f64)>,
     /// game sessions of the last 7 days: (start, end, our programs taken as games, still running)
     pub sessions: Vec<Session>,
+}
+impl Overview {
+    /// The rows from a moment on.
+    pub fn since(&self, t: f64) -> &[Arc<JRow>] {
+        &self.rows[self.rows.partition_point(|r| r.ts < t)..]
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
@@ -274,7 +307,9 @@ impl Store {
         for (p, _) in &js {
             let mut tail = std::mem::take(&mut self.journal.entry(p.clone()).or_default().tail);
             tail.lines(p, |l| {
-                if let Some((r, undo)) = self.texts.row(l) {
+                if let Some(m) = Many::read(l) {
+                    self.texts.many(&m).into_iter().for_each(|(r, undo)| self.take(p, r, undo, now));
+                } else if let Some((r, undo)) = self.texts.row(l) {
                     self.take(p, r, undo, now);
                 }
             });
@@ -515,7 +550,6 @@ fn last_lines(p: &Path, bytes: u64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     fn line(ts: u64, total: f64, more: &str) -> String {
         format!("{{\"ts\":{ts},\"total\":{total}{more}}}\n")
     }
@@ -564,6 +598,44 @@ mod tests {
         let o = s.overview(&d, now as f64);
         assert_eq!((total(&o.rows), o.open.len()), (4, 0));
         assert!(s.overview(&d, now as f64 + 400.0).sessions.is_empty(), "a game last seen 7 minutes ago is not running");
+    }
+    /// The same programs as a line for each row and as lines of many: the same rows, counts and changes in place.
+    #[test]
+    fn a_line_of_many_counts_as_its_rows() {
+        let now = 1_800_000_000u64;
+        let read = |name: &str, text: String| {
+            let d = paceline::util::test_dir(name);
+            std::fs::create_dir_all(d.join("store")).unwrap();
+            std::fs::write(d.join("store").join(format!("journal-{}.jsonl", paceline::util::day_string(now))), text).unwrap();
+            let o = Store::default().overview(&d, now as f64);
+            let n = |k: &str, e: &str| total(o.rows.iter().filter(|r| &*r.kind == k && &*r.exe == e));
+            (["a.exe", "b.exe"].map(|e| (n("live", e), n("dropped", e))), o.open.iter().map(|r| (r.id, r.pid, r.exe.to_string(), what_is(&r.action))).collect::<Vec<_>>(), o.rows.len())
+        };
+        fn what_is(a: &Value) -> String {
+            a.to_string()
+        }
+        let one = |id: u64, ts: u64, kind: &str, i: u64, act: Value, of: Value| json!({"id": id, "ts": ts, "pid": 50 + i, "exe": (["a.exe", "b.exe"][i as usize % 2]), "kind": kind, "feature": "calm", "reason": "r", "before": "", "action": act, "undo_of": of}).to_string() + "\n";
+        let acts = [json!({"restrain": "calm"}), json!({"cpu_sets": [1, 2]})];
+        let mut a = String::new();
+        for i in 0..200u64 {
+            for (k, act) in acts.iter().enumerate() {
+                a += &one(1 + i * 2 + k as u64, now - 90, "live", i, act.clone(), Value::Null);
+            }
+        }
+        for i in 0..190u64 {
+            for (k, act) in acts.iter().enumerate() {
+                a += &one(1_000 + i * 2 + k as u64, now - 30, "dropped", i, act.clone(), json!(1 + i * 2 + k as u64));
+            }
+        }
+        let many = |id: u64, ts: u64, more: &str| format!("{{\"id\":{id},\"ts\":{ts},\"kind\":\"many\",\"feature\":\"calm\",\"pid\":0,\"exe\":\"\",\"action\":\"report\",\"reason\":\"r\",\"before\":\"\",{more}}}\n");
+        let new: Vec<Value> = (0..200u64).map(|i| json!([1 + i * 2, 50 + i, 5, (["a.exe", "b.exe"][i as usize % 2])])).collect();
+        let gone = |r: u64| (0..190u64).filter(|i| i % 2 == r).map(|i| json!([1 + i * 2, 2 + i * 2])).collect::<Vec<_>>();
+        let b = many(400, now - 90, &format!("\"act\":{},\"cores\":[1,2],\"cores_why\":\"r\",\"new\":{}", acts[0], json!(new))) + &many(1_379, now - 30, &format!("\"gone\":{}", json!({"a.exe": gone(0), "b.exe": gone(1)})));
+        assert!(b.len() * 9 < a.len(), "{} of {} bytes", b.len(), a.len());
+        let (x, y) = (read("window-one", a), read("window-many", b));
+        assert_eq!((&x.0, &x.1), (&y.0, &y.1));
+        assert_eq!(x.0, [(200, 190); 2]);
+        assert!(x.1.len() == 20 && x.2 <= 8 && y.2 <= 8, "a hundred programs slowed and moved are a few rows in memory: {} and {}", x.2, y.2);
     }
     /// Alike rows of the same second are one with their count; what closes a change is found over files and in rows
     /// merged away; a file that is gone or started over, and a clock set back, leave nothing behind.

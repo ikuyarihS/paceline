@@ -75,13 +75,15 @@ fn lead(a: &App, find: &str) -> Node {
     let Some(v) = &l.view else { return text(reads, MD, C::T1).strong().live().m(0.0, -SP2, 0.0, SP3) };
     // where "all" begins is said: an older file that is gone leaves no other trace
     let span = if v.ask.range + 1 == SPAN.len() { format!("{}, from {}", SPAN[v.ask.range], day_hm(v.from)) } else { SPAN[v.ask.range].into() };
-    let all = format!("{} in {span}.", of_all(v.all));
+    // what was only seen is no action
+    let seen = |n: usize| if n > 0 { format!(" Also seen: an app in front did not respond{}.", if n == 1 { String::new() } else { format!(", {} times", many_of(n)) }) } else { String::new() };
+    let all = format!("{} in {span}.", of_all(v.all - v.seen.1));
     let n = if v.ask.data && v.ask.log > 0 {
         format!("{} of \"{}\" in {span}.", count2(v.raw.len(), "line", "lines"), LOGS[v.ask.log].1)
     } else if l.filtered(find) {
-        format!("{} of {all}", many_of(v.n))
+        format!("{} of {all}{}", many_of(v.n - v.seen.0), seen(v.seen.0))
     } else {
-        all
+        all + &seen(v.seen.1)
     };
     let more = if l.waits() { reads } else if v.ask.data && v.ask.log > 0 { "As they are stored.".into() } else if v.ask.data { format!("{} as they are stored.", count2(v.raw.len(), "line", "lines").replacen(&v.raw.len().to_string(), &many_of(v.raw.len()), 1)) } else { "Each action is its own row; when and how it ended is on the same row.".into() };
     said(&n, &more, MD, C::T1).live().m(0.0, -SP2, 0.0, SP3)
@@ -399,6 +401,7 @@ fn lasted(v: &View, r: &Row, engine_up: bool) -> (String, String) {
     let end = v.end(r);
     let w = v.what(r);
     match v.ended(r) {
+        _ if w.seen() => end.map_or(("not known".into(), String::new()), |e| (long(r.end as f64), e.reason.to_lowercase())),
         1 if w.by_handle && !engine_up => ("until Paceline stopped".into(), "Windows let it go on".into()),
         1 => (long(v.now), "still in place".into()),
         // the end alone: its beginning is not on disk

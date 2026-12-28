@@ -476,6 +476,7 @@ pub struct Snap {
     pub ready: u32,
     /// files, events and other processes it has open
     pub handles: u32,
+    pub threads: u32,
 }
 impl Snap {
     /// The same figures `usage` reads by opening the process.
@@ -531,6 +532,7 @@ pub fn snapshot() -> Vec<Snap> {
             write_bytes: u64_at(240),
             private: u64_at(184),
             handles: u32_at(96),
+            threads: u32_at(4),
             // SYSTEM_THREAD_INFORMATION follows, 80 bytes each, the state at 68: 1 ready, 7 deferred ready
             ready: (0..u32_at(4) as usize).map(|t| 256 + t * 80 + 68).filter(|o| off + o + 4 <= end && matches!(u32_at(*o), 1 | 7)).count() as u32,
         });

@@ -1,5 +1,5 @@
 //! The Overview: what Paceline is doing, what is affected, what needs the owner. A status card with four counts, "Did your
-//! PC choke today?", what is paused, Needs your action and Needs your attention, a tile per part and plugin, what is
+//! PC choke today?", the restart of Explorer, what is paused, Needs your action and Needs your attention, a tile per part and plugin, what is
 //! changed now, the last day's changes and undos, and Paceline's own cost. Data: the engine's status while it answers, and
 //! the files on disk always, so the page says what is true while Paceline is off. The load card is busy.rs.
 use super::super::charts::*;
@@ -56,6 +56,7 @@ pub fn page(a: &App) -> Node {
     // first: only the banners stand above it (a lost engine; in a narrow window also a change that could not be undone)
     let mut v = vec![busy::page(a), hero(a, &acts, &notes)];
     v.extend(choke(a, st));
+    v.push(explorer(a));
     v.extend(paused(a, st));
     v.push(two(0.5, card("Needs your action", vec![items(acts, true)]), card("Needs your attention", vec![items(notes, false)])));
     v.extend(care::jobs_card(a, st));
@@ -433,6 +434,38 @@ fn choke(a: &App, st: &Value) -> Option<Node> {
     Some(card("Did your PC choke today?", v))
 }
 
+// ---------- restart Explorer ----------
+
+/// The same code as `paceline explorer restart` (src/explorer.rs). The first click asks, in place (no dialog).
+fn explorer(a: &App) -> Node {
+    let runs = a.busy("explorer");
+    if a.l.explorer_ask && !runs {
+        let copy = if a.headless { a.l.explorer_copy } else { paceline::explorer::copying() };
+        let mut v = vec![text("Restart Explorer now?", MD, C::T1).strong().live()];
+        if copy {
+            v.push(text("Explorer is copying, moving or deleting files right now. A restart stops that half way.", MD, C::Warn).strong().live().top(SP1));
+        }
+        v.push(text("The taskbar disappears for a few seconds and open folder windows close. A file copy that is running in Explorer stops.", MD, C::T1).top(SP1));
+        v.push(wrap(SP2, SP2, vec![primary("explorer-now", "Restart now", restart_explorer), secondary("explorer-cancel", "Cancel", |a| a.l.explorer_ask = false)]).top(SP3));
+        return card("Taskbar and folder windows", v);
+    }
+    let words = if runs {
+        "Explorer is restarting. The taskbar comes back in a few seconds."
+    } else if !a.l.explorer_say.is_empty() {
+        a.l.explorer_say.as_str()
+    } else {
+        "When the taskbar, the desktop or folder windows are slow, a restart of Explorer can help. Your other programs stay open."
+    };
+    let words = text(words, MD, C::T1).live();
+    let button = secondary("explorer-ask", if runs { "Restarting Explorer" } else { "Restart Explorer" }, |a| a.l.explorer_ask = true).off(runs);
+    card("Taskbar and folder windows", vec![if a.narrow() { col(vec![words, button.top(SP3)]) } else { row(SP4, vec![words.star().mid(), button.mid()]) }])
+}
+fn restart_explorer(a: &mut App) {
+    a.l.explorer_ask = false;
+    let go = a.explorer;
+    a.act("explorer", go, |a, r| a.l.explorer_say = r.unwrap_or_else(|e| e));
+}
+
 // ---------- what is paused ----------
 
 pub fn paused_groups(st: &Value) -> &[Value] {
@@ -669,6 +702,52 @@ fn legend() -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// One question, then one restart, however often it is clicked while that runs.
+    #[test]
+    fn explorer_is_asked_for_once_and_restarted_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        fn all(n: &Node, o: &mut String) {
+            *o += &(n.words() + "\n");
+            n.kids.iter().for_each(|k| all(k, o));
+        }
+        let read = |a: &App| {
+            let mut o = String::new();
+            all(&a.root, &mut o);
+            o
+        };
+        for w in [366.0, 1040.0] {
+            let was = RAN.load(SeqCst);
+            let mut a = App::new(true, false, w);
+            a.explorer = || {
+                RAN.fetch_add(1, SeqCst);
+                Ok("back".into())
+            };
+            a.build();
+            assert!(a.rect("explorer-now").is_none());
+            a.press("explorer-ask");
+            assert!(read(&a).contains("open folder windows close") && !read(&a).contains("right now. A restart stops that"));
+            a.press("explorer-cancel");
+            assert!(a.rect("explorer-now").is_none() && !a.busy("explorer"));
+            a.press("explorer-ask");
+            a.l.explorer_copy = true;
+            a.build();
+            assert!(read(&a).contains("Explorer is copying, moving or deleting files right now"));
+            assert_eq!(RAN.load(SeqCst), was, "asked, nothing done yet");
+            a.press("explorer-now");
+            assert!(a.busy("explorer") && read(&a).contains("Explorer is restarting."));
+            // the button is off, and a click that was on its way does nothing twice
+            a.press("explorer-ask");
+            assert!(!a.l.explorer_ask);
+            restart_explorer(&mut a);
+            let t = std::time::Instant::now();
+            while RAN.load(SeqCst) == was && t.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(RAN.load(SeqCst), was + 1);
+        }
+    }
     #[test]
     fn an_old_fan_warning_goes_with_its_plugin() {
         let bus = |age: f64| serde_json::json!({"signals": {"fans.warnings": {"value": [{"level": "warn", "message": "hot"}], "from": "fans", "age_s": age}}});

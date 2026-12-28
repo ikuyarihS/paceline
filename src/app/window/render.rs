@@ -423,6 +423,12 @@ fn main_states(s: &mut Set, fdir: &Path) {
     });
     s.four("overview-attention-clear", OVERVIEW, &|a| a.l.hide_notes = true);
     s.four("overview-switched", OVERVIEW, &|a| super::pages::say(a, "Paceline is on: it watches your PC and acts again. Data shows here in a few seconds."));
+    // the restart of Explorer: asked, asked while a copy runs, running, done, failed
+    s.four("overview-explorer-ask", OVERVIEW, &|a| a.l.explorer_ask = true);
+    s.four("overview-explorer-ask-copy", OVERVIEW, &|a| (a.l.explorer_ask, a.l.explorer_copy) = (true, true));
+    s.four("overview-explorer-runs", OVERVIEW, &|a| a.l.busy.push("explorer".into()));
+    s.four("overview-explorer-done", OVERVIEW, &|a| a.l.explorer_say = "Explorer is back after 7 s. Windows had not started it again after 5 s, so Paceline did. Before and now: handles 9120 and 2480, threads 212 and 96, RAM 812 MB and 164 MB.".into());
+    s.four("overview-explorer-failed", OVERVIEW, &|a| a.l.explorer_say = "Explorer did not come back. Press Ctrl+Shift+Esc, choose Run new task, type explorer and press Enter.".into());
     // every range pill in each of its looks: chosen, under the pointer, with the keyboard, plain
     for r in 0..4 {
         let looks = move |a: &mut App| a.look(&format!("range-{}", (r + 1) % 4), &format!("range-{}", (r + 2) % 4));

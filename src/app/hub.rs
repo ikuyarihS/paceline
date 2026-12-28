@@ -300,7 +300,8 @@ impl Worker {
             return;
         }
         let Some((h, p)) = kin::window_of(&window_class()) else { return };
-        if p == pid && self.window_quiet.look(now, kin::answers(h, 2000), WINDOW_HUNG) {
+        // (closed while it restarts Explorer, it finishes that first and answers nobody meanwhile: that is no hang)
+        if p == pid && self.window_quiet.look(now, kin::answers(h, 2000) || paceline::explorer::running(), WINDOW_HUNG) {
             log("the window did not answer for 30 s: ended and opened again");
             self.window_quiet = Silence::default();
             kin::end(pid, &dir().join("PacelineApp.exe"));
@@ -454,6 +455,11 @@ fn open_window() {
     let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(wait);
 }
 fn end_window() -> bool {
+    // it restarts Explorer just now: ended half way, the desktop could stay empty. (Shorter than the launcher's patience)
+    let t = std::time::Instant::now();
+    while paceline::explorer::running() && t.elapsed().as_secs() < 45 {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let pid = WINDOW.load(SeqCst);
     pid != 0 && kin::end(pid, &dir().join("PacelineApp.exe"))
 }

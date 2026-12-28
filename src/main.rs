@@ -25,6 +25,8 @@ const USAGE: &str = "paceline <command>
   jobs test <minutes>|off     test it: on and off in turns of that many minutes (scripts/limit-report.mjs reads the result)
   jobs never-pause <id> <name> | jobs may-pause <id>   a server that is never paused (the ids: Overview, Your background jobs)
   leaks ignore|watch <program>   do not tell / tell again when that program keeps growing
+  explorer restart            restart Windows Explorer now, without asking: the taskbar is gone for a few seconds, folder
+                              windows close, a file copy that runs in Explorer stops
   update check                check GitHub releases now; a newer one is downloaded and verified, not applied
   update apply                make the downloaded update current (it starts at the next engine start)
   update rollback             go back to N-1
@@ -89,6 +91,8 @@ fn main() {
             )
         }
         Some("jobs" | "leaks") => choose_cmd(&root, &args),
+        Some("explorer") if args.len() == 2 && args[1] == "restart" => paceline::explorer::restart_command(&root).map(|w| println!("{w}")),
+        Some("explorer") => Err("usage: paceline explorer restart".into()),
         Some("update") if args.get(1).map(|s| s.as_str()) == Some("check") => update_check(&root),
         Some("update") if args.get(1).map(|s| s.as_str()) == Some("apply") => {
             updater::apply_ready(&root).map(|v| match v {

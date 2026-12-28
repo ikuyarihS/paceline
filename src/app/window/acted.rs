@@ -32,7 +32,7 @@ const NONE: u32 = u32::MAX;
 /// The clock can be set back a little: reading starts this many seconds before the range.
 const SLACK: f64 = 1800.0;
 const PART: u64 = 4 << 20;
-/// A row that is no line of the actions' own log (a memory clean has no number).
+/// A row that is no line of the actions' own log (a memory clean and a restart of Explorer have no number).
 const OTHER_LOG: u64 = 1 << 63;
 
 /// A long list in parts: what the page shows shares them, and adding to the list copies only the last part.
@@ -127,6 +127,7 @@ pub fn part_of(feature: &str) -> String {
     match feature {
         "memory" => "Memory".into(),
         "recording" => "Recording goes first".into(),
+        "explorer" => "Restart Explorer".into(),
         f => part_name(f),
     }
 }
@@ -213,7 +214,8 @@ struct Src {
     path: PathBuf,
     /// read up to here; none = only looked into for the start of a change
     at: Option<u64>,
-    clean: bool,
+    /// which of ACTIONS it is of
+    log: usize,
 }
 
 /// What was read of the log.
@@ -241,7 +243,9 @@ fn day_words(d: i64) -> String {
     format!("{} to {}", day_hm(t), day_hm(t + 86400.0))
 }
 /// The logs the table, the picture and the actions' plain data are made of: what one of them lacks is said for all three.
-const ACTIONS: [&str; 2] = ["journal", "cleans"];
+/// Of the events only the restarts of Explorer (src/explorer.rs).
+const ACTIONS: [&str; 3] = ["journal", "cleans", "events"];
+const RESTART: &[u8] = b"\"explorer\":{";
 /// The days one log has a file for; an emptied one holds no more than a missing one.
 fn days_of(dir: &Path, kind: &str) -> Vec<i64> {
     files(&dir.join("store"), kind).into_iter().filter(|f| std::fs::metadata(&f.0).is_ok_and(|m| m.len() > 0)).map(|f| f.1).collect()
@@ -285,16 +289,16 @@ impl Index {
     fn read(&mut self, tick: &mut dyn FnMut(f32) -> bool) -> bool {
         let since = self.from - SLACK;
         self.unread.clear();
-        for clean in [false, true] {
-            for (path, day) in files(&self.dir.join("store"), if clean { "cleans" } else { "journal" }) {
+        for (log, name) in ACTIONS.into_iter().enumerate() {
+            for (path, day) in files(&self.dir.join("store"), name) {
                 let known = self.files.iter().position(|f| f.path == path);
                 if (day + 1) as f64 * 86400.0 <= since || known.is_some_and(|i| self.files[i].at.is_some()) {
                     continue;
                 }
-                let at = Some(if day as f64 * 86400.0 >= since || clean { 0 } else { seek(&path, &|h| h.ts < since).unwrap_or(0) });
+                let at = Some(if day as f64 * 86400.0 >= since || log > 0 { 0 } else { seek(&path, &|h| h.ts < since).unwrap_or(0) });
                 match known {
                     Some(i) => self.files[i].at = at,
-                    None => self.files.push(Src { path, at, clean }),
+                    None => self.files.push(Src { path, at, log }),
                 }
             }
         }
@@ -303,7 +307,7 @@ impl Index {
         let (mut done, mut late, mut b) = (0u64, Vec::new(), Vec::new());
         for i in 0..self.files.len() {
             let Some(mut at) = self.files[i].at else { continue };
-            let (path, clean) = (self.files[i].path.clone(), self.files[i].clean);
+            let (path, log) = (self.files[i].path.clone(), self.files[i].log);
             let mut fs = match std::fs::File::open(&path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -329,7 +333,7 @@ impl Index {
                 }
                 let mut o = at;
                 for l in b[..end].split_inclusive(|c| *c == b'\n') {
-                    if !l.iter().all(|c| c.is_ascii_whitespace()) && !self.line(l, clean, i as u16, o as u32, &mut late) {
+                    if !l.iter().all(|c| c.is_ascii_whitespace()) && !self.line(l, log, i as u16, o as u32, &mut late) {
                         self.broken += 1;
                     }
                     o += l.len() as u64;
@@ -374,8 +378,19 @@ impl Index {
         w
     }
     /// One line into the rows; false = it cannot be read.
-    fn line(&mut self, l: &[u8], clean: bool, file: u16, off: u32, late: &mut Vec<Late>) -> bool {
-        if clean {
+    fn line(&mut self, l: &[u8], log: usize, file: u16, off: u32, late: &mut Vec<Late>) -> bool {
+        if log == 2 {
+            if !l.windows(RESTART.len()).any(|w| w == RESTART) {
+                return true;
+            }
+            let Ok(e) = serde_json::from_slice::<Value>(l) else { return false };
+            let (Some(ts), Some((ok, why))) = (e["ts"].as_f64(), paceline::explorer::told(&e)) else { return false };
+            let did = self.text("restarted Explorer");
+            let what = self.whats.push(What { kind: if ok { "live" } else { "failed" }.into(), feature: "explorer".into(), exe: "explorer.exe".into(), reason: why.into(), did, cat: if ok { 4 } else { 6 }, by_handle: false });
+            self.rows.push(Row { id: OTHER_LOG | (file as u64) << 40 | off as u64, ts: ts as u32, end: 0, pid: 0, what, end_what: NONE, off, end_off: 0, file, end_file: 0 });
+            return true;
+        }
+        if log == 1 {
             let Ok(c) = serde_json::from_slice::<Clean>(l) else { return false };
             let kind = if c.left_out { "shadow" } else { "live" };
             let reason: Arc<str> = if c.left_out { "left out on purpose, to measure whether cleaning helps".into() } else { format!("memory {:.0}% in use", c.used_pct).into() };
@@ -458,7 +473,7 @@ impl Index {
             let file = match self.files.iter().position(|f| f.path == *path) {
                 Some(i) => i,
                 None => {
-                    self.files.push(Src { path: path.clone(), at: None, clean: false });
+                    self.files.push(Src { path: path.clone(), at: None, log: 0 });
                     self.files.len() - 1
                 }
             } as u16;
@@ -688,7 +703,7 @@ fn cat_of(w: &Many<What>, r: &Row) -> usize {
 }
 fn ended(w: &Many<What>, r: &Row) -> usize {
     let a = w.get(r.what);
-    let e = if &*a.kind != "live" { a } else if r.end_what != NONE { w.get(r.end_what) } else if &*a.feature == "memory" { return 5 } else { return 1 };
+    let e = if &*a.kind != "live" { a } else if r.end_what != NONE { w.get(r.end_what) } else if matches!(&*a.feature, "memory" | "explorer") { return 5 } else { return 1 };
     match &*e.kind {
         "undo" => 2,
         "dropped" if ["exited", " is gone", " is now "].iter().any(|x| e.reason.contains(x)) => 3,
@@ -760,7 +775,8 @@ impl Index {
         }
         v
     }
-    /// The lines of these actions (a memory clean has its one line in its own log), each in the range by its own time.
+    /// The lines of these actions (a memory clean and a restart have their one line in another log), each in the range by its
+    /// own time.
     fn raw(&self, keep: &[u32], from: f64, q: &Ask) -> Vec<Raw> {
         let ok = |t: u32| t as f64 >= from && q.window.is_none_or(|(a, b)| t >= a && t <= b);
         let mut v = Vec::new();
@@ -988,7 +1004,9 @@ impl Index {
                 }
             }
         }
-        v.extend(no_file(&self.dir, ACTIONS[1], "memory cleans have", from, now));
+        // one note for both: a quiet day has neither
+        let none: Vec<String> = [(ACTIONS[1], "memory cleans have"), (ACTIONS[2], "restarts of Explorer have")].iter().filter_map(|(k, w)| no_file(&self.dir, k, w, from, now)).map(|n| n.trim_end_matches('.').to_string()).collect();
+        v.extend((!none.is_empty()).then(|| none.join("; ") + "."));
         v.extend(self.unread.iter().cloned());
         if self.broken > 0 {
             v.push(damaged(self.broken));
@@ -1536,6 +1554,37 @@ mod tests {
         assert_eq!(x.look(), None);
         std::fs::remove_file(d.join("store").join(format!("journal-{}.jsonl", paceline::util::day_string(T0 - 86400)))).unwrap();
         assert_eq!(load(&d, 0, T0 + 3000).view(&q(0), T0 as f64 + 3000.0).n, 1);
+    }
+    /// A restart of Explorer is a line among Paceline's own events: a row like any other; the other events are none.
+    #[test]
+    fn a_restart_of_explorer_is_a_row_and_other_events_are_not() {
+        let (d, file) = store("acted-explorer");
+        file(T0, &row(1, T0 + 10, "live", "a.exe", None));
+        let sum = |h: u32| json!({"processes": 1, "handles": h, "threads": 50, "ram_mb": 100});
+        let ok = json!({"ts": T0 + 20, "event": "Explorer restarted", "explorer": {"by": "button", "secs": 6.5, "started_by": "Paceline", "before": sum(9000), "after": sum(2000), "left": 0, "error": null}}).to_string();
+        let no = json!({"ts": T0 + 30, "event": "Explorer restart failed", "explorer": {"by": "command", "secs": null, "before": sum(9000), "after": sum(0), "left": 0, "error": "Explorer did not come back."}}).to_string();
+        let ev = d.join("store").join(format!("events-{}.jsonl", paceline::util::day_string(T0)));
+        let other = json!({"ts": T0 + 15, "event": "a program keeps growing", "leak": {"exe": "explorer.exe"}}).to_string();
+        std::fs::write(&ev, format!("{other}\n{ok}\n")).unwrap();
+        let now = T0 as f64 + 100.0;
+        let mut x = load(&d, 2, T0 + 100);
+        assert_eq!(x.view(&q(2), now).n, 2);
+        std::fs::write(&ev, format!("{other}\n{ok}\n{no}\n")).unwrap();
+        assert_eq!(x.look(), Some(true), "one more while the page is open");
+        let v = x.view(&Ask { part: Some("Restart Explorer".into()), ..q(2) }, now);
+        let got: Vec<_> = v.rows().map(|r| (v.done(r), v.what(r).reason.to_string(), v.cat(r), v.ended(r))).collect();
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].0.as_str(), got[0].1.as_str(), got[0].2, got[0].3), ("Failed, not restarted Explorer", "asked for with the command; Explorer did not come back.", 6, 5));
+        assert!(got[1].0 == "Restarted Explorer" && got[1].1.contains("the button; back after 6.5 s, started by Paceline; handles 9000 before, 2000 after") && (got[1].2, got[1].3) == (4, 5), "{got:?}");
+        assert_eq!(x.broken, 0);
+        // its stored line is in the actions' plain data
+        let v = x.view(&Ask { data: true, ..q(2) }, now);
+        assert!(v.len() == 3 && lines(&v, 0).1[0] == no);
+        // the file is gone: not without a word
+        let said = v.notes;
+        std::fs::remove_file(&ev).unwrap();
+        let v = load(&d, 2, T0 + 100).view(&q(2), now);
+        assert!(v.n == 1 && v.notes != said && v.notes.iter().any(|n| n.contains("restarts of Explorer have no file")), "{:?}", v.notes);
     }
     #[test]
     fn a_missing_day_is_named() {

@@ -1,6 +1,6 @@
 [package]
 name = "paceline"
-version = "0.4.12"
+version = "0.4.13"
 edition = "2021"
 license = "MIT"
 description = "Paceline: adaptive process control for Windows with a learning core"
@@ -68,6 +68,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Power",
   "Win32_System_Performance",
   "Win32_System_RemoteDesktop",
+  # the user's own variables for an Explorer that Paceline starts: src/explorer.rs
+  "Win32_System_Environment",
   "Win32_System_LibraryLoader",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Shell",

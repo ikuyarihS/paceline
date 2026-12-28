@@ -66,6 +66,10 @@ pub struct Local {
     pub game_say: String,
     pub mem_say: String,
     pub ov_say: String,
+    /// "Restart Explorer" was clicked: it is asked once; a render: a copy runs meanwhile
+    pub explorer_ask: bool,
+    pub explorer_copy: bool,
+    pub explorer_say: String,
     /// the Decisions log: what it shows, and how
     pub acted: acted::Acted,
     /// a render: every note dismissed
@@ -95,6 +99,8 @@ pub struct App {
     later: Vec<Later>,
     access: Option<access::Access>,
     pub headless: bool,
+    /// restarts Windows' Explorer; without a window (a picture, a test) never the real one
+    pub explorer: fn() -> Result<String, String>,
     back: Option<Back>,
 }
 /// The bitmap the window is drawn in before it is shown (no flicker).
@@ -167,7 +173,7 @@ pub fn system_dark() -> bool {
 impl App {
     pub fn new(headless: bool, dark: bool, w: f32) -> App {
         let g = Gfx::new().expect("Windows' drawing (Direct2D) did not start");
-        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: WIN_H, scroll: 0.0, height: 0.0, page: 0, d: Data::default(), l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, back: None }
+        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: WIN_H, scroll: 0.0, height: 0.0, page: 0, d: Data::default(), l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, explorer: if headless { || Err("no window, no restart".into()) } else { || paceline::explorer::restart(&root(), "button") }, back: None }
     }
     /// The width of a card's content on this page.
     pub fn inner(&self) -> f32 {
@@ -213,6 +219,7 @@ impl App {
                 acted::close(self);
             }
             (self.page, self.scroll) = (i, 0.0);
+            self.l.explorer_ask = false;
             self.l.say.clear();
             self.l.said = None;
             data::look_now(i);

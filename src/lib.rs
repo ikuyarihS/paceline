@@ -5,6 +5,8 @@ pub mod bus;
 pub mod collectors;
 pub mod config;
 pub mod engine;
+#[cfg(windows)]
+pub mod explorer;
 pub mod feel;
 pub mod governor;
 pub mod helper_install;

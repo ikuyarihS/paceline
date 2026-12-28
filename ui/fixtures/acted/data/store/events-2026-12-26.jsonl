@@ -1,3 +1,5 @@
 {"event":"config reloaded","probation":false,"ts":1798247200}
 {"event":"a slow step held up the samples","ms":1277,"step":"programs","ts":1798263200}
 {"event":"update check","result":"Ok(None)","ts":1798272600}
+{"event":"Explorer restarted","explorer":{"after":{"handles":2480,"processes":1,"ram_mb":164,"threads":96},"before":{"handles":9120,"processes":3,"ram_mb":812,"threads":212},"by":"button","error":null,"left":0,"secs":6.8,"started_by":"Paceline"},"ts":1798274700}
+{"event":"Explorer restart failed","explorer":{"after":{"handles":0,"processes":0,"ram_mb":0,"threads":0},"before":{"handles":7300,"processes":1,"ram_mb":610,"threads":180},"by":"command","error":"Explorer did not come back. Press Ctrl+Shift+Esc, choose Run new task, type explorer and press Enter.","left":0,"secs":null,"started_by":null},"ts":1798275000}

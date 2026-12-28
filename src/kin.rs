@@ -2,6 +2,7 @@
 //! or a forced end: Windows closes the owner's job object then, and that ends whatever is in it.
 //! Three programs are on purpose in nobody's job: the starter, the launcher and the engine. A crash
 //! of the tray program must never stop the engine, and an engine that is killed leaves apps slowed.
+//! (An Explorer that Paceline starts again is Windows' own and in no job of ours either: src/explorer.rs.)
 //! Instead the engine watches its launcher and, when that is gone, undoes everything and ends (Owner).
 //!
 //! A part that stops answering is ended and started again: the engine by the launcher (Beat), the

@@ -374,6 +374,7 @@ fn status(root: &Path) -> Result<(), String> {
     let file = if h.pause_file.is_empty() { "none" } else if paceline::engine::pause_file_name(&h.pause_file).is_some() { "there: jobs are held" } else { "not there" };
     let log = if h.log_file.is_empty() { "none" } else { &h.log_file };
     println!("your jobs: {} job patterns, busy-disk hold {}, memory rule {}, low priority {}, jobs under claude.exe {}, pause file {file}, log {log}", h.roots().len(), on(h.disk), on(h.memory), on(h.low_priority), if h.claude_jobs { "held too" } else { "left out" });
+    println!("paused jobs leave memory: {}", on(h.free_memory));
     let (c, warning) = paceline::config::Choices::load_checked(&d, None);
     println!("heavy jobs wait for RAM: {}{}{}", on(c.start_limit), if c.test_minutes(paceline::util::now_secs()) > 0 { format!(", tested in blocks of {} minutes", c.start_test_minutes) } else { String::new() }, warning.map(|w| format!(" (warning: {w})")).unwrap_or_default());
     let journal = paceline::shadow::read_rows(store.read_stored("journal"));
@@ -793,7 +794,7 @@ fn sign_file(keyfile: &str, file: &str) -> Result<(), String> {
 }
 
 fn aggregate(stats: &str, seq: &str, out: &str) -> Result<(), String> {
-    let t = std::fs::read_to_string(stats).map_err(|e| e.to_string())?;
+    let t = paceline::util::read_lines(std::path::Path::new(stats)).map_err(|e| e.to_string())?;
     let recs: Vec<paceline::pack::StatsRecord> = t.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let (priors, rejected) = paceline::pack::aggregate(&recs);
     for r in &rejected {

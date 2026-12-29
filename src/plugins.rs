@@ -182,9 +182,9 @@ pub mod fans {
             head.push_str(String::from_utf8_lossy(&first[..n]).lines().next()?);
             let len = f.metadata().ok()?.len();
             f.seek(SeekFrom::Start(len.saturating_sub(4096))).ok()?;
-            let mut tail = String::new();
-            f.read_to_string(&mut tail).ok()?;
-            let last = tail.lines().rev().find(|l| !l.trim().is_empty())?.to_string();
+            let mut tail = Vec::new();
+            f.read_to_end(&mut tail).ok()?;
+            let last = String::from_utf8_lossy(&tail).lines().rev().find(|l| !l.trim().is_empty())?.to_string();
             Some(format!("{head}\n{last}"))
         });
         let mut s = signals(rd("fan-status.json").as_deref(), rd("fan-auto.json").as_deref(), rd("fan-live.json").filter(|_| new("fan-live.json")).as_deref(), csv.as_deref(), fresh);

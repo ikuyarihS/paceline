@@ -143,6 +143,26 @@ pub struct Target {
     /// Process creation time (100 ns, 0 = unknown): pid + exe + creation time identify the
     /// process an undo may write to.
     pub created: u64,
+    /// What is typed or clicked goes through it: by its name (`input_program`), or because Windows lets it drive the
+    /// input of other programs (live::ui_access).
+    pub input: bool,
+}
+
+/// Keyboard, mouse and typing programs, by the start of their name: never slowed and never paused, whatever chokes.
+const INPUT: &[&str] = &[
+    // makers of keyboards, mice and pens
+    "razer", "rz", "lghub", "logi_", "logibolt", "logicapture", "logioptions", "logipluginservice", "logitech", "lcore.exe", "setpoint", "khalmnpr", "corsair", "icue", "steelseries",
+    "hyperx", "ngenuity", "roccat", "wootility", "glorious core", "armourycrate", "wacom", "tabletdriver", "opentabletdriver", "syntp", "etdctrl",
+    // typing
+    "unikey", "evkey", "openkey", "gotiengviet", "vietkey", "ctfmon", "textinputhost", "tabtip", "osk.exe", "chsime", "chtime", "imebroker", "imecfmui", "googleime", "googlejapaneseinput", "mozc", "weasel", "sogou",
+    // remaps, macros, one keyboard for two PCs
+    "powertoys", "autohotkey", "kanata", "espanso", "phraseexpress", "textexpander", "sharpkeys", "xmousebuttoncontrol", "synergy", "barrier", "deskflow", "input-leap",
+];
+/// ...but not these of the same makers: a game booster and a browser.
+const NOT_INPUT: &[&str] = &["razercortex", "sogouexplorer"];
+pub fn input_program(exe: &str) -> bool {
+    let e = exe.to_ascii_lowercase();
+    INPUT.iter().any(|i| e.starts_with(i)) && !NOT_INPUT.iter().any(|i| e.starts_with(i))
 }
 
 /// Checked BEFORE any OpenProcess with write rights (PROCESS_SET_INFORMATION / SUSPEND_RESUME):
@@ -434,6 +454,17 @@ mod tests {
         g.known_games.clear();
         g.pids.insert(9);
         assert!(g.refuse(9, tool, ft(now - 600), now).is_some_and(|w| w.contains("is a game while")));
+    }
+
+    #[test]
+    fn keyboard_mouse_and_typing_programs_are_known_by_name() {
+        for e in ["RazerAppEngine.exe", "Razer Central.exe", "RzEngineMon.exe", "lghub_agent.exe", "LogiOptionsPlus.exe", "logioptionsplus_agent.exe", "iCUE.exe", "Corsair.Service.exe", "SteelSeriesGG.exe", "UniKeyNT.exe", "EVKey64.exe",
+            "OpenKey.exe", "PowerToys.KeyboardManagerEngine.exe", "AutoHotkey64.exe", "AutoHotkeyU32.exe", "ctfmon.exe", "TextInputHost.exe"] {
+            assert!(super::input_program(e) && crate::pressure::hands_off(e), "{e}");
+        }
+        for e in ["Telegram.exe", "chrome.exe", "login.exe", "node.exe", "code.exe", "logitheque.exe"] {
+            assert!(!super::input_program(e) && !crate::pressure::hands_off(e), "{e}");
+        }
     }
 
     use super::*;

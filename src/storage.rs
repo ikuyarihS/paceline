@@ -231,7 +231,7 @@ impl Store {
                     kept.push((d, p, s));
                     continue;
                 }
-                let Ok(t) = fs::read_to_string(&p) else {
+                let Ok(t) = crate::util::read_lines(&p) else {
                     kept.push((d, p, s));
                     continue;
                 };
@@ -291,7 +291,7 @@ impl Store {
             if !(n.starts_with("journal-") && n.len() == "journal-".len() + 16) {
                 continue;
             }
-            let Ok(t) = fs::read_to_string(&p) else { continue };
+            let Ok(t) = crate::util::read_lines(&p) else { continue };
             for l in t.lines() {
                 // many rows in one line
                 if let Some(m) = crate::shadow::Many::read(l) {
@@ -335,7 +335,7 @@ impl Store {
     pub fn last_stored(&self, kind: &str) -> Option<String> {
         let prefix = format!("{kind}-");
         self.files().into_iter().rev().filter(|f| f.1.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix) && n.len() == prefix.len() + 16)).find_map(|f| {
-            fs::read_to_string(&f.1).ok().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(String::from))
+            crate::util::read_lines(&f.1).ok().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(String::from))
         })
     }
     /// Every line of a kind that is on disk, oldest first (the RAM buffer excluded).
@@ -349,7 +349,7 @@ impl Store {
         for (day, p, _) in self.files() {
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if day >= min_day && n.starts_with(&prefix) && n.len() == prefix.len() + 16 {
-                if let Ok(t) = fs::read_to_string(&p) {
+                if let Ok(t) = crate::util::read_lines(&p) {
                     out.extend(t.lines().filter(|l| !l.trim().is_empty()).map(String::from));
                 }
             }
@@ -436,6 +436,44 @@ mod tests {
             }
             assert_eq!(fs::read_to_string(&p).unwrap(), "{\"id\": 1}\n{\"id\": 2, \"ki\n{\"id\":3}\n{\"id\":4}\n", "{kind}");
         }
+    }
+
+    /// The half line ends in the middle of a letter: the other lines of that day are read all the same.
+    #[test]
+    fn a_half_letter_hides_no_other_line() {
+        let d = crate::util::test_dir("halfletter");
+        let now = 20_000 * 86400 + 60;
+        let p = d.join(format!("events-{}.jsonl", crate::util::day_string(now)));
+        let mut b = "{\"id\":1,\"exe\":\"Trò.exe\"}\n{\"id\":2,\"exe\":\"Tr".as_bytes().to_vec();
+        b.push("ò".as_bytes()[0]);
+        fs::write(&p, b).unwrap();
+        append_all(&[(p, "{\"id\":3}\n".into())]).unwrap();
+        let ids: Vec<u64> = Store::new(&d, 30, u64::MAX).read_stored_since("events", 20_000).iter().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?["id"].as_u64()).collect();
+        assert_eq!(ids, [1, 3]);
+    }
+
+    /// A journal file with a change that is still applied stays, half a letter in it or not; the last line is found, and a
+    /// day at the edge of its time is trimmed.
+    #[test]
+    fn half_a_letter_costs_no_journal_and_no_trim() {
+        let d = crate::util::test_dir("halfpins");
+        let now = 20_000 * 86400 + 9 * 3600;
+        let day = |kind: &str, back: u64| d.join(format!("{kind}-{}.jsonl", crate::util::day_string(now - back * 86400)));
+        let half = |rows: &str| [rows.as_bytes(), "{\"id\":9,\"exe\":\"Tr".as_bytes(), &"ò".as_bytes()[..1], b"\n"].concat();
+        let (applied, closed) = (day("journal", 40), day("journal", 41));
+        fs::write(&applied, half("{\"id\":1,\"kind\":\"live\"}\n")).unwrap();
+        fs::write(&closed, half("{\"id\":2,\"kind\":\"live\"}\n{\"id\":3,\"kind\":\"undo\",\"undo_of\":2}\n")).unwrap();
+        let (edge, start) = (day("events", 30), 19_970 * 86400);
+        fs::write(&edge, half(&format!("{{\"ts\":{start},\"n\":1}}\n{{\"ts\":{},\"n\":2}}\n", start + 86000))).unwrap();
+        fs::write(day("events", 0), half("{\"n\":3}\n")).unwrap();
+        append_all(&[(day("events", 0), "{\"n\":4}\n".into())]).unwrap();
+        let mut s = Store::new(&d, 30, u64::MAX);
+        assert_eq!(s.journal_pins(), [applied.clone()].into());
+        assert_eq!(s.last_stored("events").as_deref(), Some("{\"n\":4}"));
+        s.purge(now);
+        assert!(applied.exists() && !closed.exists());
+        let t = crate::util::read_lines(&edge).unwrap();
+        assert!(t.contains("\"n\":2") && !t.contains("\"n\":1"), "{t}");
     }
 
     #[test]

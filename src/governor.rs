@@ -270,6 +270,184 @@ pub fn job_tree(
     s
 }
 
+/// What is known of a job of the last look.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Known {
+    born: u64,
+    /// `hold.exempt` covers it: that goes with it, and with what it starts.
+    exempt: bool,
+    /// The console it runs in (the pid of its conhost.exe). 0: none, or not known.
+    console: u32,
+    /// It was seen in the console of the job that started it.
+    shares: bool,
+}
+/// Our jobs of the last look. When the program that started one has ended, no tree leads to it any more; it is still one
+/// of our jobs when it runs in that program's console. One without a console, or with one of its own, was started to stand
+/// by itself: a background server that others use too (2026-12-29: one that every session's hooks wait for).
+#[derive(Default)]
+pub struct Orphans(HashMap<u32, Known>);
+impl Orphans {
+    /// Those of them whose parent has ended, and what a job started just before it ended itself, each with its exempt mark:
+    /// neither is in `tree`. `pairs`: the parents as Windows names them; `real`: collectors::real_children. A program a job
+    /// started that ended again between two looks is not known, so what that one left behind is not either.
+    pub fn heirs(&self, pairs: &[(u32, u32)], real: &[(u32, u32)], born: &dyn Fn(u32) -> Option<u64>, console: &dyn Fn(u32) -> u32, tree: &HashSet<u32>) -> HashMap<u32, bool> {
+        if self.0.is_empty() {
+            return HashMap::new();
+        }
+        let led: HashSet<u32> = real.iter().filter(|x| x.1 != 0).map(|x| x.0).collect();
+        let ours = |p: u32, up: u32| {
+            let b = born(p)?;
+            match self.0.get(&p).filter(|x| x.born == b) {
+                Some(x) => x.shares.then_some(x.exempt),
+                None => self.0.get(&up).filter(|x| x.born <= b && x.console != 0 && x.console == console(p)).map(|x| x.exempt),
+            }
+        };
+        pairs.iter().filter(|(p, _)| *p > 4 && !tree.contains(p) && !led.contains(p)).filter_map(|(p, up)| Some((*p, ours(*p, *up)?))).collect()
+    }
+    /// The jobs of this look, each with its exempt mark. `up`: the program that started one, while it runs.
+    pub fn note(&mut self, jobs: impl IntoIterator<Item = (u32, bool)>, born: &dyn Fn(u32) -> Option<u64>, up: &dyn Fn(u32) -> Option<u32>, console: &dyn Fn(u32) -> u32) {
+        let mut now: HashMap<u32, Known> = jobs
+            .into_iter()
+            .filter_map(|(p, exempt)| {
+                let b = born(p)?;
+                let was = self.0.get(&p).filter(|x| x.born == b).copied().unwrap_or_default();
+                Some((p, Known { born: b, exempt, console: if was.console != 0 { was.console } else { console(p) }, shares: was.shares }))
+            })
+            .collect();
+        let share: Vec<u32> = now.iter().filter(|(p, x)| x.console != 0 && up(**p).and_then(|u| now.get(&u)).is_some_and(|u| u.console == x.console)).map(|x| *x.0).collect();
+        share.iter().for_each(|p| now.get_mut(p).unwrap().shares = true);
+        self.0 = now;
+    }
+    /// For the next engine: pid, creation time and exempt mark of those that stay jobs when their parent ends. `of`: the
+    /// job patterns they were found by.
+    pub fn to_json(&self, of: &str) -> String {
+        let mut v: Vec<(u32, u64, bool)> = self.0.iter().filter(|x| x.1.shares).map(|(p, x)| (*p, x.born, x.exempt)).collect();
+        v.sort_unstable();
+        serde_json::json!({"of": of, "jobs": v}).to_string()
+    }
+    /// What the last engine knew: only the programs themselves (the creation time tells one from a later one with its pid),
+    /// not what they started since. Nothing when it was found by other patterns.
+    pub fn from_json(text: &str, of: &str) -> Orphans {
+        let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        let jobs: Vec<(u32, u64, bool)> = if v["of"] == of { serde_json::from_value(v["jobs"].clone()).unwrap_or_default() } else { vec![] };
+        Orphans(jobs.into_iter().map(|(p, born, exempt)| (p, Known { born, exempt, console: 0, shares: true })).collect())
+    }
+}
+
+/// What a program is that an ended job left behind, or one under it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Left {
+    /// The job's own work, as far as can be seen.
+    Work,
+    /// It serves others, stands by itself or has windows of its own, or nobody can say.
+    Free,
+    /// The conhost.exe of a console: never held for itself, others may write to it.
+    Console,
+}
+/// Which programs of the `heirs` and of what they started stay jobs. One `Free` among them and none of its tree does: what
+/// stands above a server or a game may have to read its output. What is in `tree` is a job by itself.
+pub fn own_work(heirs: impl IntoIterator<Item = u32>, real: &[(u32, u32)], tree: &HashSet<u32>, what: &dyn Fn(u32) -> Left) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for h in heirs {
+        let all: Vec<(u32, Left)> = crate::collectors::descendants(real, &HashSet::from([h])).into_iter().filter(|p| !tree.contains(p)).map(|p| (p, what(p))).collect();
+        if all.iter().all(|x| x.1 != Left::Free) {
+            out.extend(all.iter().filter(|x| x.1 == Left::Work).map(|x| x.0));
+        }
+    }
+    out
+}
+
+/// Pipes a program has for itself and its own children, or that every program of its kind has: node's, Python's and older
+/// Rust's between processes, those of the Git shells, PowerShell's and .NET's for a debugger.
+fn own_pipe(name: &str) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    name.is_empty() || R.get_or_init(|| regex::Regex::new(r"(?i)^\\?(uv\\|pyc-\d|python-pipe-\d|__rust_anonymous_pipe|(msys|cygwin)-|[0-9a-f]{16}-\d+-pipe-|PSHost\.|dotnet-diagnostic-|clr-debug-pipe-|Win32Pipes\.)").expect("own pipes")).is_match(name)
+}
+/// Does a program with these pipe ends serve others? `pipes`: (its end is the server's, the name); None: one of them could
+/// not be read, and the answer is yes.
+pub fn serves_a_pipe(pipes: Option<&[(bool, String)]>) -> bool {
+    pipes.is_none_or(|v| v.iter().any(|(server, name)| *server && !own_pipe(name)))
+}
+
+/// A Claude session that runs as a script: `node ...\claude-code\cli.js`.
+pub fn is_claude_script(cmd: &str) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"(?i)claude-(code|agent-sdk)[\\/]([^\s\x22]*[\\/])?[^\s\x22\\/]+\.[cm]?js\b").expect("claude script")).is_match(cmd)
+}
+/// `hold.skip` or governor2's own list names this command line.
+pub fn skipped(cmd: &str, skip: &[regex::Regex]) -> bool {
+    skip_re().is_match(cmd) || skip.iter().any(|r| r.is_match(cmd))
+}
+
+/// It runs a script or a command it was given: never a prompt somebody types into.
+fn scripted(exe: &str, cmd: &str) -> bool {
+    let e = exe.to_ascii_lowercase();
+    let mut w = crate::startlimit::words(cmd).into_iter().skip(1).map(|x| x.to_ascii_lowercase());
+    match e.strip_suffix(".exe").unwrap_or(&e) {
+        "cmd" => w.take_while(|x| x.starts_with('/')).any(|x| x.starts_with("/c")),
+        "powershell" | "pwsh" => {
+            let is = |x: &str, f: &str| x.len() > 1 && f.starts_with(x);
+            w.find_map(|x| if x.len() > 3 && is(&x, "-noexit") { Some(false) } else { (x == "-ec" || x.ends_with(".ps1") || ["-file", "-command", "-encodedcommand"].iter().any(|f| is(&x, f))).then_some(true) }).unwrap_or(false)
+        }
+        "bash" | "sh" | "zsh" | "dash" => {
+            while let Some(x) = w.next() {
+                if ["-o", "+o", "--rcfile", "--init-file"].contains(&x.as_str()) {
+                    w.next();
+                } else if !x.starts_with(['-', '+']) || !x.starts_with("--") && x.contains('c') {
+                    return true;
+                }
+            }
+            false
+        }
+        "env" => w.next().is_some(),
+        n if ["node", "bun", "deno", "py"].contains(&n) || n.starts_with("python") && !n.starts_with("pythonw") => w.any(|x| ["-e", "-c", "-p", "--eval", "--print"].contains(&x.as_str())) || !crate::startlimit::Runs::of(exe, Some(cmd)).name.is_empty(),
+        _ => false,
+    }
+}
+
+/// The scripts that start our jobs and nothing else, up to the first: no job pattern names them, but one that runs on
+/// starts the next job in the middle of a hold (2026-12-28: a launcher, its three shells and its test runner). Every
+/// program such a script runs now has to be one of `jobs` or such a script itself: the desktop, a terminal, an editor, a
+/// Claude session and a script that also runs something of yours are none, nor is one that `skip` names. `may`: the caller's
+/// own reasons against one.
+pub fn launchers(real: &[(u32, u32)], jobs: &HashSet<u32>, skip: &[regex::Regex], exe_of: &dyn Fn(u32) -> Option<String>, cmd_of: &dyn Fn(u32) -> Option<String>, may: &dyn Fn(u32) -> bool) -> HashSet<u32> {
+    let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (p, up) in real.iter().filter(|x| x.1 > 4 && x.0 != x.1) {
+        // (every console program has its conhost.exe)
+        if !exe_of(*p).is_some_and(|e| e.eq_ignore_ascii_case("conhost.exe")) {
+            kids.entry(*up).or_default().push(*p);
+        }
+    }
+    let (mut all, mut out, mut no) = (jobs.clone(), HashSet::new(), HashSet::new());
+    loop {
+        let found: Vec<u32> = kids.iter().filter(|(p, k)| !all.contains(*p) && !no.contains(*p) && k.iter().all(|c| all.contains(c))).map(|x| *x.0).collect();
+        if found.is_empty() {
+            return out;
+        }
+        for p in found {
+            if exe_of(p).is_some_and(|e| cmd_of(p).is_some_and(|c| scripted(&e, &c) && !is_claude_script(&c) && !skipped(&c, skip))) && may(p) {
+                all.insert(p);
+                out.insert(p);
+            } else {
+                no.insert(p);
+            }
+        }
+    }
+}
+
+/// Which of the held `scripts` (`launchers`) are let go now: the ones in `free` (what may run again in this hold), and the
+/// ones that started one of them.
+pub fn launchers_to_free(real: &[(u32, u32)], scripts: &HashSet<u32>, free: &HashSet<u32>, exe_of: &dyn Fn(u32) -> Option<String>) -> HashSet<u32> {
+    let mut out: HashSet<u32> = scripts.intersection(free).copied().collect();
+    loop {
+        let up: Vec<u32> = real.iter().filter(|(p, up)| scripts.contains(up) && !out.contains(up) && (free.contains(p) || out.contains(p)) && !exe_of(*p).is_some_and(|e| e.eq_ignore_ascii_case("conhost.exe"))).map(|x| x.1).collect();
+        if up.is_empty() {
+            return out;
+        }
+        out.extend(up);
+    }
+}
+
 /// Background restraint: restrain a process when, over the last `window` samples, a share of
 /// at least `share` had the system busy and the process busy. One quiet sample per window
 /// cannot keep a hog unrestrained. Released at under half that share after the minimum dwell.
@@ -599,6 +777,158 @@ mod tests {
         let (a, notes) = rule_actions(&r, &topo);
         assert_eq!(a, vec![Action::Priority(Priority::AboveNormal)]);
         assert_eq!(notes.len(), 2);
+    }
+
+    fn set(p: &[u32]) -> HashSet<u32> {
+        p.iter().copied().collect()
+    }
+    /// A job whose parent has ended is still one of our jobs, and so is what it started just before it ended. Not: a program
+    /// that took over the pid of a job or of its parent, one another live program started, and one the caller refuses.
+    #[test]
+    fn a_job_whose_parent_has_ended_is_still_one_of_our_jobs() {
+        let roots = compile_roots(&[r"D:[\\/]Apps[\\/]jobs[\\/]".into()]);
+        let cmd = |p: u32| Some(if p == 10 { r"node D:\Apps\jobs\run.mjs".to_string() } else { "bash step.sh".into() });
+        // 10 (the job pattern) starts 11, 11 starts 12; 30 is the owner's own
+        // all of them in one console
+        let con = |_: u32| 900;
+        let look = |o: &mut Orphans, procs: &[(u32, u32, u64)], refused: u32| {
+            let pairs: Vec<(u32, u32)> = procs.iter().map(|x| (x.0, x.1)).collect();
+            let born = |p: u32| procs.iter().find(|x| x.0 == p).map(|x| x.2);
+            let real = crate::collectors::real_children(&pairs, &born);
+            let mut t = job_tree(&real, &roots, &cmd, &|_| true, &[]);
+            let named = t.clone();
+            t.extend(own_work(o.heirs(&pairs, &real, &born, &con, &named).into_keys(), &real, &named, &|p| if p == refused { Left::Free } else { Left::Work }));
+            o.note(t.iter().map(|p| (*p, false)), &born, &|p| real.iter().find(|x| x.0 == p).map(|x| x.1), &con);
+            t
+        };
+        assert!(job_tree(&[(11, 0), (12, 11)], &roots, &cmd, &|_| true, &[]).is_empty(), "the tree alone loses both when 10 has ended");
+        let mut o = Orphans::default();
+        assert_eq!(look(&mut o, &[(10, 1, 100), (11, 10, 110), (12, 11, 120), (30, 1, 50)], 0), set(&[10, 11, 12]));
+        // 10 is gone, and 13 came from 11 meanwhile; then 11 is gone too, right after it started 14
+        assert_eq!(look(&mut o, &[(11, 10, 110), (12, 11, 120), (13, 11, 130), (30, 1, 50)], 0), set(&[11, 12, 13]));
+        assert_eq!(look(&mut o, &[(12, 11, 120), (13, 11, 130), (14, 11, 140), (30, 1, 50)], 0), set(&[12, 13, 14]));
+        // 12 ended and its pid is another program's now; 11's pid too, and that one starts 15
+        assert_eq!(look(&mut o, &[(12, 30, 200), (11, 1, 190), (15, 11, 210), (13, 11, 130), (14, 11, 140), (30, 1, 50)], 14), set(&[13]));
+        assert_eq!(look(&mut o, &[(12, 30, 200), (14, 11, 140), (30, 1, 50)], 0), set(&[]), "one that was let go does not come back");
+        assert!(Orphans::default().heirs(&[(12, 11)], &[(12, 0)], &|_| Some(1), &con, &set(&[])).is_empty());
+        // an exempt job stays exempt without its parent, and so does what it started last; 21 was none
+        let at = |p: u32| Some(p as u64);
+        o.note([(9, false), (20, true), (21, false)], &at, &|_| Some(9), &con);
+        let left = o.heirs(&[(20, 9), (21, 9), (22, 20)], &[(20, 0), (21, 0), (22, 0)], &at, &con, &set(&[]));
+        assert_eq!((left.len(), left[&20], left[&21]), (3, true, false));
+        o.note([(20, true)], &at, &|_| None, &con);
+        assert!(o.heirs(&[(22, 20)], &[(22, 0)], &at, &con, &set(&[]))[&22]);
+    }
+    /// The server of 2026-12-29: a job's hook starts it detached and ends, then the job ends. It has no console: no job. Nor is
+    /// one with a console of its own, seen beside the job that started it or not. The next engine knows the same of them, by
+    /// pid and creation time.
+    #[test]
+    fn what_an_ended_job_left_behind_without_its_console_is_none() {
+        // 10 is the job; 11 runs in its console 900, 12 in none, 13 in its own; 21, 22 and 23 the same, started after the look
+        let con = |p: u32| [900, 900, 0, 804][(p % 10) as usize];
+        let at = |p: u32| Some(p as u64);
+        let mut o = Orphans::default();
+        o.note([10, 11, 12, 13].map(|p| (p, p == 11)), &at, &|_| Some(10), &con);
+        let pairs = [11, 12, 13, 21, 22, 23].map(|p| (p, 10));
+        let real = pairs.map(|x| (x.0, 0));
+        let sorted = |m: HashMap<u32, bool>| m.into_iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect::<Vec<_>>();
+        assert_eq!(sorted(o.heirs(&pairs, &real, &at, &con, &set(&[]))), [(11, true), (21, false)]);
+        let text = o.to_json("a");
+        let next = Orphans::from_json(&text, "a");
+        assert_eq!(sorted(next.heirs(&pairs, &real, &at, &con, &set(&[]))), [(11, true)], "the parent of 21 is not known any more");
+        assert!(next.heirs(&pairs, &real, &|p| Some(p as u64 + 1), &con, &set(&[])).is_empty(), "other programs with these pids");
+        assert!(Orphans::from_json(&text, "b").0.is_empty() && Orphans::from_json("", "").0.is_empty() && Orphans::from_json("{\"of\":\"a\"", "a").0.is_empty());
+    }
+    /// A server, a game or a program with windows among what an ended job left: nothing of that tree is held. The other trees
+    /// are; a console's conhost.exe never, and a job by its own name is not asked about.
+    #[test]
+    fn one_that_serves_others_frees_its_whole_tree() {
+        let real = [(11, 0), (12, 11), (13, 12), (14, 11), (21, 0), (22, 21), (23, 21), (31, 0), (32, 31)];
+        let what = |p: u32| match p {
+            13 | 32 => Left::Free,
+            23 => Left::Console,
+            _ => Left::Work,
+        };
+        assert_eq!(own_work([11, 21, 31], &real, &set(&[32]), &what), set(&[21, 22, 31]));
+    }
+    #[test]
+    fn a_pipe_for_others_is_told_from_a_programs_own() {
+        let p = |server: bool, n: &str| serves_a_pipe(Some(&[(true, String::new()), (server, n.to_string())]));
+        assert!(p(true, r"\memory-bank-1f2e3d4c") && p(true, r"\uvx") && p(true, "?"));
+        assert!(!p(false, r"\memory-bank-1f2e3d4c") && !serves_a_pipe(Some(&[])) && serves_a_pipe(None));
+        for own in [r"\uv\0-25192", r"\msys-fa7a64b1b35ec2ac-29104-sigwait", r"\fa7a64b1b35ec2ac-29104-pipe-nt-0x1", r"\PSHost.134429621920216002.14612.DefaultAppDomain.powershell", r"\dotnet-diagnostic-77", r"\pyc-7-0-x", r"\python-pipe-14252-1-68985d5cbb90f266", r"\__rust_anonymous_pipe1__.4240.0"] {
+            assert!(!p(true, own), "{own}");
+        }
+    }
+
+    /// The launcher of 2026-12-28 is held like its children, with every script between them. The desktop, a terminal, a
+    /// prompt, a Claude session, a script that also runs something else and one with no job left are not.
+    #[test]
+    fn a_job_launcher_is_held_like_its_children_and_nothing_else_is() {
+        let p: &[(u32, u32, &str, &str)] = &[
+            (10, 1, "powershell.exe", r#"powershell -NoProfile -File D:\Apps\tools\heavy.ps1 -What "full suite" -Cmd "bash full.sh""#),
+            (11, 10, "bash.exe", r#""C:\Program Files\Git\bin\bash.exe" "D:/Apps/heavy.lock.sh""#),
+            (12, 11, "node.exe", "node tests/suite.mjs"),
+            (13, 12, "node.exe", "a job"),
+            (14, 10, "conhost.exe", "conhost.exe 0x4"),
+            // explorer > terminal > a prompt > a job
+            (20, 1, "explorer.exe", "explorer.exe"),
+            (21, 20, "WindowsTerminal.exe", "wt.exe"),
+            (22, 21, "powershell.exe", "powershell.exe"),
+            (23, 22, "node.exe", "a job"),
+            // a Claude session > its shell > a job
+            (30, 1, "claude.exe", "claude"),
+            (31, 30, "bash.exe", "bash -c -l 'node x'"),
+            (32, 31, "node.exe", "a job"),
+            // a script that runs a job and a player
+            (40, 1, "cmd.exe", "cmd /c evening.bat"),
+            (41, 40, "node.exe", "a job"),
+            (42, 40, "player.exe", "player.exe"),
+            (50, 1, "bash.exe", "bash idle.sh"),
+            // the owner's page
+            (60, 1, "node.exe", "node page.js"),
+            (61, 60, "node.exe", "a job"),
+        ];
+        let real: Vec<(u32, u32)> = p.iter().map(|x| (x.0, if x.1 == 1 { 0 } else { x.1 })).collect();
+        let exe = |q: u32| p.iter().find(|x| x.0 == q).map(|x| x.2.to_string());
+        let cmd = |q: u32| p.iter().find(|x| x.0 == q).map(|x| x.3.to_string());
+        let jobs = set(&[13, 23, 32, 41, 61]);
+        assert_eq!(launchers(&real, &jobs, &[], &exe, &cmd, &|q| q != 60), set(&[10, 11, 12, 31]));
+        assert!(launchers(&real, &set(&[]), &[], &exe, &cmd, &|_| true).is_empty());
+        // what `hold.skip` or the built-in list names is none, nor is what stands above it; nor a Claude session run by node
+        let skip = [regex::Regex::new(r"suite\.mjs").unwrap()];
+        assert_eq!(launchers(&real, &jobs, &skip, &exe, &cmd, &|q| q != 60), set(&[31]));
+        for (c, yes) in [
+            ("node suite.js", true),
+            ("node pause-all.ps1.js", false),
+            (r"node D:\Apps\npm\node_modules\@anthropic-ai\claude-code\cli.js --resume", false),
+            (r#""C:\Program Files\nodejs\node.exe" "D:/Apps/x y/claude-agent-sdk/dist/cli.mjs""#, false),
+            (r"node D:\Apps\claude-code-notes\run.js", true),
+        ] {
+            assert_eq!(!launchers(&[(8, 0), (9, 8)], &set(&[9]), &[], &|_| Some("node.exe".into()), &|_| Some(c.into()), &|_| true).is_empty(), yes, "{c}");
+        }
+        // held, then one of them or its job may run again: so may every script above it, and no other
+        let free = |f: &[u32]| launchers_to_free(&real, &set(&[10, 11, 12, 31]), &set(f), &exe);
+        assert_eq!((free(&[13]), free(&[11]), free(&[32])), (set(&[10, 11, 12]), set(&[10, 11]), set(&[31])));
+        assert!(free(&[]).is_empty() && free(&[14, 23]).is_empty());
+        for (e, c, yes) in [
+            ("powershell.exe", "powershell -NoExit -Command . x.ps1", false),
+            ("pwsh.exe", "pwsh -ExecutionPolicy Bypass", false),
+            ("powershell.exe", "powershell -ExecutionPolicy Bypass -c dir", true),
+            ("cmd.exe", "cmd /k build.bat", false),
+            ("cmd.exe", r#"C:\Windows\system32\cmd.exe /d /s /c "npm test""#, true),
+            ("bash.exe", "bash --login -i", false),
+            ("bash.exe", "bash -lc make", true),
+            ("node.exe", "node", false),
+            ("node.exe", "node -e 1", true),
+            ("python3.12.exe", "python -m pytest", true),
+            ("python.exe", "python", false),
+            ("pythonw.exe", "pythonw.exe app.pyw", false),
+            ("pythonw3.13.exe", "pythonw3.13 app.py", false),
+            ("code.exe", "code x.js", false),
+        ] {
+            assert_eq!(scripted(e, c), yes, "{c}");
+        }
     }
 }
 

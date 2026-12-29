@@ -562,7 +562,13 @@ fn paused(a: &App, st: &Value) -> Option<Node> {
             _ if s(&g["why"]).contains("pause file") => "They run again a minute or more after that file is gone, a few at a time.",
             _ => "They run again a minute or more after the game or recording ends, a few at a time.",
         };
-        col(vec![text(format!("{} paused {}", count(f(&g["count"]) as usize, "job"), since(num(&g["since"]).unwrap_or(a.time()), a.time())), MD, C::T1).strong(), text(paused_why(g), SM, C::T1), text(paused_apps(g), SM, C::T2), text(again, SM, C::T2)])
+        let mut v = vec![text(format!("{} paused {}", count(f(&g["count"]) as usize, "job"), since(num(&g["since"]).unwrap_or(a.time()), a.time())), MD, C::T1).strong(), text(paused_why(g), SM, C::T1), text(paused_apps(g), SM, C::T2), text(again, SM, C::T2)];
+        // the memory they gave back (src/unload.rs)
+        let freed = s(&st["hold_state"]["freed"]["words"]);
+        if s(&g["part"]) == "hold" && !freed.is_empty() {
+            v.insert(2, text(format!("{freed}."), SM, C::T1).live());
+        }
+        col(v)
     }).collect();
     Some(card("Paused right now", vec![colg(SP4, v)]))
 }

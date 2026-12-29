@@ -126,6 +126,7 @@ impl What {
             "reported" => "Reported, nothing changed".into(),
             SEEN => "Did not respond, only seen".into(),
             "ended" => "Ended the program".into(),
+            "freed" => "Took paused jobs out of memory".into(),
             _ => cap(d),
         }
     }
@@ -1554,7 +1555,7 @@ pub fn moment(d: &[Deed], most: usize) -> Vec<String> {
     n.extend((rest > 0).then(|| format!("{} other", many_of(rest))));
     let mut v = vec![format!("{when}, Paceline: {}", n.join(", "))];
     // (a program that closed is no reason to act)
-    for (kinds, word) in [(&["live", "shadow", "denied", "failed", "ended", "reported"][..], "Why"), (&["undo"][..], "Put back because")] {
+    for (kinds, word) in [(&["live", "shadow", "denied", "failed", "ended", "reported", "freed"][..], "Why"), (&["undo"][..], "Put back because")] {
         let mut why: HashMap<String, usize> = HashMap::new();
         d.iter().filter(|x| kinds.contains(&x.kind)).for_each(|x| *why.entry(shared_why(x.exe, x.reason)).or_default() += x.n);
         let mut why: Vec<(String, usize)> = why.into_iter().collect();
@@ -1579,6 +1580,7 @@ pub fn moment(d: &[Deed], most: usize) -> Vec<String> {
             "failed" => format!("failed, not {act}"),
             "ended" => "ended".into(),
             "reported" => "reported".into(),
+            "freed" => "memory of paused jobs freed".into(),
             "unrestorable" => format!("could not be put back ({act})"),
             _ => format!("closed by itself ({act})"),
         };

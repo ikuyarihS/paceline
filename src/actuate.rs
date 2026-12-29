@@ -148,7 +148,7 @@ pub fn restraint_memory(before: &str) -> u32 {
 }
 
 #[cfg(windows)]
-pub use win::{not_lowered, WinActuator};
+pub use win::{empty_memory, not_lowered, RamLimits, WinActuator};
 
 #[cfg(windows)]
 mod win {
@@ -510,6 +510,54 @@ mod win {
         if e == 0 { Ok(()) } else { Err(format!("the power plan was not switched ({e})")) }
     }
 
+    /// The limits of a program's memory in RAM as Windows had them: least, most, flags.
+    pub type RamLimits = (usize, usize, u32);
+    /// Takes a paused program's pages out of RAM; Windows reads them back when it runs again. Its bytes in RAM (before, after),
+    /// and whether there is more: of one much larger than `part` bytes only that much goes at once. For that Windows is told
+    /// a soft limit below what the program holds: it takes the rest out at once and binds nothing later, the program grows
+    /// past it. Never a hard one: that would stay for good if the engine died just then. `was` keeps its own limits from the
+    /// first part; the last part puts them back (sooner would take all of it out).
+    pub fn empty_memory(pid: u32, who: Ident, ac: &crate::safety::AcGuard, part: u64, was: &mut Option<RamLimits>) -> Result<(u64, u64, bool), ActError> {
+        use windows_sys::Win32::System::ProcessStatus::{K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Memory::{GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE};
+        const SOFT: u32 = QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE;
+        use windows_sys::Win32::System::Threading::PROCESS_SET_QUOTA;
+        // the verified handle pins the process, so the pid opened again below is the same one
+        let _pin = open_verified(pid, who, ac)?;
+        let h = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h as isize == 0 {
+            return Err(ActError::Os(format!("cannot open pid {pid} to empty its memory")));
+        }
+        let h = H(h);
+        let held = || unsafe {
+            let mut m: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            m.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            (K32GetProcessMemoryInfo(h.0, &mut m, m.cb) != 0).then_some(m.WorkingSetSize as u64).ok_or_else(|| ActError::Os(format!("the memory of pid {pid} cannot be read")))
+        };
+        let refused = || ActError::Os(format!("Windows did not empty the memory of pid {pid}"));
+        let before = held()?;
+        if before > part + part / 2 {
+            let mut l: RamLimits = (0, 0, 0);
+            // (one that has a hard limit of its own keeps it and is left alone)
+            if unsafe { GetProcessWorkingSetSizeEx(h.0, &mut l.0, &mut l.1, &mut l.2) } == 0 || l.2 & (QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_ENABLE) != 0 {
+                return Err(refused());
+            }
+            let l = *was.get_or_insert(l);
+            if unsafe { SetProcessWorkingSetSizeEx(h.0, l.0, (before - part) as usize, SOFT) } == 0 {
+                return Err(refused());
+            }
+            return Ok((before, held()?, true));
+        }
+        if unsafe { K32EmptyWorkingSet(h.0) } == 0 {
+            return Err(refused());
+        }
+        let after = held()?;
+        if let Some(l) = was.take() {
+            unsafe { SetProcessWorkingSetSizeEx(h.0, l.0, l.1, SOFT) };
+        }
+        Ok((before, after, false))
+    }
+
     impl WinActuator {
         fn apply_on(&self, h: &H, a: &Action) -> Result<(), String> {
             match a {
@@ -856,6 +904,104 @@ mod tests {
         assert!(late.is_ok(), "{late:?}");
         assert!(matches!(ended, Err(ActError::NotSame(_))) && alive, "another process of that pid is never ended");
         assert_eq!((done, rows), (Ok(()), 1));
+    }
+
+    /// The memory of a paused program is taken out of RAM through a verified handle: never that of another process with its
+    /// pid, nor of one on the protected list. It still runs afterwards. And a launcher that wakes its children during a hold
+    /// does not undo the pause.
+    #[cfg(windows)]
+    #[test]
+    fn a_paused_program_leaves_memory_and_no_other_program_wakes_it() {
+        use crate::collectors::live::{identity, is_console, snapshot, usage};
+        let mut child = crate::util::hidden("cmd.exe").args(["/d", "/c", "for /L %i in (1,1,2000000000) do @rem"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("spawn");
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let (exe, created) = identity(pid).unwrap();
+        let who = Ident { exe: &exe, created };
+        // (it used CPU time, it is seen asleep)
+        let look = || {
+            let a = usage(pid).unwrap().cpu_100ns;
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            (usage(pid).unwrap().cpu_100ns > a, snapshot().iter().find(|s| s.pid == pid).unwrap().asleep)
+        };
+        let mut said = vec![look()];
+        let mut w = WinActuator::default();
+        let ac = crate::safety::AcGuard::default();
+        let before = w.change(pid, who, &Action::Suspend, &mut |_| Ok(())).unwrap();
+        said.push(look());
+        let whole = |who: Ident| empty_memory(pid, who, &ac, 1 << 30, &mut None);
+        let (other, protected) = (whole(Ident { created: created + 1, ..who }), whole(Ident { exe: "lsass.exe", ..who }));
+        let held = usage(pid).unwrap().working_set;
+        let freed = whole(who);
+        let after = usage(pid).unwrap().working_set;
+        for _ in 0..3 {
+            win::raw_suspend_resume(pid, false).unwrap();
+        }
+        said.push(look());
+        w.undo(pid, who, &Action::Suspend, &before).unwrap();
+        said.push(look());
+        let cui = is_console(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(before, PAUSED_BY_HANDLE, "this Windows has process state change objects");
+        assert_eq!(said, [(true, false), (false, true), (false, true), (true, false)], "it runs, is paused, stays so, goes on");
+        assert!(matches!(other, Err(ActError::NotSame(_))) && matches!(protected, Err(ActError::Os(_))), "{other:?} {protected:?}");
+        let (b, a, more) = freed.unwrap();
+        assert!(!more && b == held && a < b / 4 && after < held / 4, "{b} {a} {held} {after}");
+        assert!(matches!(whole(who), Err(ActError::NotSame(_))), "gone");
+        assert!(cui);
+    }
+    /// A paused program of 400 MB leaves RAM in parts of 100 MB, never all of it at once, and has its own limits afterwards.
+    #[cfg(windows)]
+    #[test]
+    fn a_large_program_leaves_memory_in_parts() {
+        use crate::collectors::live::{identity, usage};
+        use windows_sys::Win32::System::Memory::GetProcessWorkingSetSizeEx;
+        const MB: u64 = 1 << 20;
+        let mut child = crate::util::hidden("powershell.exe")
+            .args(["-NoProfile", "-Command", "$b = New-Object byte[] 400MB; for ($i = 0; $i -lt $b.Length; $i += 1MB) { [Array]::Copy([byte[]](,7 * 1MB), 0, $b, $i, 1MB) }; Start-Sleep 60"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let limits = |c: &std::process::Child| {
+            let mut l: RamLimits = (0, 0, 0);
+            unsafe { GetProcessWorkingSetSizeEx(std::os::windows::io::AsRawHandle::as_raw_handle(c) as _, &mut l.0, &mut l.1, &mut l.2) };
+            l
+        };
+        for _ in 0..200 {
+            if usage(pid).unwrap().working_set > 420 * MB {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let (exe, created) = identity(pid).unwrap();
+        let who = Ident { exe: &exe, created };
+        let mut w = WinActuator::default();
+        let before = w.change(pid, who, &Action::Suspend, &mut |_| Ok(()));
+        let (own, mut was, mut steps) = (limits(&child), None, vec![]);
+        while steps.len() < 9 {
+            let r = empty_memory(pid, who, &crate::safety::AcGuard::default(), 100 * MB, &mut was);
+            let more = matches!(r, Ok((_, _, true)));
+            steps.push((r, usage(pid).unwrap().working_set, limits(&child)));
+            if !more {
+                break;
+            }
+        }
+        let end = limits(&child);
+        let _ = w.undo(pid, who, &Action::Suspend, &before.unwrap_or_default());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!((3..9).contains(&steps.len()), "{steps:?}");
+        for (r, now, l) in &steps {
+            let (b, a, more) = r.as_ref().unwrap();
+            assert!(b - a <= 160 * MB && now <= a, "{steps:?}");
+            assert!(!more || b - a >= 90 * MB, "{steps:?}");
+            assert!(l.2 & 5 == 0, "never a hard limit: {steps:?}");
+        }
+        assert!(steps.last().unwrap().1 < 40 * MB, "{steps:?}");
+        assert_eq!((end, was), (own, None));
     }
 
     /// identity is verified on the handle the write goes through. A caller that

@@ -44,6 +44,7 @@ pub fn out(kind: &str) -> (C, String) {
         "unrestorable" => (C::Bad, "Could not undo"),
         "ended" => (C::Bad, "Ended"),
         "reported" => (C::Warn, "Reported"),
+        "freed" => (C::Acc, "Done"),
         k => (C::Ctrl, k),
     };
     (r, w.to_string())
@@ -212,6 +213,8 @@ pub fn sentence(kind: &str, feature: &str, action: &Value, reason: &str) -> Stri
         "dropped" => format!("Skipped: {why}"),
         "ended" => format!("Ended: {why}"),
         "reported" => format!("Reported: {why}"),
+        // the whole line is the reason
+        "freed" => why,
         _ => format!("{}: {why}", cap(&d)),
     }
 }
@@ -325,6 +328,7 @@ mod tests {
         assert_eq!(what(&json!({"restrain": "full"})), "Calm down: strong");
         assert_eq!(plain_why("hold", "would do: game running (Game.exe): our jobs held (no timed release)"), "a game was running (Game.exe)");
         assert_eq!(plain_why("hold", "quiet window 60 s"), "the game had ended");
+        assert_eq!(sentence("freed", "hold", &json!("report"), "Freed 2.9 GB from 91 paused jobs, 2 could not be reached"), "Freed 2.9 GB from 91 paused jobs, 2 could not be reached");
         assert_eq!(plain_why("restraint", "busy background app (12% CPU); more"), "busy background app");
         assert_eq!(sentence("live", "restraint", &json!({"restrain": "light"}), "busy"), "Slowed down a little: busy");
         assert_eq!([0, 999, 1000, 1234567].map(many_of), ["0", "999", "1,000", "1,234,567"]);

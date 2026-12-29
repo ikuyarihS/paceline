@@ -293,7 +293,7 @@ const ICON={
   wait:'<svg class="ico md" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor"/><path d="M8 4.6V8l2.2 1.4" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>'
 };
 const PART={rules:["Your app rules","Priority and cores you set per app"],restraint:["Background calming","Slows busy background apps while you work"],power:["Power plan","High performance only when it pays off"],hold:["Game hold","Pauses our own jobs while you play"],learner:["Learning","Tries one setting at a time per game, keeps what wins"],jobs:["Low priority for your jobs","Your background jobs run when nothing else needs the PC"],"hold-disk":["Busy-disk pause","Pauses disk-heavy jobs while the disk is slow"],"hold-start":["Wait for RAM","New heavy jobs wait at their start while RAM is short"],"hold-memory":["Low-memory pause","Pauses jobs that keep growing while RAM runs out"],calm:["Choke relief","Slows background apps when the PC chokes or a game runs"],"hold-choke":["Choke pause","Pauses your jobs when slowing background apps was not enough"]};
-const OUT={shadow:["would","Only logged"],live:["changed","Done"],denied:["blocked","Blocked"],failed:["failed","Failed"],undo:["undone","Undone"],dropped:["skipped","Skipped"],unrestorable:["stuck","Could not undo"],ended:["failed","Ended"],reported:["blocked","Reported"]};
+const OUT={shadow:["would","Only logged"],live:["changed","Done"],denied:["blocked","Blocked"],failed:["failed","Failed"],undo:["undone","Undone"],dropped:["skipped","Skipped"],unrestorable:["stuck","Could not undo"],ended:["failed","Ended"],reported:["blocked","Reported"],freed:["changed","Done"]};
 const PRIO={idle:"lowest",below_normal:"below normal",normal:"normal",above_normal:"above normal",high:"high"};
 function what(a){
   if(a==null)return "-";
@@ -403,6 +403,7 @@ function facts(s){
   if((s.kernel_anti_cheat||[]).length)rows.push(["Anti-cheat running",`${s.kernel_anti_cheat.join(", ")}: games are left untouched`]);
   // your background jobs that are paused: what, since when, why
   for(const g of (s.hold_state&&s.hold_state.paused)||[])rows.push(["Paused now",`${Object.entries(g.apps||{}).map(([a,n])=>n>1?`${a} (${n})`:a).join(", ")}, for ${dur(Date.now()/1000-g.since)}: ${g.why}`]);
+  if(s.hold_state&&s.hold_state.freed)rows.push(["Memory",s.hold_state.freed.words]);
   $("facts").innerHTML=rows.map(r=>`<div><dt>${esc(r[0])}</dt><dd${r[0]==="Paused now"?' class="all"':""} title="${esc(r[1])}">${esc(r[1])}</dd></div>`).join("");
 }
 function stuck(list){
@@ -418,7 +419,7 @@ function stuck(list){
 function decisions(rec){
   if(!rec.length){$("log").innerHTML=`<tr><td colspan="6"><div class="empty-state">${ICON.wait}<div><b>No decisions yet</b>Each time Paceline would change an app, or does, it shows here with the reason. Open a game or a busy app to see the first ones.</div></div></td></tr>`;return}
   $("log").innerHTML=rec.slice().reverse().map(e=>{const o=OUT[e.kind]||["skipped",e.kind];const part=PART[e.feature]?PART[e.feature][0]:(e.feature==="learner-kept"?"Learning":e.feature);
-    return `<tr><td class="when num" title="${esc(abs(e.ts))}">${esc(ago(e.ts))}</td><td>${stateTag(o[0],o[1])}</td><td class="feat">${esc(part)}</td><td class="proc" data-l="App" title="${esc(e.exe)} (pid ${esc(e.pid)})">${esc(e.exe||"-")}</td><td data-l="What">${esc(what(e.action))}</td><td class="why" data-l="Why">${esc(String(e.reason||"-").replace(/^would do: /,""))}</td></tr>`}).join("");
+    return `<tr><td class="when num" title="${esc(abs(e.ts))}">${esc(ago(e.ts))}</td><td>${stateTag(o[0],o[1])}</td><td class="feat">${esc(part)}</td><td class="proc" data-l="App" title="${esc(e.exe)} (pid ${esc(e.pid)})">${esc(e.exe||"-")}</td><td data-l="What">${esc(e.kind==="freed"?"Free memory":what(e.action))}</td><td class="why" data-l="Why">${esc(String(e.reason||"-").replace(/^would do: /,""))}</td></tr>`}).join("");
 }
 function learnState(off){$("learnOn").setAttribute("aria-pressed",String(!off));$("learnOff").setAttribute("aria-pressed",String(!!off))}
 let lastOk=0,everOk=false;

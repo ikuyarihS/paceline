@@ -190,7 +190,14 @@ pub struct Enforcer<A: Actuator> {
     /// Rows an undo took along from above the rows it was asked for (`undo_rows`), for the
     /// loop to apply again.
     collateral: Vec<Entry>,
+    /// Changes whose undo was refused (an anti-cheat ran, Windows said no): their rows are closed, the programs still have
+    /// them. Tried again until it works (`give_back_refused`), and when that was last.
+    refused: Vec<Entry>,
+    refused_at: u64,
+    wait_until: u64,
 }
+/// A refused undo is tried again this often, seconds.
+const REFUSED_SECS: u64 = 15;
 
 /// Kind of a journal row that names a change Paceline could not undo because the row cannot be
 /// verified (no `created`: written by the never-released round-1 binary). Never written to;
@@ -200,7 +207,7 @@ pub const REPLAY_WHY: &str = "replay after engine restart";
 
 impl<A: Actuator> Enforcer<A> {
     pub fn new(act: A, next_id: u64) -> Self {
-        Enforcer { act, j: Journal { pending: vec![], next_id: next_id.max(1), sink: None, many: None, sink_err: None }, open: vec![], reopened: HashSet::new(), collateral: vec![] }
+        Enforcer { act, j: Journal { pending: vec![], next_id: next_id.max(1), sink: None, many: None, sink_err: None }, open: vec![], reopened: HashSet::new(), collateral: vec![], refused: vec![], refused_at: 0, wait_until: 0 }
     }
     pub fn set_sink(&mut self, s: Sink) {
         self.j.sink = Some(s);
@@ -356,6 +363,10 @@ impl<A: Actuator> Enforcer<A> {
     pub fn report(&mut self, feature: &str, t: &Target, what: &str, now: u64) -> Entry {
         self.j.entry(now, "reported", feature, t.pid, &t.exe, Action::Report, what.to_string(), String::new(), None, t.created)
     }
+    /// The memory of paused jobs was freed (src/unload.rs): one `freed` row for all of them. It has no undo.
+    pub fn freed(&mut self, what: &str, now: u64) -> Entry {
+        self.j.entry(now, "freed", "hold", 0, "system", Action::Report, what.to_string(), String::new(), None, 0)
+    }
     /// A reopened row (undo still deferred) changes the same target as `action` on `t`.
     fn waits_for_replay(&self, t: &Target, action: &Action) -> bool {
         let power = matches!(action, Action::PowerPlan(_));
@@ -459,9 +470,12 @@ impl<A: Actuator> Enforcer<A> {
                     continue;
                 }
             }
+            // a newer change on the same setting could not be undone yet: this one waits its turn below it
+            let turn = !self.refused.iter().any(|r| r.id > e.id && stacks_on(&e, r));
             // identity (pid + exe + creation time) is verified by the undo call itself, on the
             // handle it writes through
-            let (kind, reason) = match self.act.undo(e.pid, Ident { exe: &e.exe, created: e.created }, &e.action, &e.before) {
+            let who = Ident { exe: &e.exe, created: e.created };
+            let (kind, reason) = match if turn { self.act.undo(e.pid, who, &e.action, &e.before) } else { Err(ActError::Os("a newer change on it was refused".into())) } {
                 Ok(()) => ("undo", why.to_string()),
                 Err(ActError::NotSame(x)) => ("dropped", format!("{why}; {x}: entry dropped, no write")),
                 // a refused or failed undo leaves the change applied; it is never
@@ -469,8 +483,83 @@ impl<A: Actuator> Enforcer<A> {
                 Err(x) => (UNRESTORABLE, format!("{why}; undo failed: {x}; {}", manual_fix(&e))),
             };
             out.push(self.j.entry(now, kind, &e.feature, e.pid, &e.exe, e.action.clone(), reason, e.before.clone(), Some(e.id), e.created));
+            if kind == UNRESTORABLE && again(&e.action) {
+                self.refused_at = now;
+                self.refused.push(e);
+            }
         }
         out
+    }
+    /// Changes still in place because their undo was refused.
+    pub fn refused(&self) -> &[Entry] {
+        &self.refused
+    }
+    /// The engine started while an anti-cheat runs: nothing an engine before it left is opened until game detection has
+    /// samples (`engine::startup_replay`), as the open rows wait.
+    pub fn wait_until(&mut self, t: u64) {
+        self.wait_until = t;
+    }
+    pub fn waits(&self, now: u64) -> bool {
+        // (a clock set back by hours does not make it wait hours)
+        now < self.wait_until && self.wait_until - now <= safety::AC_GRACE_SECS + crate::engine::REPLAY_WAIT_SECS
+    }
+    /// Tries the refused undos again, newest first, every REFUSED_SECS or at once (`force`). One that works is an `undo`
+    /// row; one that is refused again writes nothing. `prio`: (priority class, I/O priority, memory priority) now.
+    pub fn give_back_refused(&mut self, now: u64, force: bool, prio: &dyn Fn(u32) -> Option<(u32, u32, u32)>) -> Vec<Entry> {
+        let mut out = Vec::new();
+        if self.refused.is_empty() || self.waits(now) || !force && now.abs_diff(self.refused_at) < REFUSED_SECS {
+            return out;
+        }
+        self.refused_at = now;
+        let mut all = std::mem::take(&mut self.refused);
+        all.sort_by_key(|e| std::cmp::Reverse(e.id));
+        for e in all {
+            // a newer change on the same setting goes first, open or refused too: its undo puts back the slowed value it found
+            if self.open.iter().filter(|o| o.id > e.id).chain(&self.refused).any(|o| stacks_on(&e, o)) {
+                self.refused.push(e);
+                continue;
+            }
+            let Some(before) = self.still_slowed(&e, prio(e.pid)) else { continue };
+            match self.act.undo(e.pid, Ident { exe: &e.exe, created: e.created }, &e.action, &before) {
+                Ok(()) => out.push(self.j.entry(now, "undo", &e.feature, e.pid, &e.exe, e.action.clone(), "put back now: it was refused before".into(), before, Some(e.id), e.created)),
+                Err(ActError::NotSame(_)) => {}
+                Err(_) => self.refused.push(e),
+            }
+        }
+        out
+    }
+    /// What to put back of a refused undo, None when nothing of it is in place any more. A priority that is not the one it
+    /// set was set by somebody else since, or by the undo of an older change: it stays, and only the rest is put back. What
+    /// cannot be read is left to the undo, which says why.
+    fn still_slowed(&mut self, e: &Entry, now: Option<(u32, u32, u32)>) -> Option<String> {
+        let whole = Some(e.before.clone());
+        match (&e.action, now) {
+            (Action::Restrain(level), Some((class, io, mem))) => {
+                let Some((c, i)) = crate::actuate::decode_restraint_before(&e.before) else { return whole };
+                // (one that ran at Idle by itself is not raised by the milder levels)
+                let low = class == if *level == safety::Restraint::Full || c == 0x40 { 0x40 } else { 0x4000 };
+                // only the strongest level changes the disk priority
+                let full = *level == safety::Restraint::Full;
+                let rest = match level {
+                    safety::Restraint::Light => false,
+                    safety::Restraint::Calm => mem == crate::pressure::CALM_MEMORY,
+                    safety::Restraint::Full => mem == crate::jobs::LOW_MEMORY || io == 0,
+                };
+                if !low && !rest {
+                    return None;
+                }
+                let b = crate::actuate::encode_restraint_before(if low { c } else { class }, if full { i } else { io });
+                Some(e.before.split(',').nth(2).map_or(b.clone(), |m| format!("{b},{m}")))
+            }
+            (Action::Priority(p), Some(n)) if n.0 != p.class() => None,
+            (Action::IoPriority(p), Some(n)) if n.1 != p.value() => None,
+            (Action::CpuSets(ids), _) => {
+                let t = Target { pid: e.pid, exe: e.exe.clone(), created: e.created, ..Default::default() };
+                let now = self.peek(&t, &e.action).and_then(|s| crate::actuate::decode_cpusets(&s).ok());
+                now.is_none_or(|v| v.iter().collect::<HashSet<_>>() == ids.iter().collect()).then_some(e.before.clone())
+            }
+            _ => whole,
+        }
     }
     /// open rows of processes that exited (pid gone, or now another process: its
     /// creation time differs) are closed as `dropped` with no write, so their journal files can
@@ -552,11 +641,27 @@ impl<A: Actuator> Enforcer<A> {
             self.open.push(e.clone());
         }
         self.reopened.extend(ids.iter().copied());
+        // closed, but still in place: the engine before this one was refused the undo
+        let refused = never_undone(journal);
+        self.refused.extend(journal.iter().filter(|e| e.kind == "live" && e.created != 0 && again(&e.action) && refused.contains(&e.id)).cloned());
         ids
     }
     pub fn drain(&mut self) -> Vec<Entry> {
         std::mem::take(&mut self.j.pending)
     }
+}
+
+/// A setting of a program: its undo is tried again when it was refused. (A pause has its own way back, src/actuate.rs.)
+fn again(a: &Action) -> bool {
+    matches!(a, Action::Restrain(_) | Action::CpuSets(_) | Action::Priority(_) | Action::IoPriority(_))
+}
+/// Numbers of the changes whose undo was refused and did not work later either.
+pub fn never_undone(rows: &[Entry]) -> HashSet<u64> {
+    let mut v = HashSet::new();
+    for (of, e) in rows.iter().filter_map(|e| Some((e.undo_of?, e))) {
+        if e.kind == UNRESTORABLE { v.insert(of); } else { v.remove(&of); }
+    }
+    v
 }
 
 /// The settings an action writes and its undo restores.
@@ -612,10 +717,11 @@ pub fn manual_fix(e: &Entry) -> String {
     }
 }
 
-/// Rows the view lists as "changes Paceline could not undo": every `unrestorable` row, and every
+/// Rows the view lists as "changes Paceline could not undo": every `unrestorable` row that no later try undid, and every
 /// Suspend left in place on a newly read-only name (stranded_suspends).
 pub fn could_not_undo(rows: &[Entry]) -> Vec<&Entry> {
-    rows.iter().filter(|e| e.kind == UNRESTORABLE || (e.kind == "dropped" && e.action == Action::Suspend && !safety::may_open_for_write(&e.exe, &[]))).collect()
+    let still = never_undone(rows);
+    rows.iter().filter(|e| e.kind == UNRESTORABLE && e.undo_of.is_none_or(|of| still.contains(&of)) || (e.kind == "dropped" && e.action == Action::Suspend && !safety::may_open_for_write(&e.exe, &[]))).collect()
 }
 /// Suspends left in place by an undo: `dropped` Suspend rows on a name of the built-in
 /// protected/anti-cheat list. Only a journal written by an older binary (whose list lacked that
@@ -727,6 +833,144 @@ mod tests {
         Target { pid, exe: "app.exe".into(), same_user: true, writable: true, created: 1000 + pid as u64, ..Default::default() }
     }
 
+    /// A process with its real values: what WinActuator reads, writes and puts back, and an anti-cheat that refuses it all.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Proc {
+        class: u32,
+        io: u32,
+        mem: u32,
+        cores: Vec<u32>,
+    }
+    struct Sim {
+        p: std::rc::Rc<std::cell::RefCell<Proc>>,
+        refuse: bool,
+    }
+    impl Sim {
+        fn read(&self, a: &Action) -> String {
+            let p = self.p.borrow();
+            match a {
+                Action::Priority(_) => format!("{:#x}", p.class),
+                Action::IoPriority(_) => p.io.to_string(),
+                Action::CpuSets(_) => crate::actuate::encode_cpusets(&p.cores),
+                _ => {
+                    let b = crate::actuate::encode_restraint_before(p.class, p.io);
+                    if p.mem >= 4 || p.mem == crate::jobs::LOW_MEMORY && (p.class, p.io) == (0x40, 0) { b } else { format!("{b},{}", p.mem) }
+                }
+            }
+        }
+    }
+    impl Actuator for Sim {
+        fn change(&mut self, _: u32, _: Ident, a: &Action, j: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<String, ActError> {
+            if self.refuse {
+                return Err(ActError::Os("an anti-cheat runs".into()));
+            }
+            let b = self.read(a);
+            j(&b).map_err(ActError::Journal)?;
+            let mut p = self.p.borrow_mut();
+            let p = &mut *p;
+            match a {
+                Action::Priority(x) => p.class = x.class(),
+                Action::IoPriority(x) => p.io = x.value(),
+                Action::CpuSets(ids) => p.cores = ids.clone(),
+                Action::Restrain(crate::safety::Restraint::Full) => (p.class, p.io, p.mem) = (0x40, 0, crate::jobs::LOW_MEMORY),
+                Action::Restrain(l) => {
+                    p.class = if p.class == 0x40 { 0x40 } else { 0x4000 };
+                    p.mem = if *l == crate::safety::Restraint::Calm { p.mem.min(4) } else { p.mem };
+                }
+                _ => {}
+            }
+            Ok(b)
+        }
+        fn undo(&mut self, _: u32, _: Ident, a: &Action, b: &str) -> Result<(), ActError> {
+            if self.refuse {
+                return Err(ActError::Os("an anti-cheat runs".into()));
+            }
+            let mut p = self.p.borrow_mut();
+            let p = &mut *p;
+            match a {
+                Action::Priority(_) => p.class = u32::from_str_radix(b.trim_start_matches("0x"), 16).unwrap(),
+                Action::IoPriority(_) => p.io = b.parse().unwrap(),
+                Action::CpuSets(_) => p.cores = crate::actuate::decode_cpusets(b).unwrap(),
+                Action::Restrain(l) => {
+                    (p.class, p.io) = crate::actuate::decode_restraint_before(b).unwrap();
+                    p.mem = if *l == crate::safety::Restraint::Light { p.mem } else { crate::actuate::restraint_memory(b) };
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn end(&mut self, _: u32, _: Ident, _: &mut dyn FnMut() -> Result<(), String>) -> Result<(), ActError> {
+            Ok(())
+        }
+    }
+    /// Whatever is changed, refused, tried again, changed on top or restarted in between, in any order: once the anti-cheat
+    /// is gone and nothing is slowed any more, the program has its own values.
+    #[test]
+    fn whatever_order_a_refused_undo_comes_in_the_programs_own_values_come_back() {
+        use crate::safety::{IoPriority, Priority, Restraint};
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut refusals = 0;
+        for round in 0..40_000 {
+            let own = Proc { class: [0x20, 0x20, 0x4000, 0x8000][rnd(4) as usize], io: 2, mem: [5, 5, 3][rnd(3) as usize], cores: [vec![], vec![7]][rnd(2) as usize].clone() };
+            let p = std::rc::Rc::new(std::cell::RefCell::new(own.clone()));
+            // read at the moment it is asked, as Windows is
+            let prio = |_| Some((p.borrow().class, p.borrow().io, p.borrow().mem));
+            let mut e = Enforcer::new(Sim { p: p.clone(), refuse: false }, 1);
+            let (mut now, mut journal, mut story): (u64, Vec<Entry>, Vec<String>) = (1_000, vec![], vec![]);
+            let t = Target { created: 77, ..t(500) };
+            for _ in 0..4 + rnd(14) {
+                now += rnd(20);
+                let step = rnd(11);
+                let (f, a) = match step {
+                    0 | 1 => ("calm", Action::Restrain(Restraint::Calm)),
+                    2 => ("restraint", Action::Restrain(Restraint::Light)),
+                    3 => ("low", Action::Restrain(Restraint::Full)),
+                    4 => ("rules", Action::Priority([Priority::BelowNormal, Priority::Idle, Priority::High][rnd(3) as usize])),
+                    5 => ("rules", Action::IoPriority(IoPriority::Low)),
+                    _ => ("", Action::Report),
+                };
+                story.push(format!("{now}: {step} {f} {a:?}"));
+                match step {
+                    // (a job with a rule for its disk priority is never run low: jobs::LowProc::keeps)
+                    3 if e.open().iter().any(|o| matches!(o.action, Action::IoPriority(_))) => {}
+                    0 | 1 => {
+                        e.act(Mode::Live, f, &t, a, "r", &[], now);
+                        e.act(Mode::Live, f, &t, Action::CpuSets(vec![256 + rnd(2) as u32, 258]), "r", &[], now);
+                    }
+                    2..=5 => drop(e.act(Mode::Live, f, &t, a, "r", &[], now)),
+                    6 | 7 => {
+                        let f = ["calm", "restraint", "low", "rules"][rnd(4) as usize];
+                        e.undo_where(now, "over", |x| x.feature == f);
+                    }
+                    8 => e.act.refuse = !e.act.refuse,
+                    9 => drop(e.give_back_refused(now, rnd(2) == 0, &prio)),
+                    // the engine ends, with its stop or without, and the next one starts
+                    _ => {
+                        if rnd(2) == 0 {
+                            e.undo_all(now, "stop");
+                        }
+                        journal.extend(e.drain());
+                        let id = journal.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+                        e = Enforcer::new(Sim { p: p.clone(), refuse: e.act.refuse }, id);
+                        e.replay(&journal, now);
+                    }
+                }
+                refusals += e.refused().len();
+            }
+            e.act.refuse = false;
+            e.undo_all(now, "over");
+            e.give_back_refused(now + REFUSED_SECS, false, &prio);
+            let p = p.borrow();
+            assert!(e.refused().is_empty() && *p == own, "round {round}: own {own:?}, now {:?}\n{}", *p, story.join("\n"));
+        }
+        assert!(refusals > 40_000, "{refusals}");
+    }
     /// restraint restrains a process, then a rule changes its priority
     /// (the rule's `before` is the restrained class). Undoing the restraint alone would write
     /// the old class now and the rule's undo at stop would put the restrained class back. The
@@ -846,6 +1090,8 @@ mod tests {
         assert_eq!((x.kind.as_str(), e.act.ended.clone()), ("ended", vec![7]));
         assert_eq!(e.end("hold-memory", &t(8), "x", &[], 5).kind, "denied", "not one of our jobs");
         assert_eq!(e.report("hold-memory", &sh, "2.1 GB", 6).kind, "reported");
+        let f = e.freed("Freed 2.9 GB from 91 paused jobs", 6);
+        assert_eq!((f.kind.as_str(), f.feature.as_str(), f.pid), ("freed", "hold", 0));
         e.act.fail = true;
         assert_eq!(e.end("hold-memory", &sh, "x", &[], 7).kind, "failed");
         assert!(e.open().is_empty() && e.act.ended == vec![7] && e.undo_all(8, "stop").is_empty());

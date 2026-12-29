@@ -346,7 +346,7 @@ impl Store {
             });
         }
         for (p, _) in files(&store, "sessions").iter().rev().take(8) {
-            for x in std::fs::read_to_string(p).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+            for x in paceline::util::read_lines(p).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
                 let (a, b) = (f(&x["start"]), f(&x["end"]));
                 if b < now - 7.0 * 86400.0 || a > now || num(&x["secs"]).unwrap_or(b - a) < MIN_SESSION {
                     continue;

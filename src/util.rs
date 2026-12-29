@@ -602,6 +602,10 @@ mod tests {
     }
 }
 
+/// A file of lines. A power cut can end one in the middle of a letter: that line is damaged, and the others are read.
+pub fn read_lines(p: &std::path::Path) -> std::io::Result<String> {
+    Ok(String::from_utf8(std::fs::read(p)?).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
 /// Text without a leading UTF-8 byte order mark: files a person (Notepad) or another program
 /// (PowerShell 5.1 `Set-Content -Encoding utf8`) writes may start with one, and serde_json rejects it.
 pub fn strip_bom(s: &str) -> &str {

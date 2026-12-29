@@ -1,6 +1,6 @@
 [package]
 name = "paceline"
-version = "0.4.14"
+version = "0.4.15"
 edition = "2021"
 license = "MIT"
 description = "Paceline: adaptive process control for Windows with a learning core"
@@ -94,6 +94,8 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Services",
   # who listens on a port: live::listening
   "Win32_NetworkManagement_IpHelper",
+  # who serves a named pipe: live::pipes_of
+  "Win32_System_Pipes",
   "Win32_Networking_WinSock",
   # the helper keeps its release ledger in its service key: memory::ledger_write
   "Win32_System_Registry",

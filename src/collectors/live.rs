@@ -1,5 +1,6 @@
 //! Live Windows readers. Query-only rights (PROCESS_QUERY_LIMITED_INFORMATION) everywhere here.
 use super::{filetime, parse_cpu_sets, wide_to_string, CpuSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -388,6 +389,29 @@ pub fn user_sid(pid: u32) -> Option<Vec<u8>> {
     }
 }
 
+/// Windows lets this process send input to every window and read it there (the UIAccess flag of its token): on-screen
+/// keyboards, text input, screen readers, AutoHotkey started with UI access. Query rights only.
+pub fn ui_access(pid: u32) -> bool {
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUIAccess, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if null(h) {
+            return false;
+        }
+        let mut tok: HANDLE = std::mem::zeroed();
+        let ok = OpenProcessToken(h, TOKEN_QUERY, &mut tok) != 0;
+        CloseHandle(h);
+        if !ok {
+            return false;
+        }
+        let (mut on, mut len) = (0u32, 0u32);
+        let ok = GetTokenInformation(tok, TokenUIAccess, &mut on as *mut u32 as *mut c_void, 4, &mut len) != 0;
+        CloseHandle(tok);
+        ok && on != 0
+    }
+}
+
 /// Full command line of a process (query-only rights, ProcessCommandLineInformation = 60):
 /// governor2 picks its job roots by a regex over the command line, never by exe name.
 pub fn command_line(pid: u32) -> Option<String> {
@@ -413,6 +437,158 @@ pub fn command_line(pid: u32) -> Option<String> {
     }
 }
 
+
+/// A program for the console (a shell, a script host, a build tool), not one made for windows of its own (an app, a game).
+/// False when Windows does not say.
+pub fn is_console(pid: u32) -> bool {
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if null(h) {
+            return false;
+        }
+        // ProcessImageInformation = 37: SECTION_IMAGE_INFORMATION, 64 bytes, the subsystem at 32 (3: console)
+        let (mut b, mut len) = ([0u32; 16], 0u32);
+        let st = NtQueryInformationProcess(h, 37, b.as_mut_ptr() as *mut c_void, 64, &mut len);
+        CloseHandle(h);
+        st >= 0 && b[8] == 3
+    }
+}
+
+/// The conhost.exe of the console a program runs in; 0 when it has none (started detached) or Windows does not say.
+pub fn console_of(pid: u32) -> u32 {
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if null(h) {
+            return 0;
+        }
+        // ProcessConsoleHostProcess = 49; the low two bits are flags
+        let (mut v, mut len) = (0usize, 0u32);
+        let st = NtQueryInformationProcess(h, 49, &mut v as *mut usize as *mut c_void, 8, &mut len);
+        CloseHandle(h);
+        if st >= 0 { v as u32 & !3 } else { 0 }
+    }
+}
+
+/// The pipe ends each of these programs has open: (its end is the server's, the name; empty: a pipe without a name). One
+/// that is not in the answer could not be read. Asks for more than query rights (a copy of the handles), so only for what
+/// an ended job left behind and for a script that a hold would take with its jobs. A pipe that somebody waits at answers
+/// no question until something comes: what its threads wait at tells (`blocked_at`), and such a pipe is "?". Should one be
+/// asked all the same, each program has a thread of its own, all side by side, and after `wait` in all the answers that
+/// are not there count as not read. (Such a thread and its copy end when the pipe does answer.)
+pub fn pipes_of(pids: &[u32], wait: std::time::Duration) -> HashMap<u32, Vec<(bool, String)>> {
+    let end = std::time::Instant::now() + wait;
+    let (tx, rx) = std::sync::mpsc::channel();
+    for &pid in pids {
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new().name("pipes".into()).stack_size(128 * 1024).spawn(move || drop(tx.send((pid, read_pipes(pid)))));
+    }
+    drop(tx);
+    let mut out = HashMap::new();
+    while let Ok((pid, v)) = rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+        out.extend(v.map(|v| (pid, v)));
+    }
+    out
+}
+/// The handles at which threads of a program wait in the middle of a read, a write or a pipe request, and whether it is a
+/// read. None: Windows tells of no thread what it waits at.
+fn blocked_at(process: HANDLE) -> Option<HashMap<usize, bool>> {
+    use windows_sys::Win32::System::Threading::{THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION};
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtGetNextThread(process: HANDLE, thread: HANDLE, access: u32, attributes: u32, flags: u32, next: *mut HANDLE) -> i32;
+        fn NtQueryInformationThread(thread: HANDLE, class: i32, out: *mut c_void, len: u32, used: *mut u32) -> i32;
+    }
+    // the numbers of NtReadFile, NtWriteFile and NtFsControlFile, the same in Windows 10 and 11
+    const CALLS: [u16; 3] = [6, 8, 0x39];
+    let (mut out, mut told) = (HashMap::new(), false);
+    unsafe {
+        let mut t: HANDLE = std::mem::zeroed();
+        loop {
+            let mut next: HANDLE = std::mem::zeroed();
+            let st = NtGetNextThread(process, t, THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT, 0, 0, &mut next);
+            if !null(t) {
+                CloseHandle(t);
+            }
+            if st < 0 {
+                break;
+            }
+            t = next;
+            // ThreadLastSystemCall = 21, only of a waiting thread: its first argument, the number of the call
+            let mut call = [0usize; 2];
+            if NtQueryInformationThread(t, 21, call.as_mut_ptr() as *mut c_void, 16, std::ptr::null_mut()) >= 0 {
+                told = true;
+                if CALLS.contains(&(call[1] as u16)) {
+                    out.insert(call[0], call[1] as u16 == CALLS[0]);
+                }
+            }
+        }
+    }
+    told.then_some(out)
+}
+fn read_pipes(pid: u32) -> Option<Vec<(bool, String)>> {
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows_sys::Win32::Storage::FileSystem::{FileNameInfo, GetFileInformationByHandleEx, GetFileType, FILE_TYPE_PIPE};
+    use windows_sys::Win32::System::Pipes::{GetNamedPipeInfo, PIPE_SERVER_END};
+    use windows_sys::Win32::System::Threading::{PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION};
+    // the reading end of a pipe without a name: CreatePipe asks for these rights (and the Git shells for their own pipes),
+    // CreateNamedPipe never does. A program mostly waits at it, and nobody can open it from outside
+    const UNNAMED: u32 = 0x0012_0189;
+    // the reading end of a named one that is its first instance; the Git shells wait for signals at such a one
+    const FIRST_READER: u32 = 0x001A_0089;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE, 0, pid);
+        if null(h) {
+            return None;
+        }
+        // ProcessHandleInformation = 51: the count, then 40 bytes each, the handle at 0, its rights at 24
+        let (mut buf, mut st) = (Vec::<u64>::new(), 0);
+        for size in [8 * 1024usize, 64 * 1024, 512 * 1024] {
+            buf = vec![0; size];
+            st = NtQueryInformationProcess(h, 51, buf.as_mut_ptr() as *mut c_void, (size * 8) as u32, std::ptr::null_mut());
+            if st >= 0 {
+                break;
+            }
+        }
+        let mut out = (st >= 0).then(Vec::new);
+        let blocked = blocked_at(h);
+        let mut readers = 0;
+        for x in buf[2..].chunks_exact(5).take(if st >= 0 { buf[0] as usize } else { 0 }) {
+            let mut d: HANDLE = std::mem::zeroed();
+            let rights = x[3] as u32;
+            if rights == UNNAMED || blocked.is_none() && rights == FIRST_READER || DuplicateHandle(h, x[0] as usize as HANDLE, GetCurrentProcess(), &mut d, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
+                continue;
+            }
+            let mut flags = 0u32;
+            let pipe = GetFileType(d) == FILE_TYPE_PIPE;
+            // a server that only writes may not ask what it is: no other end has the right to write and not that one
+            let writer = rights & 0x0012_0196 == 0x0012_0116 && rights & 1 == 0;
+            if let Some(reads) = blocked.as_ref().and_then(|b| b.get(&(x[0] as usize))).filter(|_| pipe) {
+                if *reads && rights == FIRST_READER {
+                    readers += 1;
+                } else {
+                    out.iter_mut().for_each(|v| v.push((true, "?".into())));
+                }
+            // (a socket is of this type too, and is no pipe)
+            } else if pipe && (writer || GetNamedPipeInfo(d, &mut flags, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0) {
+                // FILE_NAME_INFO: the length in bytes, then the name
+                let mut name = [0u32; 200];
+                let known = GetFileInformationByHandleEx(d, FileNameInfo, name.as_mut_ptr() as *mut c_void, 800) != 0;
+                let text = std::slice::from_raw_parts(name.as_ptr().add(1) as *const u16, (name[0] as usize / 2).min(398));
+                let text = if known { String::from_utf16_lossy(text) } else { "?".into() };
+                out.iter_mut().for_each(|v| v.push((writer || flags & PIPE_SERVER_END != 0, text.clone())));
+            }
+            CloseHandle(d);
+        }
+        CloseHandle(h);
+        // a Git shell has both ends of the one it waits for signals at, and the other end says its name
+        let own = out.iter().flatten().any(|(server, name)| !server && name.ends_with("-sigwait")) as i32;
+        out.iter_mut().for_each(|v| v.extend((own..readers).map(|_| (true, "?".to_string()))));
+        out
+    }
+}
 
 /// The memory priority of an open process, 5 (normal) when it cannot be read.
 pub(crate) fn memory_priority(h: HANDLE) -> u32 {
@@ -507,6 +683,8 @@ pub struct Snap {
     pub private: u64,
     /// its threads that can run and wait for a core
     pub ready: u32,
+    /// paused: none of its threads runs, and one at least is suspended
+    pub asleep: bool,
     /// files, events and other processes it has open
     pub handles: u32,
     pub threads: u32,
@@ -550,6 +728,9 @@ pub fn snapshot() -> Vec<Snap> {
         let (len, name) = (u32_at(56) as usize & 0xFFFF, u64_at(64) as usize);
         let inside = name >= base as usize && name + len <= base as usize + end;
         let exe = if inside && len > 0 { unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(name as *const u16, len / 2)) } } else { String::new() };
+        // SYSTEM_THREAD_INFORMATION follows, 80 bytes each, the state at 68: 1 ready, 2 running, 3 next, 5 waiting, 7 deferred
+        // ready; at 72 what it waits for: 5 suspended
+        let states = || (0..u32_at(4) as usize).map(|t| 256 + t * 80 + 68).filter(|o| off + o + 8 <= end).map(|o| (u32_at(o), u32_at(o + 4)));
         out.push(Snap {
             pid: u64_at(80) as u32,
             ppid: u64_at(88) as u32,
@@ -566,8 +747,8 @@ pub fn snapshot() -> Vec<Snap> {
             private: u64_at(184),
             handles: u32_at(96),
             threads: u32_at(4),
-            // SYSTEM_THREAD_INFORMATION follows, 80 bytes each, the state at 68: 1 ready, 7 deferred ready
-            ready: (0..u32_at(4) as usize).map(|t| 256 + t * 80 + 68).filter(|o| off + o + 4 <= end && matches!(u32_at(*o), 1 | 7)).count() as u32,
+            ready: states().filter(|s| matches!(s.0, 1 | 7)).count() as u32,
+            asleep: states().any(|s| s == (5, 5)) && !states().any(|s| matches!(s.0, 1 | 2 | 3 | 7)),
         });
         match u32_at(0) as usize {
             0 => break,
@@ -600,6 +781,28 @@ pub fn listening() -> Option<std::collections::HashMap<u32, Vec<u16>>> {
             // the port stands in network order in the low half
             out.entry(at(pid)).or_default().push((at(port) as u16).swap_bytes());
         }
+    }
+    Some(out)
+}
+/// Who has a UDP port open, any address, IPv4 and IPv6. None: Windows did not say.
+pub fn udp_ports() -> Option<std::collections::HashSet<u32>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID};
+    let mut out = std::collections::HashSet::new();
+    // MIB_UDPROW_OWNER_PID: pid at 8, 12 bytes; MIB_UDP6ROW_OWNER_PID: pid at 24, 28 bytes
+    for (family, size, pid) in [(2u32, 12usize, 8usize), (23, 28, 24)] {
+        let (mut len, mut buf, mut st) = (0u32, Vec::<u32>::new(), 122);
+        for _ in 0..4 {
+            st = unsafe { GetExtendedUdpTable(if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr() as *mut c_void }, &mut len, 0, family, UDP_TABLE_OWNER_PID, 0) };
+            if st != 122 {
+                break;
+            }
+            buf = vec![0; len as usize / 4 + 256];
+            len = buf.len() as u32 * 4;
+        }
+        if st != 0 || buf.is_empty() {
+            return None;
+        }
+        out.extend((0..buf[0] as usize).filter_map(|i| buf.get((4 + i * size + pid) / 4)));
     }
     Some(out)
 }
@@ -1170,7 +1373,50 @@ mod front_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Text input (ctfmon) has Windows' own mark that it may drive the input of others; this test has not.
+    #[test]
+    fn windows_tells_which_programs_drive_the_input_of_others() {
+        assert!(!super::ui_access(std::process::id()) && !super::ui_access(0));
+        let seen: Vec<u32> = super::processes().iter().filter(|p| p.exe.eq_ignore_ascii_case("ctfmon.exe") && super::user_sid(p.pid).is_some()).map(|p| p.pid).collect();
+        println!("ctfmon asked: {}", seen.len());
+        assert!(seen.into_iter().all(super::ui_access));
+    }
     /// A port of this very process is found, on both kinds of address, and is gone once it is closed; its handles are counted.
+    /// Servers that wait at their pipes are told from a program that only reads a pipe without a name, all in one short time.
+    #[test]
+    fn servers_that_block_at_their_pipe_are_asked_side_by_side() {
+        use std::io::BufRead;
+        let run = |exe: &str, args: &[&str]| crate::util::hidden(exe).args(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().expect("spawn");
+        // both ways; only reads; the same, not its first instance; only writes
+        let mut kids: Vec<_> = ["", ", 'In'", ", 'In', 4", ", 'Out'"]
+            .iter()
+            .map(|how| {
+                let n = format!("paceline-test-{}-{}", std::process::id(), how.len());
+                run("powershell.exe", &["-NoProfile", "-Command", &format!("$p = New-Object IO.Pipes.NamedPipeServerStream '{n}'{how}; [Console]::WriteLine('up'); $p.WaitForConnection()")])
+            })
+            .collect();
+        for k in &mut kids {
+            let _ = std::io::BufReader::new(k.stdout.as_mut().unwrap()).read_line(&mut String::new());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // what waits for the output of its child
+        kids.push(run("powershell.exe", &["-NoProfile", "-Command", "$x = ping -n 60 127.0.0.1"]));
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        let pids: Vec<u32> = kids.iter().map(|k| k.id()).collect();
+        let t = std::time::Instant::now();
+        let got = pipes_of(&pids, std::time::Duration::from_millis(250));
+        let ms = t.elapsed().as_millis();
+        for p in snapshot().iter().filter(|p| p.ppid == pids[4]) {
+            let _ = crate::util::hidden("taskkill.exe").args(["/f", "/pid", &p.pid.to_string()]).output();
+        }
+        for k in &mut kids {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
+        assert!(ms < 600, "{ms} ms");
+        let serves = |p: &u32| crate::governor::serves_a_pipe(got.get(p).map(Vec::as_slice));
+        assert_eq!(pids.iter().map(serves).collect::<Vec<_>>(), [true, true, true, true, false], "{got:?}");
+    }
     #[test]
     fn who_listens_on_a_port_and_what_a_process_has_open() {
         let me = std::process::id();

@@ -83,7 +83,8 @@
         "claude_jobs": { "type": "boolean", "description": "also hold jobs that a claude.exe started, never claude.exe itself (default false)" },
         "disk": { "type": "boolean", "description": "pause disk-heavy jobs while the disk is slow: over 5 ms per transfer or 8 transfers waiting (default false)" },
         "memory": { "type": "boolean", "description": "under 2 GB of free RAM: new job starts wait and the largest job still growing is paused; a job shell over 4 GB that keeps growing is ended (default false)" },
-        "low_priority": { "type": "boolean", "description": "your jobs always run at the lowest CPU and disk priority, claude.exe at normal (default false)" }
+        "low_priority": { "type": "boolean", "description": "your jobs always run at the lowest CPU and disk priority, claude.exe at normal (default false)" },
+        "free_memory": { "type": "boolean", "description": "take the jobs that a game or a recording has paused out of RAM, once each; they are read back when they run again (default true)" }
       }
     },
     "games": {

@@ -7,7 +7,7 @@
 # and starter quit (starter exit 0), the stop file is consumed.
 # Exit 0 = pass, 1 = fail, 2 = unmeasured. Starts only its own processes and ends them by pid.
 param(
-  [Parameter(Mandatory = $true)][string]$Bin,
+  [string]$Bin = $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }),
   [string]$Scratch = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }),
   [int]$Port = 47643
 )

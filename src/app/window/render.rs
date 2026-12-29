@@ -407,7 +407,7 @@ fn without_rules(from: &Path, to: &Path) -> std::io::Result<()> {
         if p.is_dir() {
             without_rules(&p, &t)?;
         } else if p.extension().is_some_and(|x| x == "jsonl") {
-            let keep: String = std::fs::read_to_string(&p)?.lines().filter(|l| serde_json::from_str::<Value>(l).map_or(true, |v| v["feature"] != "rules")).map(|l| format!("{l}\n")).collect();
+            let keep: String = paceline::util::read_lines(&p)?.lines().filter(|l| serde_json::from_str::<Value>(l).map_or(true, |v| v["feature"] != "rules")).map(|l| format!("{l}\n")).collect();
             std::fs::write(t, keep)?;
         } else {
             std::fs::copy(&p, t)?;

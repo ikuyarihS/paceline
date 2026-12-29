@@ -133,8 +133,14 @@ const RELAPSE_MS: u64 = 60_000;
 const CLEAN_MS: u64 = 300_000;
 /// Late turns this long after a full CPU are still its own (Reading::late_now looks 2 s back).
 const ECHO_MS: u64 = 3_000;
-/// Slowed this long without one long wait: looked at once without the slowing.
+/// This long after the last look that would have started it, it is over, however uneven the time since was: a PC short of
+/// RAM reads some pages back every few seconds for hours, and each time the quiet stretch began anew.
+const LAST_MS: u64 = 120_000;
+/// The same while slowed programs still fill the cores they made wait: that is why nothing waits, so it is looked at
+/// without the slowing only then.
 const TRY_MS: u64 = 300_000;
+/// A program that used next to nothing for this long is given back, whatever goes on around it.
+const IDLE_MS: u64 = 60_000;
 /// This many threads without a core are no accident of one moment.
 const QUEUED: u32 = 4;
 
@@ -145,42 +151,64 @@ struct Track {
     fine_since: Option<u64>,
     quiet: u64,
     ended: Option<u64>,
+    /// the last look that would have started it
+    choked: u64,
+    /// the last look at all, one without an answer too
+    seen: Option<u64>,
 }
 impl Default for Track {
     fn default() -> Self {
-        Track { hits: VecDeque::new(), since: None, fine_since: None, quiet: QUIET_MS, ended: None }
+        Track { hits: VecDeque::new(), since: None, fine_since: None, quiet: QUIET_MS, ended: None, choked: 0, seen: None }
     }
 }
 impl Track {
-    /// `span`: hits this far apart are needed before it counts.
-    fn note(&mut self, ms: u64, hit: bool, fine: bool, span: u64) {
+    /// Of a time nobody looked in no more than GAP_MS counts.
+    fn clock(&mut self, ms: u64) {
+        let away = self.seen.replace(ms).map_or(0, |t| ms.saturating_sub(t));
+        self.choked += away.saturating_sub(GAP_MS);
+    }
+    fn over(&mut self, ms: u64) {
+        (self.since, self.fine_since, self.ended) = (None, None, Some(ms));
+        self.hits.clear();
+    }
+    /// The counter did not answer: neither pressure nor the end of it, but the time since the last choke goes on.
+    fn unread(&mut self, ms: u64, last: u64) {
+        self.clock(ms);
+        if self.since.is_some() && ms.saturating_sub(self.choked) >= last {
+            self.over(ms);
+        }
+    }
+    /// `span`: hits this far apart are needed before it counts. `last`: over at the latest this long after the last choke.
+    fn note(&mut self, ms: u64, hit: bool, fine: bool, span: u64, last: u64) {
+        self.clock(ms);
         let gap = self.hits.back().is_some_and(|h| ms.saturating_sub(h.0) > GAP_MS);
         self.hits.push_back((ms, hit));
         while self.hits.front().is_some_and(|h| ms.saturating_sub(h.0) > WINDOW_MS) {
             self.hits.pop_front();
         }
+        let on: Vec<u64> = self.hits.iter().filter(|h| h.1).map(|h| h.0).collect();
+        let long = on.first().zip(on.last()).is_some_and(|(a, b)| b - a >= span);
+        let often = hit && on.len() * 2 >= self.hits.len();
         match self.since {
             None => {
-                let on: Vec<u64> = self.hits.iter().filter(|h| h.1).map(|h| h.0).collect();
-                let long = on.first().zip(on.last()).is_some_and(|(a, b)| b - a >= span);
-                if hit && long && on.len() * 2 >= self.hits.len() {
+                if often && long {
                     self.quiet = match self.ended {
                         Some(e) if ms.saturating_sub(e) < RELAPSE_MS => (self.quiet * 2).min(QUIET_MAX_MS),
                         Some(e) if ms.saturating_sub(e) < CLEAN_MS => self.quiet,
                         _ => QUIET_MS,
                     };
-                    (self.since, self.fine_since) = (Some(on[0]), None);
+                    (self.since, self.fine_since, self.choked) = (Some(on[0]), None, ms);
                 }
             }
-            Some(_) if !fine => self.fine_since = None,
             Some(_) => {
-                let from = *self.fine_since.get_or_insert(ms);
-                if gap {
-                    // nobody looked in between: the quiet stretch starts now
-                    self.fine_since = Some(ms);
-                } else if ms.saturating_sub(from) >= self.quiet {
-                    (self.since, self.fine_since, self.ended) = (None, None, Some(ms));
-                    self.hits.clear();
+                // looks further apart than the window: the one hit is all that is known
+                if often && (long || self.hits.len() == 1) {
+                    self.choked = ms;
+                }
+                // (after a gap the quiet stretch starts now)
+                self.fine_since = if !fine { None } else if gap { Some(ms) } else { self.fine_since.or(Some(ms)) };
+                if self.fine_since.is_some_and(|from| ms.saturating_sub(from) >= self.quiet) || ms.saturating_sub(self.choked) >= last {
+                    self.over(ms);
                 }
             }
         }
@@ -198,7 +226,6 @@ pub struct Detector {
     /// looks at a CPU that was full, and at one that kept programs waiting without being full
     looks: (u32, u32),
     full_ms: Option<u64>,
-    waited_ms: u64,
     /// this look: waits on a CPU that is not full; and a CPU still about as busy as when it choked
     part_now: bool,
     cpu_busy: bool,
@@ -235,25 +262,26 @@ impl Detector {
             self.part_full = Some(self.part_full.map_or(r.cpu, |c| c.max(r.cpu)));
         }
         if full || waits {
-            self.waited_ms = ms;
             self.top = self.top.max(r.cpu);
         }
         // Slowed programs wait no more, but still fill those cores: it is over once they, or the CPU, do clearly less.
-        // A guess can be wrong, so after some minutes without a wait it is tried without the slowing, less often each time.
-        let tries = TRY_MS * (self.t[0].quiet / QUIET_MS);
+        // A guess can be wrong, so after some minutes without a choke it is tried without the slowing.
         self.cpu_busy = self.part_full.map_or(r.cpu >= cpu_pct - 15.0, |c| r.cpu >= (c * 0.7).min(cpu_pct - 15.0));
         let held = self.part_full.is_some() && self.cpu_busy && self.back_busy() || self.crowded();
-        let over = !self.masked || !held || ms.saturating_sub(self.waited_ms) >= tries;
-        let fine = !waits && r.cpu < cpu_pct - 15.0 && over;
-        self.t[0].note(ms, full || self.part_now || waits && self.crowded(), fine, 3_000);
-        // a counter that did not answer is neither pressure nor the end of it
+        let held = self.masked && held;
+        let fine = !waits && r.cpu < cpu_pct - 15.0 && !held;
+        self.t[0].note(ms, full || self.part_now || waits && self.crowded(), fine, 3_000, if held { TRY_MS } else { LAST_MS });
         if let Some(d) = &r.disk {
             let w = d.wait_ms();
-            self.t[1].note(ms, w >= cfg.disk_wait_ms && d.queue >= cfg.disk_queue, w < cfg.disk_wait_ms / 2.0 || d.queue < cfg.disk_queue / 2.0, 1_000);
+            self.t[1].note(ms, w >= cfg.disk_wait_ms && d.queue >= cfg.disk_queue, w < cfg.disk_wait_ms / 2.0 || d.queue < cfg.disk_queue / 2.0, 1_000, LAST_MS);
+        } else {
+            self.t[1].unread(ms, LAST_MS);
         }
         if let (Some(free), Some(p)) = (r.free_pct(), r.pageins) {
             // a full PC that pages nothing is fine; so is paging (a program starting) with RAM to spare
-            self.t[2].note(ms, free < cfg.free_ram_pct && p >= cfg.pageins_per_sec, free >= cfg.free_ram_pct * 1.25 || p < cfg.pageins_per_sec / 4.0, 2_000);
+            self.t[2].note(ms, free < cfg.free_ram_pct && p >= cfg.pageins_per_sec, free >= cfg.free_ram_pct * 1.25 || p < cfg.pageins_per_sec / 4.0, 2_000, LAST_MS);
+        } else {
+            self.t[2].unread(ms, LAST_MS);
         }
         self.last = r.clone();
         let worst = |on: bool, was: f64, v: f64| if on { was.max(v) } else { v };
@@ -360,7 +388,21 @@ const LAUNCHERS: &[&str] = &[
 ];
 pub fn hands_off(exe: &str) -> bool {
     let e = exe.to_ascii_lowercase();
-    HANDS_OFF.contains(&e.as_str()) || e.starts_with("paceline") || crate::safety::readonly_reason(&e, &[]).is_some()
+    HANDS_OFF.contains(&e.as_str()) || crate::safety::input_program(&e) || e.starts_with("paceline") || crate::safety::readonly_reason(&e, &[]).is_some()
+}
+
+/// Chat apps, by the start of their name: used within the last minutes counts as in use (CHAT_KEEP_MS).
+const CHATS: &[&str] = &[
+    "telegram", "ayugram", "discord", "whatsapp", "slack", "teams", "ms-teams", "msteams", "zalo", "signal", "viber", "line.exe", "messenger", "skype", "wechat", "weixin", "qq.exe",
+    "kakaotalk", "element.exe", "threema", "wire.exe", "mattermost", "zulip", "rocket.chat",
+];
+fn chat_app(exe: &str) -> bool {
+    CHATS.iter().any(|c| exe.starts_with(c))
+}
+
+/// Next to no CPU (%), no disk requests or pages read back (a second), no bytes: slowing it helps nobody.
+fn idle(cpu: f64, requests: f64, bytes: f64) -> bool {
+    cpu < 1.0 && requests < 5.0 && bytes < 65_536.0
 }
 
 /// An app: a program with everything it started; programs of one name are one app.
@@ -375,6 +417,9 @@ pub struct App {
     pub mem_mb: f64,
 }
 impl App {
+    fn idle(&self) -> bool {
+        idle(self.cpu, self.ops + self.faults, self.bytes)
+    }
     fn who(&self) -> String {
         match self.pids.len() {
             1 => self.name.clone(),
@@ -437,7 +482,8 @@ pub fn families(procs: &[P], roots: &HashMap<u32, String>, skip: &dyn Fn(&P) -> 
 }
 
 /// The apps behind the pressure, biggest first: each with a tenth or more of it, then the next ones until the
-/// chosen carry half of what the background does, so many small apps are not all let off.
+/// chosen carry half of what the background does, so many small apps are not all let off. Never one that only holds
+/// memory and does nothing: slowing it frees none.
 fn causes(kind: Kind, cfg: &PressureCfg, apps: &[App], total_mb: f64) -> Vec<usize> {
     let sum = |f: &dyn Fn(&App) -> f64| apps.iter().map(f).sum::<f64>().max(1e-9);
     let (ops, bytes, faults) = (sum(&|a| a.ops), sum(&|a| a.bytes), sum(&|a| a.faults));
@@ -456,7 +502,7 @@ fn causes(kind: Kind, cfg: &PressureCfg, apps: &[App], total_mb: f64) -> Vec<usi
             }
         }
     };
-    let mut v: Vec<(usize, f64, bool)> = apps.iter().enumerate().map(|(i, a)| (i, w(a))).filter(|(_, x)| !x.2).map(|(i, x)| (i, x.0, x.1)).collect();
+    let mut v: Vec<(usize, f64, bool)> = apps.iter().enumerate().filter(|(_, a)| !a.idle()).map(|(i, a)| (i, w(a))).filter(|(_, x)| !x.2).map(|(i, x)| (i, x.0, x.1)).collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     let all: f64 = v.iter().map(|x| x.1).sum();
     let mut have = 0.0;
@@ -476,6 +522,8 @@ fn causes(kind: Kind, cfg: &PressureCfg, apps: &[App], total_mb: f64) -> Vec<usi
 
 /// An app that just left the front is not slowed for this long: Alt+Tab and the taskbar are no reason to calm it.
 const FRONT_KEEP_MS: u64 = 30_000;
+/// A chat app is in use for longer: you write, look elsewhere, and write again.
+const CHAT_KEEP_MS: u64 = 600_000;
 
 /// The app in front with its family, and the one before it for a while.
 #[derive(Clone, Debug, Default)]
@@ -486,12 +534,22 @@ pub struct Front {
 }
 impl Front {
     fn note(&mut self, pid: u32, procs: &[P], roots: &HashMap<u32, String>, ms: u64) {
-        self.seen.retain(|_, t| ms.saturating_sub(*t) <= FRONT_KEEP_MS);
+        self.seen.retain(|(r, e), t| ms.saturating_sub(*t) <= if r == e && chat_app(e) { CHAT_KEEP_MS } else { FRONT_KEEP_MS });
         // the desktop and the taskbar are no app: what was in front before stays covered
         if let Some(p) = procs.iter().find(|p| p.pid == pid).filter(|p| !STARTERS.contains(&p.exe.to_ascii_lowercase().as_str())) {
             self.exe = p.exe.clone();
-            self.seen.insert((roots.get(&pid).cloned().unwrap_or_default(), p.exe.to_ascii_lowercase()), ms);
+            let exe = p.exe.to_ascii_lowercase();
+            // the chat app itself, not a terminal that started it
+            if chat_app(&exe) {
+                self.seen.insert((exe.clone(), exe.clone()), ms);
+            }
+            self.seen.insert((roots.get(&pid).cloned().unwrap_or_default(), exe), ms);
         }
+    }
+    /// Part of a chat app that is in use.
+    fn chat(&self, p: &P, roots: &HashMap<u32, String>) -> bool {
+        let (root, exe) = (roots.get(&p.pid).map(String::as_str).unwrap_or(""), p.exe.to_ascii_lowercase());
+        self.seen.keys().any(|(r, e)| r == e && chat_app(e) && (r == root || *e == exe))
     }
     /// In its tree, or another process of the same program.
     pub fn covers(&self, p: &P, roots: &HashMap<u32, String>) -> bool {
@@ -646,6 +704,12 @@ impl Episode {
 pub struct Choke {
     pub det: Detector,
     pub front: Front,
+    /// (app root, exe) -> when that program last did something worth slowing it for
+    used: HashMap<(String, String), u64>,
+    /// asked once: does input go through it (Target::input)
+    typed: HashMap<(u32, u64), bool>,
+    /// processes of a chat app in use, at the last look: the other parts that slow leave them alone too
+    pub chat: HashSet<u32>,
     recent: HashMap<String, (f64, f64, f64, f64)>,
     recent_ms: u64,
     acted_ms: Option<u64>,
@@ -673,10 +737,14 @@ pub struct Choke {
     since: Option<u64>,
     let_go_ms: Option<u64>,
     own_pace: HashSet<(u32, u64)>,
+    /// started slowed, and Windows refused to change them: when last (seconds), and what to
+    /// put back on them; tried again every CHILD_AGAIN_SECS
+    late: HashMap<(u32, u64), (u64, String)>,
     /// started slowed, and may not be opened yet: new beside an installed anti-cheat (safety::AC_GRACE_SECS)
     waiting: usize,
-    /// slowed by an engine that crashed, with no row of their own (left_slowed)
+    /// slowed by an engine that crashed, with no row of their own (left_slowed); and when Windows last refused one
     pub orphans: Vec<(u32, u64)>,
+    orphan_at: Option<u64>,
     /// what the last engine was in when it ended, a moment ago (`resume`)
     cut: Vec<Episode>,
     cut_until: u64,
@@ -690,6 +758,7 @@ pub struct Choke {
 }
 /// After an undo, programs that started in that very moment are looked for this long.
 const LATE_CHILD_MS: u64 = 10_000;
+const CHILD_AGAIN_SECS: u64 = 60;
 
 /// Step 2 lets the jobs go after this long: a pause that does not help is not kept.
 const PAUSE_MAX_MS: u64 = 60_000;
@@ -719,9 +788,21 @@ fn inherited_0_4_0(p: (u32, u32, u32)) -> bool {
     p == (0x40, 0, crate::jobs::LOW_MEMORY) || p == (0x4000, 1, crate::jobs::LOW_MEMORY)
 }
 
+/// What a program started by one with these values has by itself: Windows hands on a low priority, never a high one.
+fn own_start(before: &str) -> String {
+    // (a change of the priority alone notes no disk priority: "0x20")
+    let class = |b: &str| u32::from_str_radix(b.trim_start_matches("0x"), 16).ok();
+    let Some((c, io)) = crate::actuate::decode_restraint_before(before).or_else(|| Some((class(before)?, 2))) else { return before.to_string() };
+    crate::actuate::encode_restraint_before(if matches!(c, 0x40 | 0x4000) { c } else { 0x20 }, io)
+}
+
 /// It may be opened for a change now (a new program beside an anti-cheat waits its minute, and leaves no row for that).
-fn may(t: &Target) -> bool {
+pub fn may(t: &Target) -> bool {
     t.refused.is_none() && t.writable && !t.service
+}
+/// What the give-back of a slowed program writes too: a change of it goes on top of the program's row, never before it.
+pub fn waits_for_its_row(a: &Action) -> bool {
+    matches!(a, Action::Priority(_) | Action::IoPriority(_) | Action::Restrain(_))
 }
 /// Low CPU priority, memory priority a step lower, and off the kept cores; never the disk priority: each process with the
 /// undo value that is known better than what is read on it. Returns the ones it was done to; the others were refused.
@@ -732,9 +813,16 @@ fn calm<A: Actuator>(enf: &mut Enforcer<A>, h: &Hands, pids: Vec<(u32, Option<St
         if enf.open().iter().any(|e| e.pid == pid && e.feature == "restraint") {
             enf.undo_where(h.now, "calmed together with its app instead", |e| e.pid == pid && e.feature == "restraint");
         }
-        v.extend(Some((h.target)(pid)).filter(may).map(|t| (t, undo_to)));
+        // with an undo value it runs slowed already and is only put on record to be put back: in front that is right too
+        v.extend(Some((h.target)(pid)).filter(may).map(|t| (Target { foreground_tree: t.foreground_tree && undo_to.is_none(), ..t }, undo_to)));
     }
     enf.act_many(CALM, &v, &Action::Restrain(Restraint::Calm), reason, h.steer.map(|s| (s, "off the cores kept for the app in front")), h.readonly, h.now)
+}
+
+/// Since when the oldest of the programs runs slowed that could not be given back yet: a refused undo, or a row of the engine
+/// before this one that waits for the anti-cheat. What they start runs slowed too, as long as they do.
+fn kept_slowed<A: Actuator>(enf: &Enforcer<A>) -> Option<u64> {
+    rows(enf, CALM).filter(|e| enf.reopened().contains(&e.id)).chain(enf.refused().iter().filter(|e| e.feature == CALM)).map(|e| e.ts).min()
 }
 
 impl Choke {
@@ -749,13 +837,21 @@ impl Choke {
         let choked = self.now_ep.is_some();
         self.front.note(c.front, h.procs, &roots, c.ms);
         let by: HashMap<u32, &P> = h.procs.iter().map(|p| (p.pid, p)).collect();
+        enf.give_back_refused(h.now, false, h.prio);
+        // (before the ones without a row are put back: what they started is looked for a while longer)
+        self.look_from(enf);
         self.put_back_orphans(enf, h, &by);
+        self.own_pace.retain(|(p, t)| by.get(p).is_some_and(|x| x.created == *t));
+        self.late.retain(|(p, t), _| by.get(p).is_some_and(|x| x.created == *t));
         self.refused.retain(|(p, t), _| by.get(p).is_some_and(|x| x.created == *t));
+        self.typed.retain(|(p, t), _| by.get(p).is_some_and(|x| x.created == *t));
+        self.note_use(h.procs, &roots, c.ms);
+        self.chat = h.procs.iter().filter(|p| self.front.chat(p, &roots)).map(|p| p.pid).collect();
         let launch = h.procs.iter().filter(|p| LAUNCHERS.contains(&p.exe.to_ascii_lowercase().as_str())).map(|p| &p.pid);
         let kept_root: HashSet<&str> = c.games.iter().chain(c.sound).chain(launch).filter_map(|g| roots.get(g)).map(String::as_str).collect();
         // never: the app in front and its family, a game and its family, what the owner or safety keeps out
-        let front = &self.front;
-        let keep = |p: &P| p.pid <= 4 || p.session == 0 || hands_off(&p.exe) || front.covers(p, &roots) || c.games.contains(&p.pid) || kept_root.contains(roots.get(&p.pid).map(String::as_str).unwrap_or("")) || (c.skip)(p);
+        let (front, typed) = (&self.front, &self.typed);
+        let keep = |p: &P| p.pid <= 4 || p.session == 0 || hands_off(&p.exe) || typed.get(&(p.pid, p.created)) == Some(&true) || front.covers(p, &roots) || c.games.contains(&p.pid) || kept_root.contains(roots.get(&p.pid).map(String::as_str).unwrap_or("")) || (c.skip)(p);
         let on = c.cfg.enabled && c.calm_on;
         let kinds = if c.cfg.enabled { self.det.active() } else { vec![] };
         if !c.games.is_empty() {
@@ -769,6 +865,16 @@ impl Choke {
         let back: HashSet<u32> = rows(enf, CALM).map(|e| e.pid).filter(|p| by.get(p).is_some_and(|p| keep(p))).collect();
         if !back.is_empty() {
             enf.undo_where(h.now, "in front now, or not to be slowed any more", |e| e.feature == CALM && back.contains(&e.pid));
+        }
+        // does nothing any more: put back while the rest stays slowed
+        let quiet: HashMap<u32, u64> = rows(enf, CALM)
+            .filter(|e| h.now.saturating_sub(e.ts) >= IDLE_MS / 1000)
+            .filter_map(|e| by.get(&e.pid).filter(|p| p.created == e.created && !self.used_within(p, &roots, c.ms, IDLE_MS)))
+            .map(|p| (p.pid, p.created))
+            .collect();
+        if !quiet.is_empty() {
+            enf.undo_where(h.now, "it does next to nothing: slowing it helps nobody", |e| e.feature == CALM && quiet.contains_key(&e.pid));
+            self.own_pace.extend(quiet);
         }
 
         let mut apps = families(h.procs, &roots, &|p| keep(p));
@@ -785,7 +891,7 @@ impl Choke {
             }
             if game {
                 // before it chokes: every background app that uses something worth having
-                chosen.extend(apps.iter().enumerate().filter(|(_, a)| a.cpu >= 1.0 || a.bytes >= 1_048_576.0 || a.mem_mb >= 300.0).map(|(i, _)| (i, ())));
+                chosen.extend(apps.iter().enumerate().filter(|(_, a)| !a.idle() && (a.cpu >= 1.0 || a.bytes >= 1_048_576.0 || a.mem_mb >= 300.0)).map(|(i, _)| (i, ())));
             }
             let words = self.det.words();
             let names: Vec<&str> = c.games.iter().filter_map(|g| by.get(g)).map(|p| p.exe.as_str()).collect();
@@ -807,8 +913,16 @@ impl Choke {
                         any = true;
                         continue;
                     }
-                    // a sleeping helper process costs nothing: it is taken when it wakes up
-                    if self.refuses(&key, c.ms) || n >= MAX_PER_TICK || !(p.busy() || p.mem_mb >= 100.0) {
+                    // it runs slowed by us already and only waits for its row or its way back: what it runs at is not its own
+                    if self.ours(&key, h) {
+                        continue;
+                    }
+                    // a sleeping helper process costs nothing: it is taken when it wakes up. So does another program of the
+                    // same tree that does nothing (a chat app started from a busy terminal)
+                    if self.refuses(&key, c.ms) || n >= MAX_PER_TICK || !(p.busy() || p.mem_mb >= 100.0) || !self.used_within(p, &roots, c.ms, WINDOW_MS) {
+                        continue;
+                    }
+                    if *self.typed.entry(key).or_insert_with(|| (h.target)(p.pid).input) {
                         continue;
                     }
                     n += 1;
@@ -854,7 +968,7 @@ impl Choke {
             self.for_game.clear();
             self.end_game(h.now);
         }
-        if (kinds.is_empty() && !game || !on) && rows(enf, CALM).next().is_some() {
+        if (kinds.is_empty() && !game || !on) && (rows(enf, CALM).next().is_some() || self.since.is_some() && self.let_go_ms.is_none()) {
             let why = if !c.cfg.enabled || !c.calm_on { "background calming switched off" } else { "the PC has room again" };
             self.let_go(enf, h, why);
             self.let_go_ms = Some(c.ms);
@@ -863,7 +977,10 @@ impl Choke {
             if self.children(enf, h, &by) > 0 {
                 enf.undo_where(h.now, "the PC has room again", |e| e.feature == CALM);
             }
-            if c.ms.saturating_sub(t) > LATE_CHILD_MS && self.waiting == 0 {
+            if enf.waits(h.now) || kept_slowed(enf).is_some() || !self.orphans.is_empty() || !self.late.is_empty() {
+                // some still run slowed: what they start is looked for until the last one is given back, and a while after
+                self.let_go_ms = Some(c.ms);
+            } else if c.ms.saturating_sub(t) > LATE_CHILD_MS && self.waiting == 0 {
                 (self.let_go_ms, self.since) = (None, None);
                 self.own_pace.clear();
             }
@@ -939,6 +1056,21 @@ impl Choke {
         }
     }
 
+    /// Which programs do something at this look: all processes of one name in one tree together.
+    fn note_use(&mut self, procs: &[P], roots: &HashMap<u32, String>, ms: u64) {
+        let mut now: HashMap<(&str, &str), (f64, f64, f64)> = HashMap::new();
+        for p in procs {
+            let u = now.entry((roots.get(&p.pid).map(String::as_str).unwrap_or(""), &p.exe)).or_default();
+            *u = (u.0 + p.cpu, u.1 + p.ops + p.faults, u.2 + p.bytes);
+        }
+        self.used.retain(|_, t| ms.saturating_sub(*t) < IDLE_MS);
+        self.used.extend(now.into_iter().filter(|(_, u)| !idle(u.0, u.1, u.2)).map(|((r, e), _)| ((r.to_string(), e.to_ascii_lowercase()), ms)));
+    }
+    fn used_within(&self, p: &P, roots: &HashMap<u32, String>, ms: u64, span: u64) -> bool {
+        let key = (roots.get(&p.pid).cloned().unwrap_or_default(), p.exe.to_ascii_lowercase());
+        self.used.get(&key).is_some_and(|t| ms.saturating_sub(*t) <= span)
+    }
+
     fn refuses(&self, k: &(u32, u64), ms: u64) -> bool {
         self.refused.get(k).is_some_and(|(t, n)| *n > 1 || ms.saturating_sub(*t) < 60_000)
     }
@@ -961,16 +1093,38 @@ impl Choke {
         self.recent = next;
     }
 
+    /// Slowed by us with no row that knows its own values: left by the engine before, refused a moment ago, or just started
+    /// by a slowed program. `children` and `put_back_orphans` see to it.
+    fn ours(&self, key: &(u32, u64), h: &Hands) -> bool {
+        self.unsettled(key, h.prio)
+    }
+
+    /// `ours` for every other part that changes a priority: what it runs at now is not its own, so it may not be stored as
+    /// that. The part waits until the program has its row here (or may not be changed at all) and acts then, on top of it.
+    pub fn unsettled(&self, key: &(u32, u64), prio: &dyn Fn(u32) -> Option<(u32, u32, u32)>) -> bool {
+        self.orphans.contains(key) || self.late.contains_key(key) || self.since.is_some_and(|first| crate::safety::filetime_secs(key.1) + 1 >= first) && !self.own_pace.contains(key) && prio(key.0).is_some_and(inherited)
+    }
+
     /// What a calmed program starts runs slowed from its first moment: it gets its own row, so it is put back too.
     /// Its undo value is what its parent had before, else normal.
     fn children<A: Actuator>(&mut self, enf: &mut Enforcer<A>, h: &Hands, by: &HashMap<u32, &P>) -> usize {
         let Some(first) = self.since else { return 0 };
-        let have: HashSet<(u32, u64)> = rows(enf, CALM).map(|e| (e.pid, e.created)).collect();
-        let before: HashMap<u32, (u64, String)> = rows(enf, CALM).filter(|e| matches!(e.action, Action::Restrain(_))).map(|e| (e.pid, (e.created, e.before.clone()))).collect();
+        if enf.waits(h.now) {
+            return 0;
+        }
+        let have: HashSet<(u32, u64)> = rows(enf, CALM).chain(enf.refused()).map(|e| (e.pid, e.created)).collect();
+        // The oldest change that is still in place knows the program's own values, whichever part made it: a newer one found
+        // what the older ones had set.
+        let mut before: HashMap<u32, Vec<(u64, u64, String)>> = HashMap::new();
+        for e in enf.open().iter().chain(enf.refused()).filter(|e| matches!(e.action, Action::Restrain(_) | Action::Priority(_))) {
+            before.entry(e.pid).or_default().push((e.created, e.id, e.before.clone()));
+        }
+        let of_parent = |p: &P| before.get(&p.ppid)?.iter().filter(|b| b.0 <= p.created).min_by_key(|b| (std::cmp::Reverse(b.0), b.1)).map(|b| own_start(&b.2));
         let mut young: Vec<&&P> = by
             .values()
             .filter(|p| p.pid > 4 && p.session != 0 && crate::safety::filetime_secs(p.created) + 1 >= first)
             .filter(|p| !have.contains(&(p.pid, p.created)) && !self.own_pace.contains(&(p.pid, p.created)))
+            .filter(|p| self.late.get(&(p.pid, p.created)).is_none_or(|l| h.now.abs_diff(l.0) >= CHILD_AGAIN_SECS))
             .collect();
         young.sort_by_key(|p| p.created);
         let mut take: Vec<(u32, Option<String>)> = Vec::new();
@@ -979,21 +1133,49 @@ impl Choke {
             // it takes its parent's priority when it starts, never later: one look is enough
             if !(h.prio)(p.pid).is_some_and(inherited) || rows(enf, crate::jobs::LOW).any(|e| e.pid == p.pid) {
                 self.own_pace.insert((p.pid, p.created));
+                self.late.remove(&(p.pid, p.created));
                 continue;
             }
             if !may(&(h.target)(p.pid)) {
                 self.waiting += 1;
                 continue;
             }
-            let to = before.get(&p.ppid).filter(|b| b.0 <= p.created).map(|b| b.1.clone()).unwrap_or_else(|| crate::actuate::encode_restraint_before(0x20, 2));
+            // (typing goes through it: the next look puts it back)
+            self.typed.entry((p.pid, p.created)).or_insert_with(|| (h.target)(p.pid).input);
+            // (its parent may be given back by now: what was known at the first try counts)
+            let known = self.late.get(&(p.pid, p.created)).map(|l| l.1.clone());
+            let to = known.or_else(|| of_parent(p)).unwrap_or_else(|| crate::actuate::encode_restraint_before(0x20, 2));
             take.push((p.pid, Some(to)));
         }
         if take.is_empty() {
             return 0;
         }
+        let asked = take.clone();
         let done = calm(enf, h, take, "started by an app that runs slowed now");
+        for (key, to) in asked.into_iter().filter_map(|(p, to)| Some(((p, by.get(&p)?.created), to?))) {
+            if done.contains(&key.0) {
+                // its row gives it back, once: what it runs at after that is its own
+                self.own_pace.insert(key);
+                self.late.remove(&key);
+            } else {
+                self.late.insert(key, (h.now, to));
+            }
+        }
         self.made.extend(done.iter().filter_map(|p| by.get(p)).map(|p| (p.pid, p.created)));
         done.len()
+    }
+
+    /// What an engine before this one left slowed: open rows and refused ones (in `enf`), and programs without a row. What
+    /// they start is looked for from the first moment on, also while nothing may be opened yet.
+    pub fn take_over<A: Actuator>(&mut self, enf: &Enforcer<A>, orphans: Vec<(u32, u64)>) {
+        self.orphans = orphans;
+        self.look_from(enf);
+    }
+    fn look_from<A: Actuator>(&mut self, enf: &Enforcer<A>) {
+        let from = self.orphans.iter().map(|o| crate::safety::filetime_secs(o.1)).chain(kept_slowed(enf)).min();
+        self.since = self.since.into_iter().chain(from).min();
+        // these have their own way back
+        self.own_pace.extend(rows(enf, CALM).chain(enf.refused()).map(|e| (e.pid, e.created)).chain(self.orphans.iter().copied()));
     }
 
     /// Programs a crashed engine left slowed: what they had before is not known, so they go back to normal. One that
@@ -1003,20 +1185,30 @@ impl Choke {
         self.put_back_orphans(enf, h, &by);
     }
     fn put_back_orphans<A: Actuator>(&mut self, enf: &mut Enforcer<A>, h: &Hands, by: &HashMap<u32, &P>) {
+        if enf.waits(h.now) || self.orphan_at.is_some_and(|t| h.now.abs_diff(t) < 60) {
+            return;
+        }
         let normal = crate::actuate::encode_restraint_before(0x20, 2);
+        let mut failed = None;
         let mut left = std::mem::take(&mut self.orphans);
         left.retain(|(pid, created)| {
             if !by.get(pid).is_some_and(|p| p.created == *created) {
                 return false;
             }
+            // an older change on it is still to be undone (the replay waits for the anti-cheat), or it may not be opened yet
+            if enf.open().iter().any(|e| e.pid == *pid && enf.reopened().contains(&e.id)) || !may(&(h.target)(*pid)) {
+                return true;
+            }
             let steer = Hands { steer: None, ..*h };
+            // refused by Windows: a row says so, and it is tried again a minute later
             if calm(enf, &steer, vec![(*pid, Some(normal.clone()))], "left slowed by a Paceline that ended without its stop").is_empty() {
+                failed = Some(h.now);
                 return true;
             }
             enf.undo_where(h.now, crate::shadow::REPLAY_WHY, |e| e.pid == *pid && e.feature == CALM);
             false
         });
-        self.orphans = left;
+        (self.orphans, self.orphan_at) = (left, failed);
     }
 
     /// Undoes every calming; what a calmed program started since the last look is put back too.
@@ -1032,7 +1224,7 @@ impl Choke {
     }
     /// Programs that started slowed and may not be put back yet.
     pub fn waits(&self) -> bool {
-        self.waiting > 0 || !self.orphans.is_empty()
+        self.waiting > 0 || !self.orphans.is_empty() && self.orphan_at.is_none()
     }
     /// Step 2 may be due at this look: the engine reads governor2 again first.
     pub fn pause_due(&self, cfg: &PressureCfg, ms: u64) -> bool {
@@ -1126,12 +1318,12 @@ impl Choke {
             String::new()
         } else if !c.cfg.enabled || !c.calm_on {
             "background calming is switched off".into()
-        } else if apps.iter().all(|a| a.cpu < 1.0 && a.ops + a.faults < 2.0) {
+        } else if apps.iter().all(App::idle) {
             format!("no background app was behind it: it came from {} in front, or from Windows itself", if e.front.is_empty() { "the app" } else { &e.front })
         } else if self.too_new {
             format!("a busy background program had just started, and next to an anti-cheat Paceline waits {} s before it touches a program it does not know", crate::safety::AC_GRACE_SECS)
         } else {
-            "the busy background apps may not be changed (Windows itself, a service, or another user's)".into()
+            "the busy background programs may not be changed (Windows itself, a service, another user's, or one that typing goes through), or each of them does too little by itself".into()
         };
         e.end = c.h.now;
     }
@@ -1183,14 +1375,26 @@ pub fn whole<'e>(past: &'e [Episode], runs: impl IntoIterator<Item = &'e Episode
     past.iter().filter(|e| !runs.iter().any(|r| r.key() == e.key())).chain(runs.iter().copied()).cloned().collect()
 }
 
-/// After a crash: what a calmed program started just before it, and has no row, is put back too.
-/// (pid, creation time) of every such process.
-pub fn left_slowed(procs: &[P], journal_open: &[Entry], prio: &dyn Fn(u32) -> Option<(u32, u32, u32)>) -> Vec<(u32, u64)> {
-    let Some(first) = journal_open.iter().filter(|e| e.feature == CALM).map(|e| e.ts).min() else { return vec![] };
-    let rows: HashSet<(u32, u64)> = journal_open.iter().filter(|e| e.feature == CALM).map(|e| (e.pid, e.created)).collect();
+/// At the start: what a program that was calmed by the Paceline before this one started just before a crash, and has no
+/// row, is put back too. (pid, creation time) of every such process. `journal`: all its rows, oldest first. What has a
+/// row is left to the replay, or to `Enforcer::give_back_refused` when its undo was refused: those know its own values.
+pub fn left_slowed(procs: &[P], journal: &[Entry], prio: &dyn Fn(u32) -> Option<(u32, u32, u32)>) -> Vec<(u32, u64)> {
+    let Some(first) = journal.iter().filter(|e| e.kind == "live" && e.feature == CALM).map(|e| e.ts).min() else { return vec![] };
     let born: HashMap<u32, u64> = procs.iter().map(|p| (p.pid, p.created)).collect();
+    let undone: HashSet<u64> = journal.iter().filter_map(|e| e.undo_of).collect();
+    let refused = crate::shadow::never_undone(journal);
+    // rows of processes that still run: the open calmings, and whatever is put back by its row
+    let (mut rows, mut have) = (HashSet::new(), HashSet::new());
+    for e in journal.iter().filter(|e| e.kind == "live" && born.get(&e.pid) == Some(&e.created)) {
+        let open = !undone.contains(&e.id);
+        if open && e.feature == CALM {
+            rows.insert((e.pid, e.created));
+        }
+        if (open || refused.contains(&e.id)) && matches!(e.action, Action::Restrain(_)) {
+            have.insert(e.pid);
+        }
+    }
     let below = |p: &P| born.get(&p.ppid).is_some_and(|c| *c <= p.created && rows.contains(&(p.ppid, *c)));
-    let have: HashSet<u32> = journal_open.iter().filter(|e| matches!(e.action, Action::Restrain(_))).map(|e| e.pid).collect();
     procs
         .iter()
         .filter(|p| p.pid > 4 && p.session != 0 && !have.contains(&p.pid) && crate::safety::filetime_secs(p.created) + 1 >= first)
@@ -1323,10 +1527,12 @@ mod tests {
         late: Option<f64>,
         prio: HashMap<u32, (u32, u32, u32)>,
         steer: Option<Vec<u32>>,
+        /// input goes through these, as Windows says
+        input: HashSet<u32>,
     }
     impl Pc {
         fn new() -> Pc {
-            Pc { c: Choke::default(), e: Enforcer::new(FakeActuator { before: Some("0x20,2".into()), ..Default::default() }, 1), cfg: PressureCfg::default(), ms: 1_000_000, front: 1100, games: vec![], sound: HashSet::new(), jobs: HashSet::new(), gov2: false, on: true, late: Some(3.0), prio: HashMap::new(), steer: None }
+            Pc { c: Choke::default(), e: Enforcer::new(FakeActuator { before: Some("0x20,2".into()), ..Default::default() }, 1), cfg: PressureCfg::default(), ms: 1_000_000, front: 1100, games: vec![], sound: HashSet::new(), jobs: HashSet::new(), gov2: false, on: true, late: Some(3.0), prio: HashMap::new(), steer: None, input: HashSet::new() }
         }
         /// One look, `step` ms after the last.
         fn look(&mut self, step: u64, r: &Reading, procs: &[P]) {
@@ -1335,7 +1541,7 @@ mod tests {
             let prio = self.prio.clone();
             let target = |pid: u32| {
                 let x = procs.iter().find(|x| x.pid == pid).cloned().unwrap_or_default();
-                Target { pid, exe: x.exe.clone(), same_user: true, writable: true, created: x.created, service: x.session == 0, own_job: self.jobs.contains(&pid), ..Default::default() }
+                Target { pid, exe: x.exe.clone(), same_user: true, writable: true, created: x.created, service: x.session == 0, own_job: self.jobs.contains(&pid), foreground_tree: pid == self.front, input: self.input.contains(&pid), ..Default::default() }
             };
             let c = Ctx {
                 h: Hands { now: T0 + self.ms / 1000, procs, target: &target, prio: &|p| prio.get(&p).copied().or(Some((0x20, 2, 5))), readonly: &[], steer: self.steer.as_deref() },
@@ -1505,6 +1711,447 @@ mod tests {
         assert!(!pc.slowed().is_empty(), "the same load goes on");
         pc.run(130, &calm_reading(40.0), &busy);
         assert!(pc.slowed().is_empty() && pc.c.ended.len() == 1);
+    }
+    /// The laptop of 29 December: slowed at 10:55 and still slowed at 12:21. A PC short of RAM is never quiet for long, and a
+    /// CPU that stays over 70% is not either, though nothing chokes any more.
+    #[test]
+    fn slowed_programs_are_given_back_soon_after_the_last_choke_however_uneven_it_is_after() {
+        let procs = evening(60.0, true);
+        let short = |pageins: f64| Reading { pageins: Some(pageins), free_mb: Some(1_500.0), ..calm_reading(50.0) };
+        let full = calm_reading(100.0);
+        let waits = Reading { late_ms: Some(245.0), ..calm_reading(48.0) };
+        // what comes after the choke: (seconds between two blips, the blip, the rest)
+        for (choke, every, blip, rest) in [
+            (short(2_400.0), 8, short(400.0), short(60.0)),
+            (short(2_400.0), 9, short(5_000.0), short(60.0)),
+            (stuck(), 9, stuck(), calm_reading(9.0)),
+            (full.clone(), 1, calm_reading(76.0), calm_reading(76.0)),
+            (full, 9, calm_reading(100.0), calm_reading(40.0)),
+            (waits.clone(), 9, waits, calm_reading(48.0)),
+            // the counters stop answering, for good or most of the time
+            (stuck(), 9, Reading { disk: None, pageins: None, ..calm_reading(9.0) }, Reading { disk: None, pageins: None, ..calm_reading(9.0) }),
+            (short(2_400.0), 9, short(400.0), Reading { disk: None, pageins: None, ..calm_reading(9.0) }),
+        ] {
+            let mut pc = Pc::new();
+            pc.run(8, &choke, &procs);
+            assert!(!pc.slowed().is_empty(), "{choke:?}");
+            let from = pc.ms;
+            while !pc.slowed().is_empty() && pc.ms - from < 87 * 60_000 {
+                let i = (pc.ms - from) / 1000;
+                pc.look(1_000, if i % every == every - 1 { &blip } else { &rest }, &procs);
+            }
+            let secs = (pc.ms - from) / 1000;
+            println!("{:?} then {:?}: given back after {secs} s", choke.pageins, blip.cpu);
+            assert!(secs <= 310, "still slowed {secs} s after the last choke: {choke:?}, then {blip:?}");
+            // it does not come back for the blips alone
+            let n = pc.e.act.applied.len();
+            for i in 0..600 {
+                pc.look(1_000, if i % every == every - 1 { &blip } else { &rest }, &procs);
+            }
+            assert_eq!(pc.e.act.applied.len(), n);
+        }
+        // looks 7 s apart on a PC that is that stuck, for 10 minutes: the choke goes on, and so does the slowing
+        let mut pc = Pc::new();
+        pc.run(8, &short(2_400.0), &procs);
+        (0..90).for_each(|_| pc.look(7_000, &short(2_400.0), &procs));
+        assert!(!pc.slowed().is_empty());
+    }
+
+    /// The same day: Razer's keyboard program and Telegram, both at 0% CPU, slowed because memory ran out.
+    #[test]
+    fn what_does_nothing_or_carries_the_input_is_never_slowed() {
+        let r = Reading { late_ms: Some(245.0), pageins: Some(2_400.0), free_mb: Some(1_500.0), ..calm_reading(48.0) };
+        let mut procs = evening(40.0, true);
+        for i in 0..11 {
+            procs.push(P { mem_mb: 27.0, faults: 1.0, cpu: 0.5, ..p(7000 + i, if i == 0 { 1000 } else { 7000 }, "RazerAppEngine.exe") });
+        }
+        // holds 3 GB and does nothing; the same from a busy terminal; and one Windows lets drive the input of others
+        procs.push(P { mem_mb: 3_000.0, cpu: 0.3, faults: 1.0, ..p(7100, 1000, "Telegram.exe") });
+        procs.push(P { cpu: 12.0, faults: 50.0, ..p(7200, 1000, "WindowsTerminal.exe") });
+        procs.push(P { mem_mb: 400.0, ..p(7201, 7200, "Discord.exe") });
+        procs.push(P { cpu: 3.0, faults: 30.0, ..p(7300, 1000, "mytyping.exe") });
+        let mut pc = Pc::new();
+        pc.input = [7300].into();
+        pc.run(200, &r, &procs);
+        let s = pc.slowed();
+        assert!(s.contains(&2000) && s.contains(&7200), "what is behind it is slowed: {s:?}");
+        assert!(!s.iter().any(|x| (7000..7200).contains(x) || [7201, 7300].contains(x)), "{s:?}");
+        assert!(!pc.e.act.applied.iter().any(|a| (7000..7200).contains(&a.0) || [7201, 7300].contains(&a.0)), "not for a moment");
+        // a game runs: the same
+        let mut pc = Pc::new();
+        (pc.input, pc.games, pc.front) = ([7300].into(), vec![5000], 5000);
+        pc.run(60, &calm_reading(40.0), &procs);
+        assert!(pc.slowed().contains(&7200) && !pc.slowed().iter().any(|x| (7000..7200).contains(x) || [7201, 7300].contains(x)), "{:?}", pc.slowed());
+        // one that wakes up is slowed, and given back when it sleeps again while the choke goes on
+        let set = |cpu: f64| procs.iter().cloned().map(|p| if p.pid == 7201 { P { cpu, ..p } } else { p }).collect::<Vec<_>>();
+        let mut pc = Pc::new();
+        pc.run(20, &r, &set(9.0));
+        assert!(pc.slowed().contains(&7201));
+        pc.run(50, &r, &set(0.1));
+        assert!(pc.slowed().contains(&7201), "a pause of some seconds is no end");
+        pc.run(15, &r, &set(0.1));
+        assert!(!pc.slowed().contains(&7201) && pc.slowed().contains(&7200));
+        // on and off every 20 s: it stays slowed, with nothing written each time
+        let mut pc = Pc::new();
+        for i in 0..20 {
+            pc.run(20, &r, &set(if i % 2 == 0 { 9.0 } else { 0.0 }));
+        }
+        assert_eq!(pc.e.act.applied.iter().filter(|a| a.0 == 7201).count(), 1);
+        // every slowed program went to sleep, then the choke ends: nothing is left to look after
+        let sleeps: Vec<P> = procs.iter().cloned().map(|p| P { cpu: 0.0, ops: 0.0, bytes: 0.0, faults: 0.0, ..p }).collect();
+        pc.run(70, &r, &sleeps);
+        assert!(pc.slowed().is_empty());
+        pc.run(200, &calm_reading(9.0), &sleeps);
+        assert!(!pc.c.slows() && !pc.c.waits());
+    }
+    /// A keyboard program that a slowed terminal started runs slowed from its first moment: it is put back at once.
+    #[test]
+    fn an_input_program_started_slowed_is_put_back_while_the_choke_goes_on() {
+        let mut procs = evening(92.0, false);
+        let mut pc = Pc::new();
+        pc.run(6, &calm_reading(100.0), &procs);
+        for (pid, exe) in [(8000, "AutoHotkey64.exe"), (8001, "mytyping.exe")] {
+            procs.push(P { created: (T0 + pc.ms / 1000 + 11_644_473_600) * 10_000_000, ..p(pid, 4000, exe) });
+            pc.prio.insert(pid, (0x4000, 2, CALM_MEMORY));
+        }
+        pc.input = [8001].into();
+        pc.look(1_000, &calm_reading(100.0), &procs);
+        pc.prio.extend([(8000, (0x20, 2, 5)), (8001, (0x20, 2, 5))]);
+        pc.look(1_000, &calm_reading(100.0), &procs);
+        assert!((8000..8002).all(|x| pc.e.act.undone.iter().any(|u| u.0 == x && u.2 == "0x20,2") && !pc.slowed().contains(&x)));
+        assert!(pc.slowed().contains(&4000));
+    }
+    #[test]
+    fn a_chat_app_used_minutes_ago_is_in_use() {
+        let mut procs = evening(92.0, false);
+        procs.push(P { cpu: 12.0, ..p(7000, 1000, "Telegram.exe") });
+        procs.push(P { cpu: 12.0, ..p(7100, 1000, "WindowsTerminal.exe") });
+        procs.push(P { cpu: 12.0, ..p(7101, 7100, "Discord.exe") });
+        let mut pc = Pc::new();
+        pc.front = 7000;
+        pc.run(2, &calm_reading(20.0), &procs);
+        pc.front = 7101;
+        pc.run(2, &calm_reading(20.0), &procs);
+        pc.front = 1100;
+        pc.run(9 * 60, &calm_reading(100.0), &procs);
+        assert!(!pc.slowed().contains(&7000) && !pc.slowed().contains(&7101) && pc.c.chat == [7000, 7101].into());
+        assert!(pc.slowed().contains(&7100), "the terminal it was started from is no chat app");
+        pc.run(2 * 60, &calm_reading(100.0), &procs);
+        assert!(pc.slowed().contains(&7000) && pc.c.chat.is_empty(), "not looked at for 10 minutes: an app like any other");
+    }
+    /// The first start of this version after an older one: what that one slowed is put back from its log, also where its own
+    /// undo had failed and the row was closed.
+    #[test]
+    fn what_an_older_version_left_slowed_is_put_back_at_the_first_start() {
+        let procs = evening(92.0, false);
+        let mut pc = Pc::new();
+        let log = journaled(&mut pc);
+        pc.run(6, &calm_reading(100.0), &procs);
+        let slowed = pc.slowed();
+        // some of them could not be put back, the rest is still open when the engine is killed
+        pc.e.act.fail_undo = true;
+        pc.e.undo_where(T0 + 2_000, "the PC has room again", |e| (3000..3100).contains(&e.pid));
+        let old = crate::shadow::read_rows(&*log.borrow());
+        let mark = |x: u32| Some(if slowed.contains(&x) { (0x4000, 2, CALM_MEMORY) } else { (0x20, 2, 5) });
+        assert!(left_slowed(&procs, &old, &mark).is_empty(), "each has a row that knows its own values");
+        let start = || {
+            let mut next = Pc::new();
+            next.prio = slowed.iter().map(|x| (*x, mark(*x).unwrap())).collect();
+            next.e.replay(&old, T0 + 900);
+            next
+        };
+        let mut next = start();
+        assert_eq!(next.e.refused().len(), 24);
+        next.look(1_000, &calm_reading(20.0), &procs);
+        assert_eq!(next.e.act.undone.iter().map(|u| u.0).collect::<HashSet<_>>(), slowed);
+        assert!(next.e.act.undone.iter().all(|u| u.2 == "0x20,2") && next.e.open().is_empty() && next.e.refused().is_empty());
+        // and it is told no more as one that could not be put back, nor tried again by the engine after this one
+        let all: Vec<Entry> = old.iter().cloned().chain(next.e.drain()).collect();
+        assert!(crate::shadow::could_not_undo(&old).len() == 24 && crate::shadow::could_not_undo(&all).is_empty());
+        let mut third = Pc::new();
+        third.e.replay(&all, T0);
+        assert!(third.e.refused().is_empty() && third.e.act.undone.is_empty());
+        // put back by hand meanwhile: not touched
+        let mut next = start();
+        next.prio.clear();
+        let n = next.e.act.undone.len();
+        next.look(1_000, &calm_reading(20.0), &procs);
+        assert!(next.e.act.undone.len() == n && next.e.refused().is_empty());
+    }
+    /// An undo that is refused (an anti-cheat runs) is tried again by the same engine until it works, with one row for each.
+    #[test]
+    fn a_refused_give_back_is_tried_again_until_it_works() {
+        let procs = evening(92.0, false);
+        let mut pc = Pc::new();
+        pc.steer = Some(vec![256, 257]);
+        pc.run(6, &calm_reading(100.0), &procs);
+        let slowed = pc.slowed();
+        pc.prio = slowed.iter().map(|x| (*x, (0x4000, 2, CALM_MEMORY))).collect();
+        pc.e.act.fail_undo = true;
+        pc.e.drain();
+        pc.run(600, &calm_reading(20.0), &procs);
+        assert!(pc.slowed().is_empty() && pc.e.refused().len() == slowed.len() * 2 && pc.e.act.undone.is_empty());
+        assert_eq!(pc.e.drain().len(), slowed.len() * 2, "one row each, however often it was tried");
+        // it chokes again meanwhile and is over: the slowed values are not taken for the programs' own
+        pc.e.act.before = Some("0x4000,2".into());
+        pc.run(6, &calm_reading(100.0), &procs);
+        assert!(!pc.slowed().is_empty());
+        pc.e.act.fail_undo = false;
+        pc.run(60, &calm_reading(20.0), &procs);
+        assert!(pc.slowed().is_empty() && pc.e.refused().is_empty());
+        for x in &slowed {
+            let last = pc.e.act.undone.iter().rfind(|u| u.0 == *x && matches!(u.1, Action::Restrain(_))).unwrap();
+            assert_eq!(last.2, "0x20,2", "{x}");
+            assert!(pc.e.act.undone.iter().any(|u| u.0 == *x && matches!(u.1, Action::CpuSets(_))));
+        }
+    }
+    /// The engine starts while an anti-cheat runs: nothing from before is opened until games can be told from other programs,
+    /// whether it has an open row, a refused one or none.
+    #[test]
+    fn nothing_left_from_before_is_opened_before_games_are_known() {
+        let procs = evening(20.0, false);
+        let row = |id: u64, kind: &str, pid: u32, of: Option<u64>| -> Entry {
+            serde_json::from_value(serde_json::json!({"id": id, "ts": 1, "kind": kind, "feature": CALM, "pid": pid, "exe": "msedge.exe", "action": {"restrain": "calm"}, "reason": "r", "before": "0x20,2", "undo_of": of, "created": FT + pid as u64})).unwrap()
+        };
+        let journal = [row(1, "live", 2000, None), row(2, "live", 2001, None), row(3, crate::shadow::UNRESTORABLE, 2000, Some(1))];
+        for running in [vec!["vgk".to_string()], vec![]] {
+            let mut pc = Pc::new();
+            pc.prio = [2000, 2001, 2002].map(|x| (x, (0x4000, 2, CALM_MEMORY))).into();
+            let start = T0 + pc.ms / 1000;
+            let (_, mut pending, _) = crate::engine::startup_replay(&mut pc.e, &journal, &["vgk".into()], &running, &Default::default(), start, |_, _| {});
+            pc.c.orphans = vec![(2002, FT + 2002)];
+            let mut at = vec![];
+            for s in 1..30 {
+                crate::engine::deferred_replay(&mut pc.e, &mut pending, start + s);
+                pc.look(1_000, &calm_reading(20.0), &procs);
+                at.extend(pc.e.act.undone.iter().skip(at.len()).map(|u| (u.0, s)).collect::<Vec<_>>());
+            }
+            assert_eq!(at.iter().map(|x| x.0).collect::<HashSet<_>>(), [2000, 2001, 2002].into(), "{running:?}");
+            assert!(at.iter().all(|x| if running.is_empty() { x.1 <= 1 } else { x.1 == crate::engine::REPLAY_WAIT_SECS }), "{running:?}: {at:?}");
+            // a forced try, at a stop, waits too
+            assert!(pc.e.refused().is_empty() && !pc.e.waits(start + 30));
+        }
+    }
+    /// A program without a row that Windows refuses, or that is in front, is no program to forget.
+    #[test]
+    fn a_program_left_without_a_row_is_put_back_in_front_too_and_after_a_refusal() {
+        let procs = evening(20.0, false);
+        let mut pc = Pc::new();
+        (pc.front, pc.c.orphans) = (3000, vec![(3000, FT + 3000)]);
+        pc.look(1_000, &calm_reading(20.0), &procs);
+        assert!(pc.e.act.undone.iter().any(|u| u.0 == 3000) && pc.c.orphans.is_empty(), "the app in front first of all");
+        let mut pc = Pc::new();
+        (pc.e.act.fail, pc.c.orphans) = (true, vec![(3000, FT + 3000)]);
+        pc.run(50, &calm_reading(20.0), &procs);
+        assert_eq!(pc.e.drain().len(), 1, "one row, not one a second");
+        pc.e.act.fail = false;
+        pc.run(70, &calm_reading(20.0), &procs);
+        assert!(pc.e.act.undone.iter().any(|u| u.0 == 3000) && pc.c.orphans.is_empty());
+    }
+    /// A program slowed by us that cannot be given back yet goes on starting others: each of them is given back too, whatever
+    /// held it up (an anti-cheat at the start of the engine, a refused undo, a refused change) and whenever it started.
+    #[test]
+    fn what_a_program_starts_that_could_not_be_given_back_yet_is_given_back_too() {
+        let base = evening(20.0, false);
+        let born = |pc: &Pc| (T0 + pc.ms / 1000 + 11_644_473_600) * 10_000_000;
+        let row = |id: u64, kind: &str, pid: u32, of: Option<u64>, before: &str| -> Entry {
+            serde_json::from_value(serde_json::json!({"id": id, "ts": T0 + 900, "kind": kind, "feature": CALM, "pid": pid, "exe": "msedge.exe", "action": {"restrain": "calm"}, "reason": "r", "before": before, "undo_of": of, "created": FT + pid as u64})).unwrap()
+        };
+        let low = (0x4000, 2, CALM_MEMORY);
+        // (left by the engine before: an open row, a refused one, none; an anti-cheat runs; the child starts after so many seconds)
+        for left in 0..3 {
+            for ac in [true, false] {
+                for at in [0u64, 1, 5, 9, 12] {
+                    let mut pc = Pc::new();
+                    let mut procs = base.clone();
+                    pc.prio.insert(2000, low);
+                    let journal = match left {
+                        0 => vec![row(1, "live", 2000, None, "0x20,2")],
+                        1 => vec![row(1, "live", 2000, None, "0x20,2"), row(2, crate::shadow::UNRESTORABLE, 2000, Some(1), "0x20,2")],
+                        _ => vec![],
+                    };
+                    let start = T0 + pc.ms / 1000;
+                    let running: &[String] = if ac { &["vgk".to_string()] } else { &[] };
+                    let (_, mut pending, _) = crate::engine::startup_replay(&mut pc.e, &journal, &["vgk".into()], running, &Default::default(), start, |_, _| {});
+                    pc.c.take_over(&pc.e, if left == 2 { vec![(2000, FT + 2000)] } else { vec![] });
+                    let mut slow_parent = true;
+                    for s in 0..40 {
+                        slow_parent &= !pc.e.act.undone.iter().any(|u| u.0 == 2000);
+                        if s == at && slow_parent {
+                            procs.push(P { created: born(&pc), ..p(8000, 2000, "msedge.exe") });
+                            pc.prio.insert(8000, low);
+                        }
+                        // (the first look comes late: the replay may be over by then)
+                        if s >= 3 {
+                            crate::engine::deferred_replay(&mut pc.e, &mut pending, start + s);
+                            pc.look(1_000, &calm_reading(20.0), &procs);
+                        } else {
+                            pc.ms += 1_000;
+                        }
+                    }
+                    let child = procs.iter().any(|x| x.pid == 8000);
+                    assert_eq!(pc.e.act.undone.iter().filter(|u| u.0 == 8000 && u.2 == "0x20,2").count(), child as usize, "left {left}, anti-cheat {ac}, at {at}");
+                    assert!(pc.slowed().is_empty() && !pc.c.slows() && !pc.c.waits(), "left {left}, anti-cheat {ac}, at {at}");
+                }
+            }
+        }
+        // the undo is refused for a while, and the change of a child too: a child of a High program goes to normal, not to High
+        for (own, to) in [("0x80,2", "0x20,2"), ("0x20,2", "0x20,2"), ("0x4000,2", "0x4000,2")] {
+            for refused_child in [false, true] {
+                let mut pc = Pc::new();
+                let mut procs = evening(92.0, false);
+                pc.e.act.before = Some(own.into());
+                pc.run(6, &calm_reading(100.0), &procs);
+                assert!(pc.slowed().contains(&2000));
+                pc.prio = pc.slowed().iter().map(|x| (*x, low)).collect();
+                (pc.e.act.fail_undo, pc.e.act.fail) = (true, refused_child);
+                pc.run(90, &calm_reading(20.0), &procs);
+                procs.push(P { created: born(&pc), ..p(8000, 2000, "ui32.exe") });
+                pc.prio.insert(8000, low);
+                pc.e.drain();
+                pc.run(100, &calm_reading(20.0), &procs);
+                assert!(pc.c.slows() && pc.e.drain().len() <= 4, "a row a minute at most");
+                (pc.e.act.fail_undo, pc.e.act.fail) = (false, false);
+                // the parent is given back at the first look after, the child of it may start in that very moment
+                pc.look(1_000, &calm_reading(20.0), &procs);
+                procs.push(P { created: born(&pc), ..p(8001, 2000, "ui32.exe") });
+                pc.prio.insert(8001, low);
+                pc.run(130, &calm_reading(20.0), &procs);
+                for x in [8000, 8001] {
+                    assert!(pc.e.act.undone.iter().any(|u| u.0 == x && u.2 == if x == 8000 { to } else { u.2.as_str() }), "{x} {own} {refused_child}: {:?}", pc.e.act.undone.iter().filter(|u| u.0 == x).collect::<Vec<_>>());
+                }
+                assert!(pc.slowed().is_empty() && pc.e.refused().is_empty() && !pc.c.slows());
+            }
+        }
+    }
+    /// Other parts change the parent too, before the choke or after it: what the program had before the first of them is its
+    /// own. And until the child has its row, the parts that ask `unsettled` (rules, low priority for jobs) keep off it.
+    #[test]
+    fn a_child_gets_the_value_from_before_every_change_of_ours_on_its_parent() {
+        let low = (0x4000, 2, CALM_MEMORY);
+        let light = || Action::Restrain(crate::safety::Restraint::Light);
+        let up = || Action::Priority(crate::safety::Priority::AboveNormal);
+        for (what, first, own, want) in [("learner", light(), "0x20,2", "0x20,2"), ("learner", light(), "0x4000,1", "0x4000,1"), ("rules", up(), "0x20", "0x20,2"), ("rules", up(), "0x4000", "0x4000,2"), ("rules", up(), "0x80", "0x20,2")] {
+            for refused in [false, true] {
+                let mut pc = Pc::new();
+                let mut procs = evening(92.0, false);
+                pc.e.act.before = Some(own.into());
+                let t = Target { pid: 2000, exe: "msedge.exe".into(), same_user: true, writable: true, created: FT + 2000, ..Default::default() };
+                assert_eq!(pc.e.act(Mode::Live, what, &t, first.clone(), "before the choke", &[], T0).kind, "live");
+                // (the choke finds what the first one had set)
+                pc.e.act.before = Some("0x4000,2".into());
+                pc.run(6, &calm_reading(100.0), &procs);
+                assert!(pc.slowed().contains(&2000));
+                pc.prio = pc.slowed().iter().map(|x| (*x, low)).collect();
+                let born = (T0 + pc.ms / 1000 + 11_644_473_600) * 10_000_000;
+                procs.push(P { created: born, ..p(8000, 2000, "tool.exe") });
+                pc.prio.insert(8000, low);
+                let prio = pc.prio.clone();
+                assert!(pc.c.unsettled(&(8000, born), &|x| prio.get(&x).copied()), "nothing else may change it yet");
+                pc.e.act.fail = refused;
+                pc.look(1_000, &calm_reading(100.0), &procs);
+                assert_eq!(pc.c.unsettled(&(8000, born), &|x| prio.get(&x).copied()), refused, "{what} {own}");
+                pc.e.act.fail = false;
+                // (tried again a minute later)
+                for _ in 0..70 {
+                    if !pc.e.open().iter().any(|e| e.pid == 8000) {
+                        pc.look(1_000, &calm_reading(100.0), &procs);
+                    }
+                }
+                assert_eq!(pc.e.open().iter().find(|e| e.pid == 8000 && e.feature == CALM).map(|e| e.before.as_str()), Some(want), "{what} {own} {refused}");
+                assert!(!pc.c.unsettled(&(8000, born), &|x| prio.get(&x).copied()));
+                // a rule that acts now stands on that row, and goes with it when it is given back
+                let kid = Target { pid: 8000, exe: "tool.exe".into(), created: born, ..t.clone() };
+                assert_eq!(pc.e.act(Mode::Live, "rules", &kid, up(), "rule", &[], T0 + pc.ms / 1000).kind, "live");
+                let disk = Action::IoPriority(crate::safety::IoPriority::Low);
+                assert!(waits_for_its_row(&disk) && waits_for_its_row(&up()) && !waits_for_its_row(&Action::CpuSets(vec![1])));
+                assert_eq!(pc.e.act(Mode::Live, "rules", &kid, disk.clone(), "rule", &[], T0 + pc.ms / 1000).kind, "live");
+                pc.run(1300, &calm_reading(20.0), &procs);
+                assert!(pc.e.act.undone.iter().any(|u| u.0 == 8000 && u.1 == disk), "on top of the row it goes with it, so the loop applies the rule again");
+                assert_eq!(pc.e.act.undone.iter().rfind(|u| u.0 == 8000).map(|u| u.2.as_str()), Some(want), "{what} {own} {refused}");
+            }
+        }
+        // one that was there before anything was slowed and has these values by itself is no business of ours
+        let mut pc = Pc::new();
+        pc.run(6, &calm_reading(100.0), &evening(92.0, false));
+        assert!(!pc.c.unsettled(&(4321, FT), &|_| Some(low)));
+    }
+    /// The PC goes on choking meanwhile: a program that runs slowed by us already is never slowed with that value as its own.
+    #[test]
+    fn a_slowed_value_is_never_taken_for_the_programs_own_while_the_choke_goes_on() {
+        let low = (0x4000, 2, CALM_MEMORY);
+        let born = |pc: &Pc| (T0 + pc.ms / 1000 + 11_644_473_600) * 10_000_000;
+        // what Windows says a program runs at follows what was done to it
+        fn step(pc: &mut Pc, r: &Reading, procs: &[P], seen: &mut (usize, usize)) {
+            // (the replay before this look)
+            for u in pc.e.act.undone.iter().skip(seen.1).filter(|u| matches!(u.1, Action::Restrain(_))) {
+                pc.prio.insert(u.0, (0x20, 2, 5));
+            }
+            seen.1 = pc.e.act.undone.len();
+            let marks: HashSet<u32> = pc.prio.iter().filter(|x| inherited(*x.1)).map(|x| *x.0).collect();
+            // (the fake reads one value for all, so the test looks at who was chosen)
+            pc.look(1_000, r, procs);
+            for (pid, a) in pc.e.act.applied.iter().skip(seen.0).filter(|a| matches!(a.1, Action::Restrain(_))) {
+                let row = pc.e.open().iter().chain(pc.e.refused()).rfind(|e| e.pid == *pid && e.action == *a);
+                // (one that was given back at this look runs at its own values again)
+                let given = pc.e.act.undone[seen.1..].iter().any(|u| u.0 == *pid);
+                assert!(given || !marks.contains(pid) || row.is_none_or(|e| e.reason.starts_with("started by") || e.reason.starts_with("left slowed")), "{pid} was chosen while it ran slowed: {row:?}");
+            }
+            for (pid, a) in pc.e.act.applied.iter().skip(seen.0) {
+                if matches!(a, Action::Restrain(_)) {
+                    pc.prio.insert(*pid, (0x4000, 2, CALM_MEMORY));
+                }
+            }
+            for u in pc.e.act.undone.iter().skip(seen.1).filter(|u| matches!(u.1, Action::Restrain(_))) {
+                if !pc.e.open().iter().any(|e| e.pid == u.0) {
+                    pc.prio.insert(u.0, (0x20, 2, 5));
+                }
+            }
+            *seen = (pc.e.act.applied.len(), pc.e.act.undone.len());
+        }
+        let row: Entry = serde_json::from_value(serde_json::json!({"id": 1, "ts": T0 + 900, "kind": "live", "feature": CALM, "pid": 2000, "exe": "msedge.exe", "action": {"restrain": "calm"}, "reason": "r", "before": "0x20,2", "created": FT + 2000})).unwrap();
+        let (full, room) = (calm_reading(100.0), calm_reading(20.0));
+        for (cpu, at, orphan) in [20.0, 60.0].into_iter().flat_map(|c| [0u64, 1, 3, 5, 8, 9, 10, 11].map(|a| (c, a, false))).chain([(20.0, 0, true), (60.0, 0, true)]) {
+            let mut pc = Pc::new();
+            let mut procs = evening(92.0, false);
+            // (the ids of this engine come after those in the log)
+            pc.e = Enforcer::new(FakeActuator { before: Some("0x20,2".into()), ..Default::default() }, 10);
+            pc.prio.insert(2000, low);
+            let kid = P { created: born(&pc), cpu, ..p(8000, 2000, "msedge.exe") };
+            let start = T0 + pc.ms / 1000;
+            let (_, mut pending, _) = crate::engine::startup_replay(&mut pc.e, std::slice::from_ref(&row), &["vgk".into()], &["vgk".into()], &Default::default(), start, |_, _| {});
+            pc.c.take_over(&pc.e, if orphan { vec![(8000, kid.created)] } else { vec![] });
+            let mut seen = (0, 0);
+            for s in 0..200 {
+                if s == at {
+                    procs.push(P { created: if orphan { kid.created } else { born(&pc) }, ..kid.clone() });
+                    if pc.prio.get(&2000) == Some(&low) {
+                        pc.prio.insert(8000, low);
+                    }
+                }
+                crate::engine::deferred_replay(&mut pc.e, &mut pending, start + s);
+                step(&mut pc, if s < 60 { &full } else { &room }, &procs, &mut seen);
+            }
+            assert!(!inherited(pc.prio[&8000]) && pc.slowed().is_empty() && !pc.c.slows(), "cpu {cpu}, at {at}, without a row {orphan}");
+        }
+        // Windows refuses the change for 3 s, and the program gets busy before it is tried again
+        for busy_after in [5u64, 20, 40, 59, 61, 90] {
+            let mut pc = Pc::new();
+            let mut procs = evening(92.0, false);
+            let mut seen = (0, 0);
+            (0..6).for_each(|_| step(&mut pc, &full, &procs, &mut seen));
+            assert!(pc.slowed().contains(&2000));
+            procs.push(P { created: born(&pc), cpu: 0.0, ..p(8000, 2000, "msedge.exe") });
+            pc.prio.insert(8000, low);
+            for s in 0..400 {
+                pc.e.act.fail = s < 3;
+                if s == busy_after {
+                    procs.last_mut().unwrap().cpu = 40.0;
+                }
+                step(&mut pc, if s < 200 { &full } else { &room }, &procs, &mut seen);
+            }
+            assert!(!inherited(pc.prio[&8000]) && pc.slowed().is_empty() && !pc.c.slows() && pc.c.late.is_empty(), "busy after {busy_after}");
+        }
     }
     #[test]
     fn slowing_for_a_game_counts_as_acted_and_as_no_choke() {

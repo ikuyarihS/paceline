@@ -71,6 +71,9 @@ pub fn job_root_error(r: &str) -> Option<String> {
 
 pub const KEEP_BACKUPS: usize = 20;
 
+fn is_true(b: &bool) -> bool {
+    *b
+}
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -445,6 +448,9 @@ pub struct HoldCfg {
     /// Lowest CPU and disk priority for whole job trees, all the time (jobs::Low).
     #[serde(skip_serializing_if = "is_false")]
     pub low_priority: bool,
+    /// Take the jobs the hold has paused out of RAM (src/unload.rs). On unless it says false.
+    #[serde(skip_serializing_if = "is_true")]
+    pub free_memory: bool,
 }
 impl HoldCfg {
     pub fn roots(&self) -> &[String] {
@@ -453,7 +459,7 @@ impl HoldCfg {
 }
 impl Default for HoldCfg {
     fn default() -> Self {
-        HoldCfg { enabled: true, gpu_3d_pct: 3.0, job_roots: None, skip: vec![], exempt: vec![], pause_file: String::new(), log_file: String::new(), claude_jobs: false, disk: false, memory: false, low_priority: false }
+        HoldCfg { enabled: true, gpu_3d_pct: 3.0, job_roots: None, skip: vec![], exempt: vec![], pause_file: String::new(), log_file: String::new(), claude_jobs: false, disk: false, memory: false, low_priority: false, free_memory: true }
     }
 }
 
@@ -968,6 +974,10 @@ mod round1_tests {
         let text = r#"{"hold":{"skip":["watch\\.sh"],"exempt":["mongod.exe","bench[\\\\/]run-"],"pause_file":"C:\\Apps\\PAUSE","log_file":"C:\\Apps\\holds.log","claude_jobs":true,"disk":true,"memory":true,"low_priority":true}}"#;
         let c = parse(text).unwrap();
         assert!(c.hold.disk && c.hold.memory && c.hold.low_priority && c.hold.claude_jobs && c.hold.exempt.len() == 2);
+        // free_memory: a config from before 0.4.15 has it on and is written back without it, so that version still reads it
+        assert!(c.hold.free_memory && parse("{}").unwrap().hold.free_memory && !serde_json::to_string(&c).unwrap().contains("free_memory"));
+        let off = parse(r#"{"hold":{"free_memory":false}}"#).unwrap();
+        assert!(!off.hold.free_memory && serde_json::to_string(&off).unwrap().contains(r#""free_memory":false"#));
         assert_eq!(parse(&serde_json::to_string(&c).unwrap()).unwrap(), c);
         assert!(validate_edit(&d, &c, Source::Llm).iter().any(|x| x.contains("cannot edit 'hold'")));
         for bad in [r#"{"skip":["("]}"#, r#"{"skip":[""]}"#, r#"{"exempt":["a/("]}"#, r#"{"exempt":[" "]}"#, r#"{"pause_file":"PAUSE"}"#, r#"{"log_file":"holds.log"}"#] {

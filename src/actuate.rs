@@ -36,11 +36,113 @@ pub trait Actuator {
     fn undo(&mut self, pid: u32, who: Ident, a: &Action, before: &str) -> Result<(), ActError>;
     /// Ends the process (Action::End); `journal` is written first, as for a change.
     fn end(&mut self, pid: u32, who: Ident, journal: &mut dyn FnMut() -> Result<(), String>) -> Result<(), ActError>;
+    /// Whether `pid` still is `who`, changed at `since` (Unix seconds). Some(false) only when it is certain that it ended or
+    /// that the pid is another process now; None = cannot be told, which never counts as ended.
+    fn still(&self, _pid: u32, _who: Ident, _since: u64) -> Option<bool> {
+        None
+    }
+    /// Whether that process stands still, paused by whomever; None = cannot be told.
+    fn paused(&self, _pid: u32) -> Option<bool> {
+        None
+    }
+    /// This PC has two kinds of cores, so the strong restraints set the efficiency mode too (`writes`).
+    fn hybrid(&self) -> bool {
+        false
+    }
+    /// The efficiency mode of that process now (`eco_of`); None = cannot be told.
+    fn eco(&self, _pid: u32) -> Option<u32> {
+        None
+    }
+    /// A new look begins: `still` and `paused` read the list of all processes again, at most once until the next one.
+    fn new_look(&mut self) {}
 }
 
 /// The journal's "before" of a pause made by handle: Windows itself lets the process run again the moment
 /// Paceline's process ends, however it ends, so nothing stays paused and a later engine has nothing to resume.
 pub const PAUSED_BY_HANDLE: &str = "handle";
+
+/// One thing an action sets.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Write {
+    /// The CPU priority class.
+    Class(u32),
+    /// The disk priority.
+    Io(u32),
+    Memory(u32),
+    /// The efficiency mode, on.
+    Eco,
+    Cores(Vec<u32>),
+    Pause,
+    Plan(String),
+}
+/// Everything `a` sets: the one list. The change writes it, the undo puts it back, and the look whether anything of a change
+/// is still in place (`Enforcer::still_slowed`) goes through it, each with a match that knows every kind: a new one does not
+/// compile until all three do it. A restraint only ever lowers: what is lower by itself stays (`lowers`).
+pub fn writes(a: &Action, hybrid: bool) -> Vec<Write> {
+    let eco = hybrid.then_some(Write::Eco);
+    match a {
+        Action::Priority(p) => vec![Write::Class(p.class())],
+        Action::IoPriority(p) => vec![Write::Io(p.value())],
+        Action::CpuSets(ids) => vec![Write::Cores(ids.clone())],
+        // Never the disk priority of an app: beside other disk use Windows lets a lowered one read back
+        // its paged-out memory 300 times slower (227 reads a second for 76,000), and on 2026-12-24 a
+        // laptop short of memory stood still for it with 8 GB free again. Only our own jobs (Full) get it.
+        Action::Restrain(Restraint::Light) => vec![Write::Class(0x4000)],
+        Action::Restrain(Restraint::Calm) => [Write::Class(0x4000), Write::Memory(crate::pressure::CALM_MEMORY)].into_iter().chain(eco).collect(),
+        Action::Restrain(Restraint::Full) => [Write::Class(0x40), Write::Io(0), Write::Memory(crate::jobs::LOW_MEMORY)].into_iter().chain(eco).collect(),
+        Action::Suspend => vec![Write::Pause],
+        Action::PowerPlan(p) => vec![Write::Plan(p.clone())],
+        Action::End | Action::Report => vec![],
+    }
+}
+pub fn lowers(a: &Action) -> bool {
+    matches!(a, Action::Restrain(_))
+}
+/// A priority class by its rank: Windows' own numbers are in no order.
+pub fn rank(class: u32) -> u32 {
+    [0x40, 0x4000, 0x20, 0x8000, 0x80, 0x100].iter().position(|c| *c == class).unwrap_or(2) as u32
+}
+/// The efficiency mode as one number, from `live::throttling`: 0 = Windows decides, 1 = the program turned it off, 3 = on.
+pub fn eco_of(v: (u32, u32)) -> u32 {
+    if v.0 & 1 == 0 { 0 } else { 1 | (v.1 & 1) << 1 }
+}
+pub const ECO_ON: u32 = 3;
+
+/// The values of a program that a restraint touches: its "before" in the journal, "class,io[,memory[,efficiency mode]]". The
+/// last two are there only when the program had its own; versions up to 0.4.15 read the first three.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Own {
+    pub class: u32,
+    pub io: u32,
+    pub memory: u32,
+    pub eco: u32,
+}
+impl Own {
+    pub fn decode(s: &str) -> Option<Own> {
+        let (class, io) = decode_restraint_before(s)?;
+        let eco = s.split(',').nth(3).and_then(|m| m.parse().ok()).unwrap_or(0);
+        Some(Own { class, io, memory: restraint_memory(s), eco })
+    }
+    pub fn encode(&self) -> String {
+        let b = encode_restraint_before(self.class, self.io);
+        match (self.memory, self.eco) {
+            (5, 0) => b,
+            (m, 0) => format!("{b},{m}"),
+            (m, e) => format!("{b},{m},{e}"),
+        }
+    }
+}
+/// The "before" to note: the one that is `given` (what a program started slowed had by itself), else the one just `read`. The
+/// efficiency mode is never handed on to a started program, so that one is always as read.
+pub fn before_of(given: Option<&str>, read: &str) -> String {
+    match given {
+        Some(g) => match (Own::decode(g), Own::decode(read).filter(|_| read.starts_with("0x"))) {
+            (Some(own), Some(r)) if own.eco == 0 && r.eco != 0 => Own { eco: r.eco, ..own }.encode(),
+            _ => g.to_string(),
+        },
+        None => read.to_string(),
+    }
+}
 
 /// Records calls; used by tests and by `paceline` dry tooling.
 #[derive(Default, Debug)]
@@ -55,6 +157,8 @@ pub struct FakeActuator {
     pub ended: Vec<u32>,
     /// Every undo is refused (as the anti-cheat guard refuses one).
     pub fail_undo: bool,
+    /// Processes that run but cannot be opened, not even to ask who they are.
+    pub shut: std::collections::HashSet<u32>,
     /// Identities checked, in order, by the same call that wrote (tests assert no separate check).
     pub verified: Vec<(u32, String, u64)>,
 }
@@ -62,6 +166,9 @@ pub struct FakeActuator {
 impl FakeActuator {
     fn verify(&mut self, pid: u32, who: Ident) -> Result<(), ActError> {
         self.verified.push((pid, who.exe.to_string(), who.created));
+        if self.shut.contains(&pid) {
+            return Err(ActError::NotSame(format!("pid {pid} is gone or not openable")));
+        }
         match &self.procs {
             None => Ok(()),
             Some(m) if m.get(&pid).is_some_and(|(x, c)| x.eq_ignore_ascii_case(who.exe) && *c == who.created) => Ok(()),
@@ -104,6 +211,11 @@ impl Actuator for FakeActuator {
         journal().map_err(ActError::Journal)?;
         self.ended.push(pid);
         Ok(())
+    }
+    fn still(&self, pid: u32, who: Ident, _since: u64) -> Option<bool> {
+        let procs = self.procs.as_ref().filter(|_| !self.shut.contains(&pid))?;
+        let same = procs.get(&pid).is_some_and(|(x, c)| x.eq_ignore_ascii_case(who.exe) && (*c == who.created || who.created == 0));
+        if same && who.created == 0 { None } else { Some(same) }
     }
 }
 
@@ -149,6 +261,8 @@ pub fn restraint_memory(before: &str) -> u32 {
 
 #[cfg(windows)]
 pub use win::{empty_memory, not_lowered, RamLimits, WinActuator};
+#[cfg(test)]
+pub(crate) use win::raw_own;
 
 #[cfg(windows)]
 mod win {
@@ -201,6 +315,8 @@ mod win {
         pub ac: crate::safety::AcGuard,
         /// The pauses this engine holds by handle (pid, creation time). Dropping one lets its process run.
         pub(crate) paused: std::collections::HashMap<(u32, u64), H>,
+        /// Every process, read when the first one asks in a look (`Actuator::new_look`): 12 ms, so not once for each change.
+        pub(crate) all: std::cell::OnceCell<Vec<crate::collectors::live::Snap>>,
     }
 
     pub(crate) struct H(HANDLE);
@@ -304,9 +420,10 @@ mod win {
         unsafe { GetPriorityClass(h.0) }
     }
 
-    /// Below normal, unless it is Idle already.
-    fn slower_class(h: &H) -> Result<(), String> {
-        if get_class(h) == 0x40 { Ok(()) } else { set_class(h, 0x4000) }
+    /// The efficiency mode (`eco_of`); what else a program chose about its power stays.
+    fn set_eco(h: &H, v: u32) -> Result<(), String> {
+        let (set, on) = crate::collectors::live::throttling(h.0).unwrap_or_default();
+        set_info(h, PROCESS_POWER_THROTTLING, &[1, set & !1 | v & 1, on & !1 | v >> 1])
     }
 
     fn get_io(h: &H) -> Result<u32, String> {
@@ -391,21 +508,23 @@ mod win {
     /// The ONE reader of the "before" value: `apply` and `Actuator::before` both call it, so the
     /// value journaled before a change is the value `apply` would have returned. Exhaustive on
     /// purpose: a new Action variant cannot compile without its undo value.
-    fn read_before(h: &H, a: &Action) -> Result<String, String> {
+    fn read_before(h: &H, a: &Action, hybrid: bool) -> Result<String, String> {
         Ok(match a {
             Action::Priority(_) => format!("{:#x}", get_class(h)),
             Action::IoPriority(_) => get_io(h)?.to_string(),
             Action::CpuSets(_) => encode_cpusets(&get_cpusets(h)?),
             Action::Restrain(_) => {
                 let (class, io) = (get_class(h), get_io(h).unwrap_or(2));
-                let b = encode_restraint_before(class, io);
                 // 5 is normal; a calmed app's is from us, and a job's together with the other two of its values (Task
                 // Scheduler starts its programs at low memory priority too, those keep it)
-                match crate::collectors::live::memory_priority(h.0) {
-                    5 | crate::pressure::CALM_MEMORY => b,
-                    crate::jobs::LOW_MEMORY if (class, io) == (0x40, 0) => b,
-                    m => format!("{b},{m}"),
-                }
+                let memory = match crate::collectors::live::memory_priority(h.0) {
+                    crate::pressure::CALM_MEMORY => 5,
+                    crate::jobs::LOW_MEMORY if (class, io) == (0x40, 0) => 5,
+                    m => m,
+                };
+                // (on over a slowed one it is ours, and noted: it is what the change below this one left)
+                let eco = if hybrid { crate::collectors::live::throttling(h.0).map_or(0, eco_of) } else { 0 };
+                Own { class, io, memory, eco }.encode()
             }
             // how it is paused (PAUSED_BY_HANDLE), "" = the older way; resume needs no value
             Action::Suspend => state_change(h).map(|_| PAUSED_BY_HANDLE).unwrap_or_default().into(),
@@ -463,6 +582,14 @@ mod win {
             return Err("open failed".into());
         }
         set_info(&H(h), PROCESS_MEMORY_PRIORITY, &[v])
+    }
+    /// Test only: a program that sets its own CPU, disk and memory priority and efficiency mode.
+    #[cfg(test)]
+    pub(crate) fn raw_own(pid: u32, o: super::Own) {
+        let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        assert!(h as isize != 0, "open failed");
+        let h = H(h);
+        set_class(&h, o.class).and(set_io(&h, o.io)).and(set_info(&h, PROCESS_MEMORY_PRIORITY, &[o.memory])).and(set_info(&h, PROCESS_POWER_THROTTLING, &[1, 4 | o.eco & 1, 4 | o.eco >> 1])).unwrap();
     }
     /// Test only: suspend/resume a pid with no name check, as an OLDER binary (whose built-in
     /// list lacked the name) would have done. Production writes always go through `open`.
@@ -559,42 +686,34 @@ mod win {
     }
 
     impl WinActuator {
+        fn all(&self) -> &[crate::collectors::live::Snap] {
+            self.all.get_or_init(crate::collectors::live::snapshot)
+        }
         fn apply_on(&self, h: &H, a: &Action) -> Result<(), String> {
-            match a {
-                Action::Priority(p) => set_class(h, p.class()),
-                Action::IoPriority(io) => set_io(h, io.value()),
-                Action::CpuSets(ids) => set_cpusets(h, ids),
-                Action::Restrain(level) => {
-                    match level {
-                        // Never the disk priority of an app: beside other disk use Windows lets a lowered one read back
-                        // its paged-out memory 300 times slower (227 reads a second for 76,000), and on 2026-12-24 a
-                        // laptop short of memory stood still for it with 8 GB free again. Only our own jobs (Full) get it.
-                        // One that runs lower by itself is not raised.
-                        Restraint::Light => slower_class(h)?,
-                        Restraint::Calm => {
-                            slower_class(h)?;
-                            if crate::collectors::live::memory_priority(h.0) > crate::pressure::CALM_MEMORY {
-                                let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[crate::pressure::CALM_MEMORY]);
-                            }
-                            if self.hybrid {
-                                let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 1, 1]);
-                            }
-                        }
-                        Restraint::Full => {
-                            set_class(h, 0x40)?;
-                            let _ = set_io(h, 0);
-                            let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[crate::jobs::LOW_MEMORY]);
-                            if self.hybrid {
-                                let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 1, 1]);
-                            }
+            let low = lowers(a);
+            for w in writes(a, self.hybrid) {
+                match w {
+                    // (one that runs lower by itself is not raised by a restraint)
+                    Write::Class(c) if low && rank(get_class(h)) <= rank(c) => {}
+                    Write::Class(c) => set_class(h, c)?,
+                    Write::Io(v) if low => {
+                        if get_io(h).is_ok_and(|now| now > v) {
+                            let _ = set_io(h, v);
                         }
                     }
-                    Ok(())
+                    Write::Io(v) => set_io(h, v)?,
+                    Write::Memory(m) => {
+                        if crate::collectors::live::memory_priority(h.0) > m {
+                            let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[m]);
+                        }
+                    }
+                    Write::Eco => drop(set_eco(h, ECO_ON)),
+                    Write::Cores(ids) => set_cpusets(h, &ids)?,
+                    Write::Pause => nt_one(h, b"NtSuspendProcess\0")?,
+                    Write::Plan(_) => return Err("power plan has no process handle".into()),
                 }
-                Action::Suspend => nt_one(h, b"NtSuspendProcess\0"),
-                Action::PowerPlan(_) => Err("power plan has no process handle".into()),
-                Action::End | Action::Report => Err("not a change".into()),
             }
+            if matches!(a, Action::End | Action::Report) { Err("not a change".into()) } else { Ok(()) }
         }
         /// Forgets the pauses of processes that have exited.
         pub fn forget_exited(&mut self) {
@@ -602,26 +721,32 @@ mod win {
         }
 
         fn undo_on(&self, h: &H, a: &Action, before: &str) -> Result<(), String> {
-            match a {
-                Action::Priority(_) => set_class(h, u32::from_str_radix(before.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?),
-                Action::IoPriority(_) => set_io(h, before.parse().map_err(|_| "bad before")?),
-                // restore the CPU sets the process had ("" = none = all cores)
-                Action::CpuSets(_) => set_cpusets(h, &decode_cpusets(before)?),
-                Action::Restrain(level) => {
-                    let (c, io) = decode_restraint_before(before).ok_or("bad before")?;
-                    set_class(h, c)?;
-                    let _ = set_io(h, io);
-                    if *level != Restraint::Light {
-                        let _ = set_info(h, PROCESS_MEMORY_PRIORITY, &[restraint_memory(before)]);
-                        if self.hybrid {
-                            let _ = set_info(h, PROCESS_POWER_THROTTLING, &[1, 0, 0]);
+            let own = if lowers(a) { Some(Own::decode(before).ok_or("bad before")?) } else { None };
+            for w in writes(a, self.hybrid) {
+                match (w, own) {
+                    (Write::Class(_), Some(o)) => set_class(h, o.class)?,
+                    (Write::Class(_), None) => set_class(h, u32::from_str_radix(before.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?)?,
+                    // (below, for every restraint)
+                    (Write::Io(_), Some(_)) => {}
+                    (Write::Io(_), None) => set_io(h, before.parse().map_err(|_| "bad before")?)?,
+                    (Write::Memory(_), o) => drop(set_info(h, PROCESS_MEMORY_PRIORITY, &[o.map_or(5, |o| o.memory)])),
+                    // (one that is off by now was turned off by the program, or never ours)
+                    (Write::Eco, o) => {
+                        if crate::collectors::live::throttling(h.0).is_none_or(|v| eco_of(v) == ECO_ON) {
+                            let _ = set_eco(h, o.map_or(0, |o| o.eco));
                         }
                     }
-                    Ok(())
+                    // restore the CPU sets the process had ("" = none = all cores)
+                    (Write::Cores(_), _) => set_cpusets(h, &decode_cpusets(before)?)?,
+                    (Write::Pause, _) => nt_one(h, b"NtResumeProcess\0")?,
+                    (Write::Plan(_), _) => {}
                 }
-                Action::Suspend => nt_one(h, b"NtResumeProcess\0"),
-                Action::PowerPlan(_) | Action::End | Action::Report => Ok(()),
             }
+            // (a row of 0.4.0 lowered it with every restraint)
+            if let Some(o) = own {
+                let _ = set_io(h, o.io);
+            }
+            Ok(())
         }
 
         /// Test only: the current "before" value of a pid, read through a verified handle.
@@ -629,11 +754,49 @@ mod win {
         pub(crate) fn state(&self, pid: u32, a: &Action) -> Result<String, String> {
             let (exe, created) = crate::collectors::live::identity(pid).ok_or("gone")?;
             let h = open_verified(pid, Ident { exe: &exe, created }, &self.ac).map_err(|e| e.to_string())?;
-            read_before(&h, a)
+            read_before(&h, a, self.hybrid)
         }
     }
 
     impl Actuator for WinActuator {
+        fn still(&self, pid: u32, who: Ident, since: u64) -> Option<bool> {
+            use crate::collectors::live;
+            let (born, exe) = match live::liveness(pid) {
+                Some(0) => return Some(false),
+                Some(t) => (t, live::identity(pid).map(|x| x.0)),
+                // it may not be opened (after a restart of the PC the pid is often a service's): the list of all processes
+                // tells when it started without that
+                None => {
+                    let all = self.all();
+                    match all.iter().find(|p| p.pid == pid) {
+                        Some(p) => (p.created, Some(p.exe.clone())),
+                        None => return (!all.is_empty()).then_some(false),
+                    }
+                }
+            };
+            if born == 0 {
+                return None;
+            }
+            if who.created != 0 {
+                return Some(born == who.created);
+            }
+            // no creation time on record: another program, or one that started after the change (a minute for a clock that
+            // was set), is another process; the same name proves nothing
+            let other = crate::safety::filetime_secs(born) > since + 60 || exe.is_some_and(|x| !x.eq_ignore_ascii_case(who.exe));
+            other.then_some(false)
+        }
+        fn paused(&self, pid: u32) -> Option<bool> {
+            self.all().iter().find(|p| p.pid == pid).map(|p| p.asleep)
+        }
+        fn hybrid(&self) -> bool {
+            self.hybrid
+        }
+        fn eco(&self, pid: u32) -> Option<u32> {
+            crate::collectors::live::eco(pid)
+        }
+        fn new_look(&mut self) {
+            self.all.take();
+        }
         fn change(&mut self, pid: u32, who: Ident, a: &Action, journal: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<String, ActError> {
             if let Action::PowerPlan(p) = a {
                 let guid = plan_guid(p).ok_or_else(|| ActError::Os("unknown plan".into()))?;
@@ -650,7 +813,7 @@ mod win {
                 self.paused.insert((pid, who.created), state);
                 return Ok(PAUSED_BY_HANDLE.into());
             }
-            let before = read_before(&h, a).map_err(ActError::Os)?;
+            let before = read_before(&h, a, self.hybrid).map_err(ActError::Os)?;
             journal(&before).map_err(ActError::Journal)?;
             self.apply_on(&h, a).map_err(ActError::Os)?;
             Ok(before)
@@ -1202,6 +1365,64 @@ mod tests {
         assert_eq!(res.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), vec!["dropped"]);
         assert_eq!(frozen_delta, 0, "the process stays suspended after replay (decision 3: no resume)");
         assert_eq!(stranded, vec![pid], "the left-suspended process is reported");
+    }
+    /// On real processes: one that ended, a pid that is another process now (also one that may not be opened, as a service's
+    /// after a restart of the PC), one that runs. A child of this test only; nothing is changed on any process.
+    #[cfg(windows)]
+    #[test]
+    fn who_still_runs_is_told_without_a_write() {
+        use crate::collectors::live;
+        let mut child = crate::util::hidden("ping.exe").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().expect("ping");
+        let pid = child.id();
+        let (exe, created) = live::identity(pid).expect("identity");
+        let (w, w0) = (WinActuator::default(), win::write_opens());
+        let now = crate::util::now_secs();
+        let still = |pid, exe: &str, created, since| w.still(pid, Ident { exe, created }, since);
+        let runs = still(pid, &exe, created, now);
+        let reused = still(pid, &exe, created - 1, now);
+        // a row without a creation time: the same name proves nothing, another name or a later start does
+        let unsure = (still(pid, &exe, 0, now), still(pid, "sleep.exe", 0, now), still(pid, &exe, 0, now - 3600));
+        let asleep = w.paused(pid);
+        // processes of others that this test may not even ask who they are
+        let shut: Vec<_> = live::snapshot().into_iter().filter(|p| p.pid > 4 && p.created != 0 && live::liveness(p.pid).is_none()).take(3).collect();
+        let shut: Vec<_> = shut.iter().map(|p| (still(p.pid, &p.exe, p.created, now), still(p.pid, "sleep.exe", 7, now))).collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        let ended = still(pid, &exe, created, now);
+        drop(child);
+        assert_eq!((runs, reused, unsure, asleep, ended), (Some(true), Some(false), (None, Some(false), Some(false)), Some(false), Some(false)));
+        println!("{} processes that cannot be opened", shut.len());
+        assert!(shut.iter().all(|x| *x == (Some(true), Some(false)) || *x == (Some(false), Some(false))), "{shut:?}");
+        assert_eq!(win::write_opens(), w0);
+    }
+    /// However many changes are left, one look reads the list of all processes once, and the next look reads it anew. Nothing
+    /// is changed: the rows name other processes than the ones that have these pids.
+    #[cfg(windows)]
+    #[test]
+    fn a_look_reads_the_list_of_all_processes_once() {
+        use crate::collectors::live;
+        use crate::shadow::{Enforcer, Entry};
+        let row = |id: u64, pid: u32, exe: &str, created: u64, action: Action| Entry { id, ts: crate::util::now_secs(), kind: "live".into(), feature: "calm".into(), pid, exe: exe.into(), action, reason: "r".into(), before: "0x20,2".into(), undo_of: None, created };
+        // a pause of a protected name is only looked at: this test's own process stands for it, and it runs
+        let (_, me) = live::identity(std::process::id()).expect("identity");
+        let mut log: Vec<Entry> = (0..20).map(|i| row(1 + i, std::process::id(), "vgc.exe", me, Action::Suspend)).collect();
+        let shut: Vec<_> = live::snapshot().into_iter().filter(|p| p.pid > 4 && p.created != 0 && live::liveness(p.pid).is_none()).take(20).collect();
+        log.extend(shut.iter().zip(100..).map(|(p, id)| row(id, p.pid, "sleep.exe", 7, Action::Restrain(Restraint::Calm))));
+        let closed: Vec<Entry> = log.iter().map(|e| Entry { id: 1000 + e.id, kind: if e.action == Action::Suspend { "dropped" } else { crate::shadow::UNRESTORABLE }.into(), undo_of: Some(e.id), ..e.clone() }).collect();
+        log.extend(closed);
+        let mut e = Enforcer::new(WinActuator::default(), 5000);
+        e.replay(&log, 100);
+        let (n, w) = (live::snapshots(), win::write_opens());
+        assert_eq!(e.give_back_refused(200, false, &live::priorities).len(), 20 + shut.len());
+        println!("{} processes that cannot be opened, {} lists", shut.len(), live::snapshots() - n);
+        assert_eq!((live::snapshots() - n, win::write_opens()), (1, w));
+        let w = WinActuator::default();
+        assert!(w.paused(std::process::id()) == Some(false) && w.paused(std::process::id()) == Some(false));
+        assert_eq!(live::snapshots() - n, 2);
+        let mut w = w;
+        w.new_look();
+        w.paused(std::process::id());
+        assert_eq!(live::snapshots() - n, 3, "never older than the look");
     }
     #[test]
     fn helpers() {

@@ -807,6 +807,7 @@ fn ended(w: &Many<What>, r: &Row) -> usize {
     match &*e.kind {
         "undo" => 2,
         "dropped" if ["exited", " is gone", " is now "].iter().any(|x| e.reason.contains(x)) => 3,
+        "dropped" if e.reason.ends_with(paceline::shadow::NOTHING_LEFT) => 5,
         "dropped" | "unrestorable" => 4,
         _ => 5,
     }

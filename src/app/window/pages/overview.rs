@@ -160,6 +160,48 @@ fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
 
 // ---------- what needs the owner ----------
 
+/// The changes only the owner can put back (`Enforcer::needs_owner`), a program once: what is wrong, and in one line what to
+/// do. No button: Paceline was refused, so no button of its own could do it.
+pub fn stuck(st: &Value) -> Vec<(String, String)> {
+    stuck_and_many(st).0
+}
+/// The same, and whether the first line is about several programs.
+fn stuck_and_many(st: &Value) -> (Vec<(String, String)>, bool) {
+    // (program, its line) of the settings; each of the others is a line of its own
+    let (mut slow, mut v): (Vec<(String, String)>, Vec<(String, String)>) = (vec![], vec![]);
+    for o in list(&st["could_not_undo"]) {
+        let (exe, fix) = (or(&o["exe"], "-").to_string(), s(&o["fix"]));
+        let mut c = fix.chars();
+        let line = c.next().map(|x| x.to_uppercase().to_string()).unwrap_or_default() + c.as_str() + ".";
+        let other = if o["action"] == "suspend" { Some(format!("{exe} is still paused")) } else if o["action"].get("power_plan").is_some() { Some("The power plan is still changed".into()) } else { None };
+        match (other, slow.iter_mut().find(|x| x.0.eq_ignore_ascii_case(&exe))) {
+            (Some(t), _) => {
+                if !v.iter().any(|x| x.0 == t) {
+                    v.push((t, line));
+                }
+            }
+            (None, Some(x)) => {
+                if x.1 != line {
+                    x.1 = format!("Restart {exe}: that resets all of it.");
+                }
+            }
+            (None, None) => slow.push((exe, line)),
+        }
+    }
+    let many = slow.len() > 1;
+    if many {
+        let names: Vec<&str> = slow.iter().map(|x| x.0.as_str()).collect();
+        v.insert(0, (format!("{} still run with changed settings", count(slow.len(), "program")), format!("Restart them to reset them: {}.", names.join(", "))));
+    } else if let Some((exe, line)) = slow.pop() {
+        v.insert(0, (format!("{exe} still runs with changed settings"), line));
+    }
+    (v, many)
+}
+/// The cards of it: (title, text).
+fn stuck_cards(st: &Value) -> Vec<(String, String)> {
+    let (v, many) = stuck_and_many(st);
+    v.into_iter().enumerate().map(|(i, (t, w))| (t, format!("Paceline cannot set {} back. {w}", if many && i == 0 { "them" } else { "it" }))).collect()
+}
 /// Only the owner can do these.
 pub fn actions(a: &App) -> Vec<Item> {
     let (d, st) = (&a.d, status(a));
@@ -169,14 +211,8 @@ pub fn actions(a: &App) -> Vec<Item> {
     } else if d.tried && !d.up {
         v.push(if let Some(o) = &d.other { Item::new("Another Paceline runs on this PC", format!("This one shares its port with {}, so it shows no data. Turn that one off, then start this one.", engine::other_words(o)), "Start Paceline", |a| set_paceline(a, true)) } else { Item::new("Paceline is on, but its engine is not running", "Nothing is watched or changed until it starts.", "Start Paceline", |a| set_paceline(a, true)) }.first());
     }
-    let stuck: Vec<(String, String)> = if st.is_object() {
-        list(&st["could_not_undo"]).iter().map(|o| (or(&o["exe"], "-").to_string(), s(&o["fix"]).to_string())).collect()
-    } else {
-        d.ov.rows.iter().filter(|r| &*r.kind == "unrestorable").flat_map(|r| std::iter::repeat_n((r.exe.to_string(), r.reason.rsplit("; ").next().unwrap_or("").to_string()), r.n as usize)).collect()
-    };
-    if let Some((exe, fix)) = stuck.last() {
-        v.push(Item::new(format!("{} Paceline could not undo", count(stuck.len(), "change")), format!("{exe}: {fix}{}", if stuck.len() > 1 { format!(" And {} more on Details.", stuck.len() - 1) } else { String::new() }), "See how to fix", |a| a.show_page(DETAILS)));
-    }
+    // (without an engine nobody knows what still runs changed: the items above start one, and it settles or tries again)
+    v.extend(stuck_cards(st).into_iter().map(|(t, w)| Item::new(t, w, "", |_| {})));
     if d.boot == Some(false) {
         v.push(Item::new("Start with Windows is off", "Paceline does not start when you sign in, so nothing is watched until you open it.", "Turn on Start with Windows", |a| set_boot(a, true)));
     }
@@ -781,6 +817,24 @@ fn legend() -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// What only the owner can put back: one line that says what to do, no button, on every page; nothing when the list is empty.
+    #[test]
+    fn what_needs_the_owner_is_one_line_without_a_trip() {
+        let of = |v: Value| stuck(&serde_json::json!({"could_not_undo": v}));
+        let row = |exe: &str, action: Value, fix: &str| serde_json::json!({"exe": exe, "action": action, "fix": fix});
+        assert!(of(serde_json::json!([])).is_empty() && stuck(&Value::Null).is_empty());
+        let (prio, cores) = (row("a.exe", serde_json::json!({"restrain": "calm"}), "restart a.exe (its priority resets)"), row("a.exe", serde_json::json!({"cpu_sets": [1]}), "restart a.exe (its core choice resets)"));
+        assert_eq!(of(serde_json::json!([prio, prio])), [("a.exe still runs with changed settings".to_string(), "Restart a.exe (its priority resets).".to_string())]);
+        assert_eq!(of(serde_json::json!([prio, cores]))[0].1, "Restart a.exe: that resets all of it.");
+        let b = row("b.exe", serde_json::json!({"priority": "low"}), "restart b.exe (its priority resets)");
+        let p = row("c.exe", serde_json::json!("suspend"), "resume c.exe by hand or end it");
+        let v = of(serde_json::json!([prio, cores, b, p]));
+        assert_eq!(v, [("2 programs still run with changed settings".to_string(), "Restart them to reset them: a.exe, b.exe.".to_string()), ("c.exe is still paused".to_string(), "Resume c.exe by hand or end it.".to_string())]);
+        // what the page says of several programs, and of one
+        let cards = |v: Value| stuck_cards(&serde_json::json!({"could_not_undo": v})).into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(cards(serde_json::json!([prio, b, p])), ["Paceline cannot set them back. Restart them to reset them: a.exe, b.exe.", "Paceline cannot set it back. Resume c.exe by hand or end it."]);
+        assert_eq!(cards(serde_json::json!([prio, p]))[0], "Paceline cannot set it back. Restart a.exe (its priority resets).");
+    }
     /// One question, then one restart, however often it is clicked while that runs.
     #[test]
     fn explorer_is_asked_for_once_and_restarted_once() {

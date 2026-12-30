@@ -819,6 +819,10 @@ fn calm<A: Actuator>(enf: &mut Enforcer<A>, h: &Hands, pids: Vec<(u32, Option<St
     enf.act_many(CALM, &v, &Action::Restrain(Restraint::Calm), reason, h.steer.map(|s| (s, "off the cores kept for the app in front")), h.readonly, h.now)
 }
 
+/// The refused undos of a program's settings; one of a pause says nothing about its pace.
+fn slowing<A: Actuator>(enf: &Enforcer<A>) -> impl Iterator<Item = &Entry> {
+    enf.refused().iter().filter(|e| e.action != Action::Suspend)
+}
 /// Since when the oldest of the programs runs slowed that could not be given back yet: a refused undo, or a row of the engine
 /// before this one that waits for the anti-cheat. What they start runs slowed too, as long as they do.
 fn kept_slowed<A: Actuator>(enf: &Enforcer<A>) -> Option<u64> {
@@ -1112,7 +1116,7 @@ impl Choke {
         if enf.waits(h.now) {
             return 0;
         }
-        let have: HashSet<(u32, u64)> = rows(enf, CALM).chain(enf.refused()).map(|e| (e.pid, e.created)).collect();
+        let have: HashSet<(u32, u64)> = rows(enf, CALM).chain(slowing(enf)).map(|e| (e.pid, e.created)).collect();
         // The oldest change that is still in place knows the program's own values, whichever part made it: a newer one found
         // what the older ones had set.
         let mut before: HashMap<u32, Vec<(u64, u64, String)>> = HashMap::new();
@@ -1175,7 +1179,7 @@ impl Choke {
         let from = self.orphans.iter().map(|o| crate::safety::filetime_secs(o.1)).chain(kept_slowed(enf)).min();
         self.since = self.since.into_iter().chain(from).min();
         // these have their own way back
-        self.own_pace.extend(rows(enf, CALM).chain(enf.refused()).map(|e| (e.pid, e.created)).chain(self.orphans.iter().copied()));
+        self.own_pace.extend(rows(enf, CALM).chain(slowing(enf)).map(|e| (e.pid, e.created)).chain(self.orphans.iter().copied()));
     }
 
     /// Programs a crashed engine left slowed: what they had before is not known, so they go back to normal. One that

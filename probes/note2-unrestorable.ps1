@@ -24,14 +24,14 @@ $ping = Start-Process -FilePath ping.exe -ArgumentList '-n', '300', '127.0.0.1' 
 $eng = $null
 try {
   Start-Sleep 1
-  # Idle: the job governor on a dev box (governor2) also sets job children to Idle, so it cannot
-  # mask a write; replay's undo would write 0x20 (Normal)
+  # Idle, as the row says it was set: the change is still in place. The job governor on a dev box (governor2) also sets
+  # job children to Idle, so it cannot mask a write; replay's undo would write 0x20 (Normal)
   (Get-Process -Id $ping.Id).PriorityClass = 'Idle'
   $p0 = (Get-Process -Id $ping.Id).PriorityClass
-  $ts = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) - 3600
+  $ts = [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())  # after its start: an older row would be about another process
   $day = [DateTimeOffset]::FromUnixTimeSeconds($ts).UtcDateTime.ToString('yyyy-MM-dd')
   # undo would set the class back to 0x20 (Normal): any write shows as Normal
-  '{"id":7,"ts":' + $ts + ',"kind":"live","feature":"rules","pid":' + $ping.Id + ',"exe":"PING.EXE","action":{"priority":"below_normal"},"reason":"rule ping","before":"0x20"}' | Set-Content -Encoding ascii "$R\data\store\journal-$day.jsonl"
+  '{"id":7,"ts":' + $ts + ',"kind":"live","feature":"rules","pid":' + $ping.Id + ',"exe":"PING.EXE","action":{"priority":"idle"},"reason":"rule ping","before":"0x20"}' | Set-Content -Encoding ascii "$R\data\store\journal-$day.jsonl"
   $env:PACELINE_ROOT = $R
   function Start-Engine { $e = Start-Process -FilePath "$R\paceline-engine.exe" -WindowStyle Hidden -PassThru; Start-Sleep 8; $e }
   function Stop-Engine($e) { & "$Bin\paceline.exe" stop | Out-Null; Start-Sleep 3; if (-not $e.HasExited) { Stop-Process -Id $e.Id -Force } }

@@ -221,6 +221,11 @@ pub const AC_GRACE_SECS: u64 = 60;
 /// How a refusal for youth reads.
 pub const JUST_STARTED: &str = "started less than";
 
+/// A refusal that ends by itself: the program is too new, or a kernel anti-cheat runs now (every `AcGuard::refuse`).
+pub fn passes(why: &str) -> bool {
+    why.contains("a kernel anti-cheat")
+}
+
 /// Unix seconds of a raw FILETIME (100 ns since 1601), 0 for 0.
 pub fn filetime_secs(ft: u64) -> u64 {
     (ft / 10_000_000).saturating_sub(11_644_473_600)

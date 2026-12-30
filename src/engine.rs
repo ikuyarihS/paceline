@@ -1114,16 +1114,16 @@ mod win {
         };
         let (replayed, mut pending_replay, replay_held) = crate::engine::startup_replay(&mut enf, &journal, &ac_installed, &ac_running, &st.known_games, now0, |a, g| a.ac = g);
         crate::engine::report_stranded(&mut store, &replayed, now0);
-        // the view's "changes Paceline could not undo": history plus this replay
-        let no_undo_row = |e: &Entry| json!({"id": e.id, "of": e.undo_of, "ts": e.ts, "pid": e.pid, "exe": e.exe, "action": e.action, "reason": e.reason, "fix": crate::shadow::manual_fix(e)});
-        let mut no_undo: Vec<Value> = crate::shadow::could_not_undo(&journal).into_iter().map(no_undo_row).collect();
-        // gate note "journal kept fully in memory": the startup read is only for replay and the
-        // could-not-undo list; the loop never holds the whole journal
-        let journal_window = store.window_secs("journal");
+        // the view's "changes Paceline could not undo": what only the owner can put back (Enforcer::needs_owner)
+        let no_undo_row = |e: &Entry| json!({"id": e.id, "of": e.id, "ts": e.ts, "pid": e.pid, "exe": e.exe, "action": e.action, "reason": e.reason, "fix": crate::shadow::manual_fix(e)});
+        // gate note "journal kept fully in memory": the startup read is only for replay and what
+        // could not be undone; the loop never holds the whole journal
         let mut low = jobs::Low::default();
         low.seed(&journal);
         // what runs slowed by the engine before this one with no open row for it: put back in the loop
         let mut choke = pressure::Choke::default();
+        // (first what ended with its program: nothing it started days ago is to be looked for)
+        enf.settle_ended(now0);
         choke.take_over(&enf, pressure::left_slowed(&live::Rates::default().next(&live::snapshot(), 1), &journal, &live::priorities));
         drop(journal);
         // replayed entries come back through drain() below; listed once there
@@ -2705,18 +2705,12 @@ mod win {
             }
             // journal, view, store, health
             for e in enf.drain() {
-                if !crate::shadow::could_not_undo(std::slice::from_ref(&e)).is_empty() && !no_undo.iter().any(|r| r["id"] == json!(e.id)) {
-                    no_undo.push(no_undo_row(&e));
-                }
-                // refused before, undone now
-                if e.kind == "undo" && e.undo_of.is_some() {
-                    no_undo.retain(|r| r["of"].as_u64() != e.undo_of);
-                }
                 recent.push_back(serde_json::to_value(&e).unwrap_or_default());
                 if recent.len() > 50 {
                     recent.pop_front();
                 }
             }
+            let no_undo: Vec<Value> = enf.needs_owner().iter().map(no_undo_row).collect();
             {
                 let mut v = view.lock().unwrap();
                 let modes: serde_json::Map<String, Value> = [("rules", Feature::Rules), ("restraint", Feature::Restraint), ("power", Feature::Power), ("hold", Feature::Hold), ("learner", Feature::Learner)]
@@ -2820,8 +2814,6 @@ mod win {
             } else if plan == crate::storage::FlushPlan::FlushAndPurge {
                 writer.append(store.take(now));
                 store.purge(now);
-                // the could-not-undo list follows the journal's window too
-                no_undo.retain(|r| r["ts"].as_f64().map_or(true, |t| t >= now.saturating_sub(journal_window) as f64));
                 save_json(&state_path, &st);
                 ev = crate::engine::promotion_evidence(&store, &st, now, cfg.enforce.baseline_days, &mut tally);
                 save_json(&learner_path, &learner.state);

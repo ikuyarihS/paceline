@@ -545,9 +545,9 @@ mod tests {
             n.kids.iter().for_each(|k| read_all(k, all));
         }
         read_all(&a.root, &mut all);
-        for w in ["Paceline: 42 changes, 7 undos.", "3 changes Paceline could not undo", "And 2 more on Details."] {
-            assert!(all.contains(w), "no {w:?} in {all}");
-        }
+        assert!(all.contains("Paceline: 42 changes, 7 undos."), "{all}");
+        // a change that could not be undone then: without an engine nobody knows whether its program still runs
+        assert!(!all.contains("could not undo") && !all.contains("changed settings"), "{all}");
     }
     #[test]
     fn the_busy_chart_comes_first_and_never_moves() {

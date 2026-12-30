@@ -116,9 +116,15 @@ impl Many {
         self.gone.iter().flat_map(|(exe, v)| v.iter().flat_map(move |(a, b)| (*a..=*b).map(move |of| (of, exe.as_str())))).enumerate().map(move |(i, (of, exe))| (first + i as u64, of, exe))
     }
 }
+/// How every row ends that closes a change because nothing of it is in place any more.
+pub const NOTHING_LEFT: &str = "nothing left to undo";
 /// Why a change of a program that ended is closed.
 pub fn exited(exe: &str) -> String {
-    format!("{exe} exited: nothing left to undo")
+    format!("{exe} exited: {NOTHING_LEFT}")
+}
+/// Why a change is closed whose value somebody else has replaced since.
+fn moot(exe: &str) -> String {
+    format!("what Paceline changed on {exe} is no longer in place: {NOTHING_LEFT}")
 }
 /// The rows of the stored journal lines, oldest first: the one way every reader of whole rows takes them.
 pub fn read_rows<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Vec<Entry> {
@@ -191,23 +197,53 @@ pub struct Enforcer<A: Actuator> {
     /// loop to apply again.
     collateral: Vec<Entry>,
     /// Changes whose undo was refused (an anti-cheat ran, Windows said no): their rows are closed, the programs still have
-    /// them. Tried again until it works (`give_back_refused`), and when that was last.
+    /// them. Tried again until it works or nothing is left to put back (`give_back_refused`), and when that was last.
     refused: Vec<Entry>,
     refused_at: u64,
+    /// Changes left in place that Paceline may never put back: no creation time on record, a pause of a protected program.
+    left: Vec<Entry>,
+    settled_at: u64,
+    /// By number of the change: how its undo is refused now.
+    no: HashMap<u64, No>,
     wait_until: u64,
+    /// Seconds on a clock nobody can set and that stands while the PC sleeps.
+    pub clock: Box<dyn Fn() -> f64>,
+}
+#[derive(Default)]
+struct No {
+    /// Refusals for a reason that does not pass by itself.
+    times: u32,
+    /// The last reason.
+    why: String,
+    /// The first and the last refusal since an anti-cheat was the reason, by `Enforcer::clock`.
+    held: Option<(f64, f64)>,
+}
+/// What is left of a refused change (`Enforcer::still_slowed`).
+enum Left<T> {
+    /// Nothing: the value is at least what it was before the change.
+    Nothing,
+    /// Another program lowered it since. It may come back to our value, so the change is kept, with nothing written.
+    Others,
+    /// Our value is in place; what to put back.
+    Ours(T),
 }
 /// A refused undo is tried again this often, seconds.
 const REFUSED_SECS: u64 = 15;
+/// Refused this often for a reason that does not pass by itself: Paceline cannot do it, so the owner is told.
+const REFUSED_TIMES: u32 = 3;
+/// Refused this long without a break because of an anti-cheat, seconds: one can run from the start of the PC to its end, so the
+/// owner is told what he can do meanwhile.
+const HELD_SECS: f64 = 600.0;
 
 /// Kind of a journal row that names a change Paceline could not undo because the row cannot be
 /// verified (no `created`: written by the never-released round-1 binary). Never written to;
-/// reported loudly (event + the view's "could not undo" list) with the manual fix.
+/// reported loudly (event + the view's "could not undo" list) with the manual fix, for as long as the program runs.
 pub const UNRESTORABLE: &str = "unrestorable";
 pub const REPLAY_WHY: &str = "replay after engine restart";
 
 impl<A: Actuator> Enforcer<A> {
     pub fn new(act: A, next_id: u64) -> Self {
-        Enforcer { act, j: Journal { pending: vec![], next_id: next_id.max(1), sink: None, many: None, sink_err: None }, open: vec![], reopened: HashSet::new(), collateral: vec![], refused: vec![], refused_at: 0, wait_until: 0 }
+        Enforcer { act, j: Journal { pending: vec![], next_id: next_id.max(1), sink: None, many: None, sink_err: None }, open: vec![], reopened: HashSet::new(), collateral: vec![], refused: vec![], refused_at: 0, left: vec![], settled_at: 0, no: HashMap::new(), wait_until: 0, clock: Box::new(crate::util::awake_secs) }
     }
     pub fn set_sink(&mut self, s: Sink) {
         self.j.sink = Some(s);
@@ -243,7 +279,7 @@ impl<A: Actuator> Enforcer<A> {
                 let who = Ident { exe: &t.exe, created: t.created };
                 let r = self.act.change(t.pid, who, &action, &mut |before: &str| {
                     j.sink_err = None;
-                    let e = j.entry(now, "live", feature, t.pid, &t.exe, action.clone(), reason.to_string(), undo_to.unwrap_or(before).to_string(), None, t.created);
+                    let e = j.entry(now, "live", feature, t.pid, &t.exe, action.clone(), reason.to_string(), crate::actuate::before_of(undo_to, before), None, t.created);
                     let err = j.sink_err.take();
                     row = Some(e);
                     match err {
@@ -288,7 +324,7 @@ impl<A: Actuator> Enforcer<A> {
             let fine = self.j.many.is_some() && std::iter::once(action).chain(&sets).all(|a| safety::check(a, t, readonly).is_ok() && !self.waits_for_replay(t, a));
             let was = if fine { self.peek(t, action).and_then(|b| Some((b, sets.as_ref().map_or(Some(String::new()), |s| self.peek(t, s))?))) } else { None };
             if let Some((b, c)) = was {
-                v.push((t, undo_to.clone().unwrap_or(b), c));
+                v.push((t, crate::actuate::before_of(undo_to.as_deref(), &b), c));
             } else if self.act_as(Mode::Live, feature, t, action.clone(), reason, readonly, now, undo_to.as_deref()).kind == "live" {
                 done.insert(t.pid);
                 if let (Some(s), Some(c)) = (sets, cores) {
@@ -418,6 +454,7 @@ impl<A: Actuator> Enforcer<A> {
         self.undo_rows(now, why, |e| ids.contains(&e.id))
     }
     fn undo_rows(&mut self, now: u64, why: &str, f: impl Fn(&Entry) -> bool) -> Vec<Entry> {
+        self.act.new_look();
         let all = std::mem::take(&mut self.open);
         let mut take: Vec<bool> = all.iter().map(&f).collect();
         let asked = take.clone();
@@ -458,7 +495,10 @@ impl<A: Actuator> Enforcer<A> {
             // the process's own state from before our change, and a name marked read-only after
             // the change must not strand it (a suspended job would stay frozen).
             if !matches!(e.action, Action::PowerPlan(_)) {
-                let early = if !safety::may_open_for_write(&e.exe, &[]) {
+                let locked = !safety::may_open_for_write(&e.exe, &[]);
+                let early = if (locked || e.created == 0) && gone(&self.act, &e) {
+                    Some(("dropped", exited(&e.exe)))
+                } else if locked {
                     Some(("dropped", format!("{why}; {} is read-only: entry dropped, no write", e.exe)))
                 } else if e.created == 0 {
                     Some((UNRESTORABLE, format!("{why}; Paceline did not record when {} started, so it cannot be sure process {} is still the same app and leaves it alone; {}", e.exe, e.pid, manual_fix(&e))))
@@ -466,7 +506,12 @@ impl<A: Actuator> Enforcer<A> {
                     None
                 };
                 if let Some((kind, r)) = early {
-                    out.push(self.j.entry(now, kind, &e.feature, e.pid, &e.exe, e.action.clone(), r, e.before.clone(), Some(e.id), e.created));
+                    let row = self.j.entry(now, kind, &e.feature, e.pid, &e.exe, e.action.clone(), r, e.before.clone(), Some(e.id), e.created);
+                    if listed(&row) {
+                        self.no.insert(e.id, No::never(row.reason.clone()));
+                        self.left.push(e);
+                    }
+                    out.push(row);
                     continue;
                 }
             }
@@ -477,10 +522,17 @@ impl<A: Actuator> Enforcer<A> {
             let who = Ident { exe: &e.exe, created: e.created };
             let (kind, reason) = match if turn { self.act.undo(e.pid, who, &e.action, &e.before) } else { Err(ActError::Os("a newer change on it was refused".into())) } {
                 Ok(()) => ("undo", why.to_string()),
-                Err(ActError::NotSame(x)) => ("dropped", format!("{why}; {x}: entry dropped, no write")),
+                // (a pause made by handle is over in any case; one that only could not be opened may still have the change)
+                Err(ActError::NotSame(x)) if e.before == crate::actuate::PAUSED_BY_HANDLE || gone(&self.act, &e) => ("dropped", format!("{why}; {x}: entry dropped, no write")),
+                Err(_) if gone(&self.act, &e) => ("dropped", exited(&e.exe)),
                 // a refused or failed undo leaves the change applied; it is never
                 // closed as a plain `undo`, but listed as could-not-undo with the manual fix
-                Err(x) => (UNRESTORABLE, format!("{why}; undo failed: {x}; {}", manual_fix(&e))),
+                Err(x) => {
+                    if turn {
+                        self.note_no(e.id, x.to_string());
+                    }
+                    (UNRESTORABLE, format!("{why}; undo failed: {x}; {}", manual_fix(&e)))
+                }
             };
             out.push(self.j.entry(now, kind, &e.feature, e.pid, &e.exe, e.action.clone(), reason, e.before.clone(), Some(e.id), e.created));
             if kind == UNRESTORABLE && again(&e.action) {
@@ -489,6 +541,38 @@ impl<A: Actuator> Enforcer<A> {
             }
         }
         out
+    }
+    fn note_no(&mut self, id: u64, why: String) {
+        let (passes, now) = (safety::passes(&why), (self.clock)());
+        let n = self.no.entry(id).or_default();
+        n.times += !passes as u32;
+        n.held = n.held.or(passes.then_some((now, now))).map(|h| (h.0, now));
+        n.why = why;
+    }
+    /// The changes only the owner can put back: the program still runs with it, and Paceline may not touch it or was refused
+    /// REFUSED_TIMES, or because of an anti-cheat for HELD_SECS. One that waits for its next try, or for another program that
+    /// lowered it further, is none of them.
+    pub fn needs_owner(&self) -> Vec<Entry> {
+        let no = |e: &Entry| self.no.get(&e.id).filter(|n| n.times >= REFUSED_TIMES || n.held.is_some_and(|h| h.1 - h.0 >= HELD_SECS));
+        let mut v: Vec<Entry> = self.refused.iter().chain(&self.left).filter_map(|e| Some(Entry { reason: no(e)?.why.clone(), ..e.clone() })).filter(|e| !gone(&self.act, e)).collect();
+        v.sort_by_key(|e| e.id);
+        v
+    }
+    /// Closes a change with nothing left to put back: a stored `dropped` row, so no later engine takes it up again.
+    fn settle(&mut self, now: u64, e: &Entry, why: String) -> Entry {
+        self.no.remove(&e.id);
+        self.j.entry(now, "dropped", &e.feature, e.pid, &e.exe, e.action.clone(), why, e.before.clone(), Some(e.id), e.created)
+    }
+    /// Settles what could not be undone of programs that have ended since. Nothing is opened for write.
+    pub fn settle_ended(&mut self, now: u64) -> Vec<Entry> {
+        self.act.new_look();
+        let mut over = Vec::new();
+        for list in [&mut self.refused, &mut self.left] {
+            let (g, keep): (Vec<Entry>, Vec<Entry>) = std::mem::take(list).into_iter().partition(|e| gone(&self.act, e));
+            *list = keep;
+            over.extend(g);
+        }
+        over.iter().map(|e| self.settle(now, e, exited(&e.exe))).collect()
     }
     /// Changes still in place because their undo was refused.
     pub fn refused(&self) -> &[Entry] {
@@ -504,13 +588,28 @@ impl<A: Actuator> Enforcer<A> {
         now < self.wait_until && self.wait_until - now <= safety::AC_GRACE_SECS + crate::engine::REPLAY_WAIT_SECS
     }
     /// Tries the refused undos again, newest first, every REFUSED_SECS or at once (`force`). One that works is an `undo`
-    /// row; one that is refused again writes nothing. `prio`: (priority class, I/O priority, memory priority) now.
+    /// row, one with nothing left to put back a `dropped` row; one that is refused again writes nothing. `prio`: (priority
+    /// class, I/O priority, memory priority) now.
     pub fn give_back_refused(&mut self, now: u64, force: bool, prio: &dyn Fn(u32) -> Option<(u32, u32, u32)>) -> Vec<Entry> {
+        self.act.new_look();
         let mut out = Vec::new();
-        if self.refused.is_empty() || self.waits(now) || !force && now.abs_diff(self.refused_at) < REFUSED_SECS {
+        // (also while an anti-cheat holds up everything else: this only asks whether the program still runs)
+        if force || now.abs_diff(self.settled_at) >= REFUSED_SECS {
+            self.settled_at = now;
+            out = self.settle_ended(now);
+        }
+        if self.refused.is_empty() && self.left.is_empty() || self.waits(now) || !force && now.abs_diff(self.refused_at) < REFUSED_SECS {
             return out;
         }
         self.refused_at = now;
+        // what may never be put back is only looked at: the owner may have done it, or the program itself
+        for e in std::mem::take(&mut self.left) {
+            if let Left::Nothing = self.still_slowed(&e, prio(e.pid)) {
+                out.push(self.settle(now, &e, moot(&e.exe)));
+            } else {
+                self.left.push(e);
+            }
+        }
         let mut all = std::mem::take(&mut self.refused);
         all.sort_by_key(|e| std::cmp::Reverse(e.id));
         for e in all {
@@ -519,46 +618,121 @@ impl<A: Actuator> Enforcer<A> {
                 self.refused.push(e);
                 continue;
             }
-            let Some(before) = self.still_slowed(&e, prio(e.pid)) else { continue };
+            let before = match self.still_slowed(&e, prio(e.pid)) {
+                Left::Ours(b) => b,
+                Left::Others => {
+                    self.no.remove(&e.id);
+                    self.refused.push(e);
+                    continue;
+                }
+                Left::Nothing => {
+                    out.push(self.settle(now, &e, moot(&e.exe)));
+                    continue;
+                }
+            };
             match self.act.undo(e.pid, Ident { exe: &e.exe, created: e.created }, &e.action, &before) {
-                Ok(()) => out.push(self.j.entry(now, "undo", &e.feature, e.pid, &e.exe, e.action.clone(), "put back now: it was refused before".into(), before, Some(e.id), e.created)),
-                Err(ActError::NotSame(_)) => {}
-                Err(_) => self.refused.push(e),
+                Ok(()) => {
+                    self.no.remove(&e.id);
+                    out.push(self.j.entry(now, "undo", &e.feature, e.pid, &e.exe, e.action.clone(), "put back now: it was refused before".into(), before, Some(e.id), e.created));
+                }
+                Err(_) if gone(&self.act, &e) => out.push(self.settle(now, &e, exited(&e.exe))),
+                Err(x) => {
+                    self.note_no(e.id, x.to_string());
+                    self.refused.push(e);
+                }
             }
         }
         out
     }
-    /// What to put back of a refused undo, None when nothing of it is in place any more. A priority that is not the one it
-    /// set was set by somebody else since, or by the undo of an older change: it stays, and only the rest is put back. What
-    /// cannot be read is left to the undo, which says why.
-    fn still_slowed(&mut self, e: &Entry, now: Option<(u32, u32, u32)>) -> Option<String> {
-        let whole = Some(e.before.clone());
-        match (&e.action, now) {
-            (Action::Restrain(level), Some((class, io, mem))) => {
-                let Some((c, i)) = crate::actuate::decode_restraint_before(&e.before) else { return whole };
-                // (one that ran at Idle by itself is not raised by the milder levels)
-                let low = class == if *level == safety::Restraint::Full || c == 0x40 { 0x40 } else { 0x4000 };
-                // only the strongest level changes the disk priority
-                let full = *level == safety::Restraint::Full;
-                let rest = match level {
-                    safety::Restraint::Light => false,
-                    safety::Restraint::Calm => mem == crate::pressure::CALM_MEMORY,
-                    safety::Restraint::Full => mem == crate::jobs::LOW_MEMORY || io == 0,
-                };
-                if !low && !rest {
-                    return None;
+    /// What to put back of a refused undo, by everything the change set (`actuate::writes`). Only a value that is ours is ever
+    /// replaced, and never by more than it was before the change: one that somebody else raised since stays, and while one is
+    /// lower than before but not ours, nothing at all is written. What cannot be read is left to the undo, which says why.
+    fn still_slowed(&mut self, e: &Entry, now: Option<(u32, u32, u32)>) -> Left<String> {
+        use crate::actuate::{rank, Own, Write, ECO_ON};
+        let whole = || Left::Ours(e.before.clone());
+        let low = crate::actuate::lowers(&e.action);
+        // of the values before the change only those are asked for that this action sets
+        let was = match &e.action {
+            Action::Priority(_) => u32::from_str_radix(e.before.trim_start_matches("0x"), 16).ok().map(|class| Own { class, io: 2, memory: 5, eco: 0 }),
+            Action::IoPriority(_) => e.before.parse().ok().map(|io| Own { class: 0x20, io, memory: 5, eco: 0 }),
+            Action::Restrain(_) => Own::decode(&e.before),
+            _ => None,
+        };
+        let list = crate::actuate::writes(&e.action, self.act.hybrid());
+        let eco = if list.contains(&Write::Eco) { self.act.eco(e.pid) } else { Some(0) };
+        let read = now.zip(eco).map(|((class, io, memory), eco)| Own { class, io, memory, eco }).zip(was);
+        // (the undo writes all of it: what is not ours keeps the value it has)
+        let (mut put, mut ours) = (read.map(|r| r.0), false);
+        for w in &list {
+            let left = match (w, read) {
+                (Write::Class(c), Some((now, was))) => {
+                    // (one that ran at Idle by itself is not raised by the milder levels)
+                    let set = if low { rank(*c).min(rank(was.class)) } else { rank(*c) };
+                    let l = part(rank(now.class), set, rank(was.class));
+                    if let (Left::Ours(()), Some(p)) = (&l, &mut put) {
+                        p.class = was.class;
+                    }
+                    l
                 }
-                let b = crate::actuate::encode_restraint_before(if low { c } else { class }, if full { i } else { io });
-                Some(e.before.split(',').nth(2).map_or(b.clone(), |m| format!("{b},{m}")))
+                (Write::Io(v), Some((now, was))) => {
+                    let l = part(now.io, if low { was.io.min(*v) } else { *v }, was.io);
+                    if let (Left::Ours(()), Some(p)) = (&l, &mut put) {
+                        p.io = was.io;
+                    }
+                    l
+                }
+                (Write::Memory(m), Some((now, was))) => {
+                    let under_ours = list.iter().any(|w| matches!(w, Write::Class(c) if rank(now.class) == rank(*c).min(rank(was.class))));
+                    let l = if was.memory < 5 && now.memory == 5 && under_ours {
+                        // normal, below a priority that is ours: the undo of a newer change of ours left it so, as that one
+                        // had not noted the program's own (`restraint_memory`)
+                        Left::Ours(())
+                    } else if (was.class, was.io, was.memory, now.memory) == (0x40, 0, 5, crate::jobs::LOW_MEMORY) && *m > now.memory {
+                        // these three together are noted without the memory priority: it had them before, nobody lowered it
+                        Left::Nothing
+                    } else {
+                        part(now.memory, was.memory.min(*m), was.memory)
+                    };
+                    if let (Left::Ours(()), Some(p)) = (&l, &mut put) {
+                        p.memory = was.memory;
+                    }
+                    l
+                }
+                // on or not: nothing is lower than on
+                (Write::Eco, Some((now, was))) if now.eco == ECO_ON && was.eco != ECO_ON => {
+                    if let Some(p) = &mut put {
+                        p.eco = was.eco;
+                    }
+                    Left::Ours(())
+                }
+                (Write::Eco, Some(_)) => Left::Nothing,
+                (Write::Class(_) | Write::Io(_) | Write::Memory(_) | Write::Eco, None) => return whole(),
+                (Write::Cores(ids), _) => {
+                    let t = Target { pid: e.pid, exe: e.exe.clone(), created: e.created, ..Default::default() };
+                    let set = |s: &str| crate::actuate::decode_cpusets(s).ok().map(|v| v.into_iter().collect::<HashSet<u32>>());
+                    let (Some(now), Some(was)) = (self.peek(&t, &e.action).and_then(|s| set(&s)), set(&e.before)) else { return whole() };
+                    let set: HashSet<u32> = ids.iter().copied().collect();
+                    // (none chosen = every core)
+                    let covers = |a: &HashSet<u32>| a.is_empty() || !was.is_empty() && a.is_superset(&was);
+                    if now == set && set != was { Left::Ours(()) } else if covers(&now) || covers(&set) { Left::Nothing } else { Left::Others }
+                }
+                (Write::Pause, _) => if self.act.paused(e.pid) == Some(false) { Left::Nothing } else { Left::Ours(()) },
+                // (somebody chose another plan since: it stays)
+                (Write::Plan(p), _) => {
+                    let now = self.peek(&Target::default(), &e.action);
+                    if now.is_none_or(|g| crate::actuate::plan_guid(p) == Some(g.as_str())) { Left::Ours(()) } else { Left::Nothing }
+                }
+            };
+            match left {
+                Left::Others => return Left::Others,
+                Left::Ours(()) => ours = true,
+                Left::Nothing => {}
             }
-            (Action::Priority(p), Some(n)) if n.0 != p.class() => None,
-            (Action::IoPriority(p), Some(n)) if n.1 != p.value() => None,
-            (Action::CpuSets(ids), _) => {
-                let t = Target { pid: e.pid, exe: e.exe.clone(), created: e.created, ..Default::default() };
-                let now = self.peek(&t, &e.action).and_then(|s| crate::actuate::decode_cpusets(&s).ok());
-                now.is_none_or(|v| v.iter().collect::<HashSet<_>>() == ids.iter().collect()).then_some(e.before.clone())
-            }
-            _ => whole,
+        }
+        match put.filter(|_| low) {
+            _ if !ours => Left::Nothing,
+            Some(p) => Left::Ours(p.encode()),
+            None => whole(),
         }
     }
     /// open rows of processes that exited (pid gone, or now another process: its
@@ -642,8 +816,14 @@ impl<A: Actuator> Enforcer<A> {
         }
         self.reopened.extend(ids.iter().copied());
         // closed, but still in place: the engine before this one was refused the undo
-        let refused = never_undone(journal);
-        self.refused.extend(journal.iter().filter(|e| e.kind == "live" && e.created != 0 && again(&e.action) && refused.contains(&e.id)).cloned());
+        for (e, why) in left_in_place(journal) {
+            if matches!(e.action, Action::PowerPlan(_)) || e.created != 0 && again(&e.action) && safety::may_open_for_write(&e.exe, &[]) {
+                self.refused.push(e);
+            } else {
+                self.no.insert(e.id, No::never(why));
+                self.left.push(e);
+            }
+        }
         ids
     }
     pub fn drain(&mut self) -> Vec<Entry> {
@@ -651,9 +831,29 @@ impl<A: Actuator> Enforcer<A> {
     }
 }
 
-/// A setting of a program: its undo is tried again when it was refused. (A pause has its own way back, src/actuate.rs.)
+impl No {
+    /// Paceline may never put it back: the owner is told at once.
+    fn never(why: String) -> No {
+        No { times: REFUSED_TIMES, why, held: None }
+    }
+}
+/// Where one setting stands: `now`, what the change set (`ours`), and what it was before (`was`). Higher is more.
+fn part(now: u32, ours: u32, was: u32) -> Left<()> {
+    if ours != was && now == ours {
+        Left::Ours(())
+    } else if ours < was && now < was {
+        Left::Others
+    } else {
+        Left::Nothing
+    }
+}
+/// A change that has an undo: it is tried again when it was refused.
 fn again(a: &Action) -> bool {
-    matches!(a, Action::Restrain(_) | Action::CpuSets(_) | Action::Priority(_) | Action::IoPriority(_))
+    !settings(a).is_empty()
+}
+/// It is certain that the program of this change has ended, or that its pid is another process now.
+pub fn gone<A: Actuator>(act: &A, e: &Entry) -> bool {
+    e.pid != 0 && act.still(e.pid, Ident { exe: &e.exe, created: e.created }, e.ts) == Some(false)
 }
 /// Numbers of the changes whose undo was refused and did not work later either.
 pub fn never_undone(rows: &[Entry]) -> HashSet<u64> {
@@ -704,6 +904,16 @@ pub fn priority_words(before: &str) -> Option<&'static str> {
 }
 
 pub fn manual_fix(e: &Entry) -> String {
+    // (Task Manager may be kept from it as Paceline is; a new start always resets it)
+    if safety::passes(&e.reason) && e.pid != 0 {
+        let resets = match &e.action {
+            Action::Suspend => "it runs again",
+            Action::IoPriority(_) => "its disk priority resets",
+            Action::CpuSets(_) => "its core choice resets",
+            _ => "its priority resets",
+        };
+        return format!("restart {} ({resets}); an anti-cheat blocks Paceline for now, and it keeps trying", e.exe);
+    }
     match &e.action {
         Action::Suspend => format!("resume {} by hand (Resource Monitor: right-click it, Resume process) or end it", e.exe),
         Action::Priority(_) | Action::Restrain(_) => match priority_words(&e.before) {
@@ -717,18 +927,50 @@ pub fn manual_fix(e: &Entry) -> String {
     }
 }
 
-/// Rows the view lists as "changes Paceline could not undo": every `unrestorable` row that no later try undid, and every
-/// Suspend left in place on a newly read-only name (stranded_suspends).
+/// A pause left in place on a name that is protected now (stranded_suspends), not one that is over.
+fn stranded(e: &Entry) -> bool {
+    e.kind == "dropped" && e.action == Action::Suspend && !safety::may_open_for_write(&e.exe, &[]) && !e.reason.ends_with(NOTHING_LEFT)
+}
+/// The row says that its change could not be undone.
+fn listed(e: &Entry) -> bool {
+    e.kind == UNRESTORABLE || stranded(e)
+}
+/// Rows of the changes Paceline could not undo: every `unrestorable` row and every pause left in place on a newly read-only
+/// name that no later row of the same change settles.
 pub fn could_not_undo(rows: &[Entry]) -> Vec<&Entry> {
-    let still = never_undone(rows);
-    rows.iter().filter(|e| e.kind == UNRESTORABLE && e.undo_of.is_none_or(|of| still.contains(&of)) || (e.kind == "dropped" && e.action == Action::Suspend && !safety::may_open_for_write(&e.exe, &[]))).collect()
+    let of = |e: &Entry| e.undo_of.or(listed(e).then_some(e.id));
+    let last: HashMap<u64, usize> = rows.iter().enumerate().filter_map(|(i, e)| Some((of(e)?, i))).collect();
+    rows.iter().enumerate().filter(|(i, e)| listed(e) && of(e).is_some_and(|o| last[&o] == *i)).map(|x| x.1).collect()
+}
+/// The changes `could_not_undo` names, as they were made, each with why it was not undone. (The row of the change itself can
+/// be on no file any more: then the row that names it says as much.)
+pub fn left_in_place(rows: &[Entry]) -> Vec<(Entry, String)> {
+    let stuck = could_not_undo(rows);
+    if stuck.is_empty() {
+        return vec![];
+    }
+    let made: HashMap<u64, &Entry> = rows.iter().filter(|e| e.kind == "live").map(|e| (e.id, e)).collect();
+    stuck.into_iter().map(|e| {
+        let id = e.undo_of.unwrap_or(e.id);
+        (made.get(&id).map_or_else(|| Entry { id, kind: "live".into(), undo_of: None, ..e.clone() }, |m| (*m).clone()), e.reason.clone())
+    }).collect()
+}
+/// `paceline status`: the changes that need the owner, as the page lists them, and those that only wait, a line each. `left`:
+/// what the journal says is still in place, of programs that run; `page`: the status of the engine, None when none runs. Only
+/// the engine knows how often and how long an undo was refused.
+pub fn stuck_lines(left: &[Entry], page: Option<&serde_json::Value>) -> (Vec<String>, Vec<String>) {
+    let rows: &[serde_json::Value] = page.and_then(|p| p["could_not_undo"].as_array()).map_or(&[], |v| v);
+    let what = |a: &serde_json::Value| serde_json::from_value::<Action>(a.clone()).map_or_else(|_| a.to_string(), |a| format!("{a:?}"));
+    let need = rows.iter().map(|r| format!("{} (pid {}): {} - {}", r["exe"].as_str().unwrap_or("-"), r["pid"], what(&r["action"]), r["fix"].as_str().unwrap_or("-"))).collect();
+    let wait = left.iter().filter(|e| !rows.iter().any(|r| r["of"] == e.id)).map(|e| format!("{} (pid {}): {:?}", e.exe, e.pid, e.action)).collect();
+    (need, wait)
 }
 /// Suspends left in place by an undo: `dropped` Suspend rows on a name of the built-in
 /// protected/anti-cheat list. Only a journal written by an older binary (whose list lacked that
 /// name) can hold one. Resuming needs a write-access open, which Paceline never asks for on such a name, so the
 /// process stays suspended: the engine reports each one as an event naming the manual fix.
 pub fn stranded_suspends(undo_out: &[Entry]) -> Vec<&Entry> {
-    undo_out.iter().filter(|e| e.kind == "dropped" && e.action == Action::Suspend && !safety::may_open_for_write(&e.exe, &[])).collect()
+    undo_out.iter().filter(|e| stranded(e)).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -839,6 +1081,8 @@ mod tests {
         class: u32,
         io: u32,
         mem: u32,
+        /// `actuate::eco_of`
+        eco: u32,
         cores: Vec<u32>,
     }
     struct Sim {
@@ -853,8 +1097,8 @@ mod tests {
                 Action::IoPriority(_) => p.io.to_string(),
                 Action::CpuSets(_) => crate::actuate::encode_cpusets(&p.cores),
                 _ => {
-                    let b = crate::actuate::encode_restraint_before(p.class, p.io);
-                    if p.mem >= 4 || p.mem == crate::jobs::LOW_MEMORY && (p.class, p.io) == (0x40, 0) { b } else { format!("{b},{}", p.mem) }
+                    let memory = if p.mem == 4 || p.mem == crate::jobs::LOW_MEMORY && (p.class, p.io) == (0x40, 0) { 5 } else { p.mem };
+                    crate::actuate::Own { class: p.class, io: p.io, memory, eco: p.eco }.encode()
                 }
             }
         }
@@ -872,10 +1116,12 @@ mod tests {
                 Action::Priority(x) => p.class = x.class(),
                 Action::IoPriority(x) => p.io = x.value(),
                 Action::CpuSets(ids) => p.cores = ids.clone(),
-                Action::Restrain(crate::safety::Restraint::Full) => (p.class, p.io, p.mem) = (0x40, 0, crate::jobs::LOW_MEMORY),
+                Action::Restrain(crate::safety::Restraint::Full) => (p.class, p.io, p.mem, p.eco) = (0x40, 0, p.mem.min(crate::jobs::LOW_MEMORY), 3),
                 Action::Restrain(l) => {
                     p.class = if p.class == 0x40 { 0x40 } else { 0x4000 };
-                    p.mem = if *l == crate::safety::Restraint::Calm { p.mem.min(4) } else { p.mem };
+                    if *l == crate::safety::Restraint::Calm {
+                        (p.mem, p.eco) = (p.mem.min(4), 3);
+                    }
                 }
                 _ => {}
             }
@@ -893,7 +1139,10 @@ mod tests {
                 Action::CpuSets(_) => p.cores = crate::actuate::decode_cpusets(b).unwrap(),
                 Action::Restrain(l) => {
                     (p.class, p.io) = crate::actuate::decode_restraint_before(b).unwrap();
-                    p.mem = if *l == crate::safety::Restraint::Light { p.mem } else { crate::actuate::restraint_memory(b) };
+                    if *l != crate::safety::Restraint::Light {
+                        p.mem = crate::actuate::restraint_memory(b);
+                        p.eco = if p.eco == 3 { crate::actuate::Own::decode(b).unwrap().eco } else { p.eco };
+                    }
                 }
                 _ => {}
             }
@@ -901,6 +1150,128 @@ mod tests {
         }
         fn end(&mut self, _: u32, _: Ident, _: &mut dyn FnMut() -> Result<(), String>) -> Result<(), ActError> {
             Ok(())
+        }
+        fn hybrid(&self) -> bool {
+            true
+        }
+        fn eco(&self, _: u32) -> Option<u32> {
+            Some(self.p.borrow().eco)
+        }
+    }
+    /// A real program, on a CPU with two kinds of cores, whose own values are above, equal to and below what Paceline sets, in
+    /// every combination and at every level, its cores changed as well, and each rule for one value alone. While the undo is
+    /// refused an entry stays exactly as long as something of its change is in place, also when somebody raised the rest by
+    /// hand, and then the program has its own values back: what it set itself is never touched.
+    #[cfg(windows)]
+    #[test]
+    fn nothing_paceline_set_is_forgotten_whatever_the_programs_own_values_are() {
+        use crate::actuate::{raw_own, Own, WinActuator};
+        use crate::collectors::live;
+        use crate::safety::{AcGuard, IoPriority};
+        use std::os::windows::io::AsRawHandle;
+        struct Kill(std::process::Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let k = Kill(crate::util::hidden("ping.exe").args(["-n", "600", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap());
+        let pid = k.0.id();
+        let (exe, created) = live::identity(pid).unwrap();
+        let t = Target { pid, exe, created, same_user: true, writable: true, own_job: true, ..Default::default() };
+        let set = live::cpu_sets();
+        let (one, two) = (set[0].id, set[set.len() - 1].id);
+        let cores = || {
+            let mut b = String::new();
+            let _ = WinActuator::default().change(pid, Ident { exe: &t.exe, created }, &Action::CpuSets(vec![one]), &mut |s| {
+                b = s.into();
+                Err("only read".into())
+            });
+            b
+        };
+        let state = |with_cores: bool| {
+            let ((class, io, memory), v) = (live::priorities(pid).unwrap(), live::throttling(k.0.as_raw_handle() as _).unwrap());
+            assert_eq!((v.0 & 4, v.1 & 4), (4, 4), "what else the program chose about its power stays");
+            (Own { class, io, memory, eco: crate::actuate::eco_of(v) }, if with_cores { cores() } else { String::new() })
+        };
+        // one run: what went wrong, if anything
+        let run = |own: Own, own_cores: &[u32], actions: &[Action], by_hand: bool| -> Result<(), String> {
+            raw_own(pid, own);
+            let moved = actions.iter().any(|a| matches!(a, Action::CpuSets(_)));
+            let state = || state(moved);
+            let mut e = Enforcer::new(WinActuator { hybrid: true, ..Default::default() }, 1);
+            if moved {
+                e.act.change(pid, Ident { exe: &t.exe, created }, &Action::CpuSets(own_cores.to_vec()), &mut |_| Ok(())).map_err(|x| format!("{x:?}"))?;
+            }
+            let before = state();
+            if before.0 != own {
+                return Err(format!("it starts at {before:?}"));
+            }
+            for a in actions {
+                let r = e.act(Mode::Live, "calm", &t, a.clone(), "r", &[], 5);
+                if r.kind != "live" {
+                    return Err(format!("{r:?}"));
+                }
+            }
+            e.act.ac = AcGuard { installed: vec!["vgk".into()], running: vec!["vgk".into()], pids: [pid].into(), ..Default::default() };
+            e.undo_all(10, "over");
+            let (mut want, slowed) = (before.clone(), state());
+            if by_hand {
+                (want.0.class, want.0.io, want.0.memory) = (0x8000, 2, 5);
+                raw_own(pid, Own { eco: slowed.0.eco, ..want.0 });
+            }
+            let now = state();
+            e.give_back_refused(1_000, true, &live::priorities);
+            // (the cores are an entry of their own, and cannot even be read while an anti-cheat is there: it stays)
+            let left = (now.0 != want.0) as usize + moved as usize;
+            if e.refused().len() != left {
+                return Err(format!("{now:?}: {:?} kept, not {left}", e.refused()));
+            }
+            e.act.ac = AcGuard::default();
+            e.give_back_refused(2_000, true, &live::priorities);
+            let end = state();
+            if end != want || !e.refused().is_empty() { Err(format!("{now:?} became {end:?}, not {want:?}")) } else { Ok(()) }
+        };
+        // (a Paceline or governor2 on the test machine may lower this child between any two calls: one try in peace counts)
+        let check = |own: Own, own_cores: &[u32], actions: &[Action], by_hand: bool| {
+            let mut last = String::new();
+            for n in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(if n < 5 { 0 } else { 170 }));
+                match run(own, own_cores, actions, by_hand) {
+                    Ok(()) => return,
+                    Err(x) => last = x,
+                }
+            }
+            panic!("{own:?} {own_cores:?} {actions:?} by hand {by_hand}: {last}");
+        };
+        let all_cores: [&[u32]; 3] = [&[], &[one], &[two]];
+        let mut n = 0;
+        for class in [0x20, 0x4000, 0x40] {
+            for io in [2, 1, 0] {
+                for memory in [5, 3, 1] {
+                    for eco in [0, 1, 3] {
+                        let own = Own { class, io, memory, eco };
+                        for level in [Restraint::Light, Restraint::Calm, Restraint::Full] {
+                            for by_hand in [false, true] {
+                                // (each look at the cores opens the process: with every seventh, so with every level)
+                                let both = [Action::Restrain(level), Action::CpuSets(vec![one])];
+                                check(own, all_cores[n / 7 % 3], &both[..1 + (n % 7 == 0) as usize], by_hand);
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for class in [0x8000, 0x20, 0x4000, 0x40] {
+            check(Own { class, io: 2, memory: 5, eco: 3 }, &[], &[Action::Priority(Priority::BelowNormal)], false);
+        }
+        for io in [2, 1, 0] {
+            check(Own { class: 0x20, io, memory: 5, eco: 1 }, &[], &[Action::IoPriority(IoPriority::Low)], false);
+        }
+        for own in all_cores {
+            check(Own { class: 0x20, io: 2, memory: 5, eco: 0 }, own, &[Action::CpuSets(vec![one])], false);
         }
     }
     /// Whatever is changed, refused, tried again, changed on top or restarted in between, in any order: once the anti-cheat
@@ -917,7 +1288,7 @@ mod tests {
         };
         let mut refusals = 0;
         for round in 0..40_000 {
-            let own = Proc { class: [0x20, 0x20, 0x4000, 0x8000][rnd(4) as usize], io: 2, mem: [5, 5, 3][rnd(3) as usize], cores: [vec![], vec![7]][rnd(2) as usize].clone() };
+            let own = Proc { class: [0x20, 0x20, 0x4000, 0x8000, 0x40][rnd(5) as usize], io: 2, mem: [5, 5, 3, 1][rnd(4) as usize], eco: [0, 0, 1, 3][rnd(4) as usize], cores: [vec![], vec![7]][rnd(2) as usize].clone() };
             let p = std::rc::Rc::new(std::cell::RefCell::new(own.clone()));
             // read at the moment it is asked, as Windows is
             let prio = |_| Some((p.borrow().class, p.borrow().io, p.borrow().mem));
@@ -1015,6 +1386,273 @@ mod tests {
         assert_eq!(e.open().iter().map(|x| x.id).collect::<Vec<_>>(), vec![s.id, other.id]);
         assert_eq!(e.take_collateral().iter().map(|x| x.id).collect::<Vec<_>>(), vec![h.id]);
         assert!(e.take_collateral().is_empty());
+    }
+
+    /// Runs the engine's looks every 15 s for `secs` and gives the rows that were written.
+    fn looks(e: &mut Enforcer<FakeActuator>, from: u64, secs: u64, prio: &dyn Fn(u32) -> Option<(u32, u32, u32)>) -> Vec<Entry> {
+        (from..=from + secs).step_by(15).flat_map(|t| e.give_back_refused(t, false, prio)).collect()
+    }
+    const SLOWED: (u32, u32, u32) = (0x4000, 2, 4);
+    /// The owner's case: the undo is refused, the program ends, nothing is left to put back. The list is empty and stays so
+    /// after a restart; one that still runs stays, is tried again and leaves the list when it worked.
+    #[test]
+    fn a_refused_undo_of_a_program_that_ended_settles_for_good() {
+        use std::collections::HashMap;
+        let prio = |_| Some(SLOWED);
+        let mut e = Enforcer::new(FakeActuator { before: Some("0x20,2".into()), procs: Some(HashMap::from([100, 101].map(|p| (p, ("app.exe".to_string(), 1000 + p as u64))))), ..Default::default() }, 1);
+        for p in [100, 101] {
+            e.act(Mode::Live, "calm", &t(p), Action::Restrain(Restraint::Calm), "r", &[], 5);
+            e.act(Mode::Live, "calm", &t(p), Action::CpuSets(vec![1]), "r", &[], 5);
+        }
+        e.act.fail_undo = true;
+        e.undo_all(10, "over");
+        let mut log = e.drain();
+        assert_eq!((could_not_undo(&log).len(), e.refused().len()), (4, 4));
+        assert!(e.needs_owner().is_empty(), "the first refusal is no task for the owner");
+        // 100 ends, 101 runs on and stays refused
+        e.act.procs.as_mut().unwrap().remove(&100);
+        let out = looks(&mut e, 25, 60, &prio);
+        assert_eq!(out.iter().map(|x| (x.kind.as_str(), x.pid)).collect::<Vec<_>>(), [("dropped", 100), ("dropped", 100)], "{out:?}");
+        assert!(out.iter().all(|x| x.reason.contains("exited")));
+        assert_eq!(e.needs_owner().iter().map(|x| x.pid).collect::<Vec<_>>(), [101, 101], "it runs, and was refused time after time");
+        log.extend(e.drain());
+        assert_eq!(could_not_undo(&log).iter().map(|x| x.pid).collect::<HashSet<_>>(), [101].into());
+        // the next engine: only 101 is taken up, and is put back once Windows lets it
+        let mut next = Enforcer::new(FakeActuator { before: Some("0x4000,2".into()), procs: e.act.procs.clone(), ..Default::default() }, 100);
+        assert!(next.replay(&log, 200).is_empty() && next.refused().iter().all(|x| x.pid == 101) && next.needs_owner().is_empty());
+        next.act.before = Some(crate::actuate::encode_cpusets(&[1]));
+        assert_eq!(looks(&mut next, 200, 15, &prio).iter().filter(|x| x.kind == "undo").count(), 2);
+        log.extend(next.drain());
+        assert!(could_not_undo(&log).is_empty() && next.refused().is_empty());
+    }
+    /// Rows an older version wrote, before a restart of the PC: the pids are gone or are other programs now. All are settled
+    /// at the first look, also while an anti-cheat holds up everything else, with nothing written to any process.
+    #[test]
+    fn old_rows_from_before_a_restart_of_the_pc_clear_at_the_first_look() {
+        use std::collections::HashMap;
+        let row = |id: u64, kind: &str, pid: u32, exe: &str, created: u64, action: Action, of: Option<u64>| Entry { id, ts: 7, kind: kind.into(), feature: "calm".into(), pid, exe: exe.into(), action, reason: "over; undo failed: x; restart it".into(), before: "0x20,2".into(), undo_of: of, created };
+        let calm = Action::Restrain(Restraint::Calm);
+        let mut old = vec![];
+        for i in 0..6u64 {
+            old.push(row(1 + i, "live", 100 + i as u32, "sleep.exe", 50 + i, calm.clone(), None));
+            old.push(row(11 + i, UNRESTORABLE, 100 + i as u32, "sleep.exe", 50 + i, calm.clone(), Some(1 + i)));
+        }
+        // its change is on no file any more; no creation time on record; a pause of a program that is protected now
+        old.push(row(21, UNRESTORABLE, 110, "sleep.exe", 60, calm.clone(), Some(9)));
+        old.push(row(22, "live", 111, "sleep.exe", 0, calm.clone(), None));
+        old.push(row(23, UNRESTORABLE, 111, "sleep.exe", 0, calm.clone(), Some(22)));
+        old.push(row(24, "live", 112, "vgc.exe", 70, Action::Suspend, None));
+        old.push(row(25, "dropped", 112, "vgc.exe", 70, Action::Suspend, Some(24)));
+        assert_eq!(could_not_undo(&old).len(), 9);
+        // 100 is another program now, 101 the same program started anew, the rest is gone
+        let now_runs = HashMap::from([(100, ("other.exe".to_string(), 900)), (101, ("sleep.exe".to_string(), 901))]);
+        let mut e = Enforcer::new(FakeActuator { procs: Some(now_runs.clone()), ..Default::default() }, 50);
+        assert!(e.replay(&old, 1_000).is_empty() && e.needs_owner().is_empty(), "never shown, not for a moment");
+        e.wait_until(1_010);
+        let out = e.give_back_refused(1_001, false, &|_| Some(SLOWED));
+        assert!(out.len() == 9 && out.iter().all(|x| x.kind == "dropped") && e.refused().is_empty() && e.act.undone.is_empty() && e.act.verified.is_empty(), "{out:?}");
+        old.extend(e.drain());
+        assert!(could_not_undo(&old).is_empty() && stranded_suspends(&out).is_empty());
+        // and the engine after this one has nothing to do
+        let mut e = Enforcer::new(FakeActuator { procs: Some(now_runs), ..Default::default() }, 100);
+        assert!(e.replay(&old, 2_000).is_empty() && e.give_back_refused(2_001, true, &|_| None).is_empty() && e.drain().is_empty());
+    }
+    /// A program that runs but cannot be opened is never taken for one that ended: not at its undo, not at a later try, not
+    /// after a restart.
+    #[test]
+    fn a_program_that_cannot_be_opened_stays() {
+        use std::collections::HashMap;
+        let procs = Some(HashMap::from([(100, ("app.exe".to_string(), 1100))]));
+        let mut e = Enforcer::new(FakeActuator { before: Some("0x20,2".into()), procs: procs.clone(), ..Default::default() }, 1);
+        e.act(Mode::Live, "calm", &t(100), Action::Restrain(Restraint::Calm), "r", &[], 5);
+        e.act.shut.insert(100);
+        assert_eq!(e.undo_all(10, "over")[0].kind, UNRESTORABLE);
+        assert!(looks(&mut e, 25, 600, &|_| None).is_empty());
+        assert_eq!((e.refused().len(), e.needs_owner().len()), (1, 1));
+        let mut log = e.drain();
+        let mut e = Enforcer::new(FakeActuator { procs, shut: [100].into(), ..Default::default() }, 50);
+        assert!(e.replay(&log, 1_000).is_empty() && looks(&mut e, 1_000, 600, &|_| None).is_empty());
+        assert_eq!((e.refused().len(), e.needs_owner().len(), could_not_undo(&log).len()), (1, 1, 1));
+        // it opens again: put back, and told no more
+        e.act.shut.clear();
+        assert_eq!(looks(&mut e, 1_700, 15, &|_| Some(SLOWED))[0].kind, "undo");
+        log.extend(e.drain());
+        assert!(e.needs_owner().is_empty() && could_not_undo(&log).is_empty());
+    }
+    /// The owner is not told while the refusal passes by itself (an anti-cheat runs, the program is too new), and what is no
+    /// longer in place settles, also for a change Paceline may not touch itself.
+    #[test]
+    fn only_what_nobody_but_the_owner_can_do_is_told() {
+        struct Ac(FakeActuator, bool);
+        impl Actuator for Ac {
+            fn change(&mut self, pid: u32, who: Ident, a: &Action, j: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<String, ActError> {
+                self.0.change(pid, who, a, j)
+            }
+            fn undo(&mut self, pid: u32, who: Ident, a: &Action, b: &str) -> Result<(), ActError> {
+                let g = safety::AcGuard { installed: vec!["vgk".into()], running: vec!["vgk".into()], pids: [pid].into(), ..Default::default() };
+                if self.1 { Err(ActError::Os(g.refuse(pid, "app.exe", 0, 0).unwrap())) } else { self.0.undo(pid, who, a, b) }
+            }
+            fn end(&mut self, _: u32, _: Ident, _: &mut dyn FnMut() -> Result<(), String>) -> Result<(), ActError> {
+                Ok(())
+            }
+            fn paused(&self, _: u32) -> Option<bool> {
+                Some(self.1)
+            }
+            fn still(&self, pid: u32, who: Ident, since: u64) -> Option<bool> {
+                self.0.still(pid, who, since)
+            }
+        }
+        let clock = std::rc::Rc::new(std::cell::Cell::new(50.0));
+        let mut wall = 1_000u64;
+        let mut e = Enforcer::new(Ac(FakeActuator { before: Some("0x20,2".into()), ..Default::default() }, true), 1);
+        let c = clock.clone();
+        e.clock = Box::new(move || c.get());
+        e.act(Mode::Live, "calm", &t(100), Action::Restrain(Restraint::Calm), "r", &[], 5);
+        e.undo_all(10, "over");
+        for s in 0..400 {
+            e.give_back_refused(25 + s * 15, false, &|_| Some(SLOWED));
+        }
+        assert!(e.refused().len() == 1 && e.needs_owner().is_empty(), "it waits for the anti-cheat");
+        let held = |e: &Enforcer<Ac>| e.needs_owner().iter().map(|x| (x.pid, manual_fix(x))).collect::<Vec<_>>();
+        let told = [(100, "restart app.exe (its priority resets); an anti-cheat blocks Paceline for now, and it keeps trying".to_string())];
+        // (the clock on the wall is set forth and back meanwhile: only the one nobody can set counts)
+        let mut look = |e: &mut Enforcer<Ac>, s: u64, prio| {
+            clock.set(clock.get() + s as f64);
+            wall += if wall % 2 == 0 { 86_401 } else { 15 };
+            e.give_back_refused(wall, true, &|_| Some(prio))
+        };
+        look(&mut e, 585, SLOWED);
+        assert!(held(&e).is_empty(), "not yet 10 minutes");
+        look(&mut e, 15, SLOWED);
+        assert_eq!(held(&e), told);
+        // another program lowers it further: nothing is refused then, so the 10 minutes begin anew
+        look(&mut e, 15, (0x40, 2, 4));
+        assert!(held(&e).is_empty() && e.refused().len() == 1);
+        look(&mut e, 15, SLOWED);
+        look(&mut e, 599, SLOWED);
+        assert!(held(&e).is_empty());
+        look(&mut e, 1, SLOWED);
+        assert_eq!(held(&e), told);
+        // tried on all the while: it works once the anti-cheat is gone, and leaves the list
+        e.act.1 = false;
+        assert_eq!(look(&mut e, 15, SLOWED)[0].kind, "undo");
+        assert!(held(&e).is_empty() && e.refused().is_empty() && could_not_undo(&e.drain()).is_empty());
+        // or the program ends
+        e.act.1 = true;
+        e.act.0.procs = Some([(100, ("app.exe".to_string(), 1100))].into());
+        e.act(Mode::Live, "calm", &t(100), Action::Restrain(Restraint::Calm), "r", &[], 5);
+        e.undo_all(10, "over");
+        look(&mut e, 600, SLOWED);
+        assert_eq!(held(&e), told);
+        e.act.0.procs = Some(Default::default());
+        assert_eq!(look(&mut e, 15, SLOWED)[0].kind, "dropped");
+        assert!(held(&e).is_empty() && could_not_undo(&e.drain()).is_empty());
+        e.act.0.procs = None;
+        e.act.0.undone.clear();
+        e.act(Mode::Live, "calm", &t(100), Action::Restrain(Restraint::Calm), "r", &[], 5);
+        e.undo_all(10, "over");
+        // set back by hand meanwhile: closed in the journal too
+        let out = e.give_back_refused(9_000, false, &|_| Some((0x20, 2, 5)));
+        assert!(out.len() == 1 && out[0].kind == "dropped" && out[0].reason.contains("no longer in place"), "{out:?}");
+        assert!(could_not_undo(&e.drain()).is_empty() && e.act.0.undone.is_empty());
+        // no creation time on record, and a paused program that is protected now: told at once, until the owner has done it
+        let row = |id: u64, exe: &str, created: u64, action: Action| Entry { id, ts: 7, kind: "live".into(), feature: "hold".into(), pid: 100 + id as u32, exe: exe.into(), action, reason: "r".into(), before: "0x20".into(), undo_of: None, created };
+        let mut e = Enforcer::new(Ac(FakeActuator::default(), true), 50);
+        let mut log = vec![row(1, "old.exe", 0, Action::Priority(Priority::Idle)), row(2, "vgc.exe", 9, Action::Suspend)];
+        log.extend(e.replay(&log.clone(), 1_000));
+        assert_eq!(e.needs_owner().iter().map(|x| x.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(e.give_back_refused(1_015, false, &|_| Some((0x40, 2, 5))).is_empty() && e.needs_owner().len() == 2);
+        let mut e = Enforcer::new(Ac(FakeActuator::default(), true), 80);
+        e.replay(&log, 2_000);
+        assert_eq!(e.needs_owner().len(), 2, "after a restart too");
+        e.act.1 = false;
+        assert_eq!(e.give_back_refused(2_015, false, &|_| Some((0x20, 2, 5))).len(), 2);
+        log.extend(e.drain());
+        assert!(e.needs_owner().is_empty() && could_not_undo(&log).is_empty() && e.act.0.undone.is_empty());
+    }
+    /// Another program lowers a slowed one further while the undo is refused, and later gives it back at our value: then it is
+    /// put back. Until then nothing is written to it, nothing is settled and the owner is not asked. It settles when somebody
+    /// raised it to what it was, or higher, and it is never raised above that.
+    #[test]
+    fn what_another_program_lowered_further_is_kept_until_our_value_is_back() {
+        use crate::safety::{IoPriority, Priority};
+        type Now = (u32, u32, u32);
+        let restrain = Action::Restrain;
+        // the change, its undo value, our value, what others may lower it to, what is no less than before
+        let cases: Vec<(Action, &str, Now, Vec<Now>, Vec<Now>)> = vec![
+            (restrain(Restraint::Calm), "0x20,2", SLOWED, vec![(0x40, 2, 4), (0x40, 2, 2), (0x4000, 2, 1), (0x40, 0, 1)], vec![(0x20, 2, 5), (0x80, 2, 5)]),
+            (restrain(Restraint::Light), "0x8000,2", (0x4000, 2, 5), vec![(0x40, 2, 5), (0x20, 2, 5)], vec![(0x8000, 2, 5), (0x80, 2, 5)]),
+            (restrain(Restraint::Full), "0x20,2", (0x40, 0, 2), vec![(0x40, 0, 1), (0x4000, 0, 2), (0x40, 1, 2)], vec![(0x20, 2, 5), (0x8000, 2, 5)]),
+            (Action::Priority(Priority::BelowNormal), "0x20", SLOWED, vec![(0x40, 2, 4)], vec![(0x20, 2, 4), (0x8000, 2, 4)]),
+            (Action::IoPriority(IoPriority::Low), "2", (0x20, 1, 5), vec![(0x20, 0, 5)], vec![(0x20, 2, 5), (0x20, 3, 5)]),
+        ];
+        for (a, before, ours, lower, fine) in cases {
+            let start = || {
+                let mut e = Enforcer::new(FakeActuator { before: Some(before.into()), ..Default::default() }, 1);
+                e.act(Mode::Live, "calm", &t(100), a.clone(), "r", &[], 5);
+                e.act.fail_undo = true;
+                e.undo_all(10, "over");
+                e.act.fail_undo = false;
+                e
+            };
+            for l in &lower {
+                let mut e = start();
+                assert!(looks(&mut e, 25, 1_200, &|_| Some(*l)).is_empty() && e.act.undone.is_empty(), "{a:?} {l:?}");
+                assert!(e.refused().len() == 1 && e.needs_owner().is_empty(), "{a:?} {l:?}");
+                // a restart of the engine keeps it too
+                let log = e.drain();
+                let mut e = Enforcer::new(FakeActuator::default(), 50);
+                e.replay(&log, 2_000);
+                assert!(looks(&mut e, 2_000, 60, &|_| Some(*l)).is_empty() && e.act.undone.is_empty());
+                assert_eq!(looks(&mut e, 2_100, 15, &|_| Some(ours)).iter().map(|x| (x.kind.as_str(), x.before.as_str())).collect::<Vec<_>>(), [("undo", before)], "{a:?} {l:?}");
+            }
+            for f in fine {
+                let mut e = start();
+                let out = looks(&mut e, 25, 15, &|_| Some(f));
+                assert!(out.len() == 1 && out[0].kind == "dropped" && e.act.undone.is_empty() && e.refused().is_empty(), "{a:?} {f:?} {out:?}");
+            }
+        }
+        // what somebody raised stays when the rest is put back; a rule that raised a program is told by its own value only
+        let put_back = |a: Action, before: &str, now: Now| {
+            let mut e = Enforcer::new(FakeActuator { before: Some(before.into()), ..Default::default() }, 1);
+            e.act(Mode::Live, "calm", &t(100), a, "r", &[], 5);
+            e.act.fail_undo = true;
+            e.undo_all(10, "over");
+            e.act.fail_undo = false;
+            let out = looks(&mut e, 25, 0, &|_| Some(now));
+            (out[0].kind.clone(), e.act.undone.pop().map(|u| u.2))
+        };
+        assert_eq!(put_back(restrain(Restraint::Calm), "0x20,2", (0x80, 2, 4)), ("undo".into(), Some("0x80,2".into())));
+        assert_eq!(put_back(restrain(Restraint::Calm), "0x20,2,3", (0x4000, 2, 5)), ("undo".into(), Some("0x20,2,3".into())), "what the undo of a newer change of ours left");
+        assert_eq!(put_back(restrain(Restraint::Calm), "0x20,2,3", (0x20, 2, 5)), ("dropped".into(), None));
+        assert_eq!(put_back(Action::Priority(Priority::High), "0x20", (0x80, 2, 5)), ("undo".into(), Some("0x20".into())));
+        assert_eq!(put_back(Action::Priority(Priority::High), "0x20", (0x4000, 2, 5)), ("dropped".into(), None));
+        // cores: fewer of ours, or others, are kept; all of its own back settles
+        for (now, kind) in [("1,2", Some("undo")), ("1", None), ("5", None), ("", Some("dropped")), ("1,2,3,4", None)] {
+            let mut e = Enforcer::new(FakeActuator { before: Some(String::new()), ..Default::default() }, 1);
+            e.act(Mode::Live, "calm", &t(100), Action::CpuSets(vec![1, 2]), "r", &[], 5);
+            e.act.fail_undo = true;
+            e.undo_all(10, "over");
+            (e.act.fail_undo, e.act.before) = (false, Some(now.into()));
+            assert_eq!(looks(&mut e, 25, 0, &|_| None).first().map(|x| x.kind.as_str()), kind, "{now}");
+            assert_eq!(e.refused().len(), kind.is_none() as usize);
+        }
+    }
+    /// A pause and the power plan are tried again too; a plan somebody chose since stays.
+    #[test]
+    fn a_refused_pause_and_power_plan_are_tried_again() {
+        let mut e = Enforcer::new(FakeActuator { before: Some(crate::actuate::HIGH_PERFORMANCE.into()), ..Default::default() }, 1);
+        e.act(Mode::Live, "hold", &Target { own_job: true, ..t(100) }, Action::Suspend, "game", &[], 5);
+        e.act(Mode::Live, "power", &t(0), Action::PowerPlan("high_performance".into()), "load", &[], 5);
+        e.act.fail_undo = true;
+        assert!(e.undo_all(10, "over").iter().all(|x| x.kind == UNRESTORABLE));
+        let log = e.drain();
+        e.act.fail_undo = false;
+        assert_eq!(looks(&mut e, 25, 0, &|_| None).iter().filter(|x| x.kind == "undo").count(), 2);
+        let mut e = Enforcer::new(FakeActuator { before: Some(crate::actuate::BALANCED.into()), ..Default::default() }, 50);
+        e.replay(&log, 100);
+        let out = looks(&mut e, 100, 0, &|_| None);
+        assert!(out.iter().any(|x| x.kind == "dropped" && x.pid == 0) && e.act.undone.len() == 1 && e.refused().is_empty(), "{out:?}");
     }
 
     /// Many programs in one line: written before the first change; one that is refused, or gone by the time its turn comes,

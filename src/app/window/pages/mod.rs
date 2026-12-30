@@ -124,10 +124,10 @@ fn banners(a: &App) -> Vec<Node> {
         };
         v.push(banner(C::Bad, words, start.then(|| start_button(a, "banner-start", "Start Paceline"))));
     }
-    let n = list(&d.st()["could_not_undo"]).len();
     // a banner would push the chart down; the header and a card say it there
-    if n > 0 && !says_acts(a) {
-        v.push(banner(C::Warn, format!("{} could not be undone by Paceline. {}", count(n, "change"), if a.page == DETAILS { "Each one below says how to fix it by hand." } else { "Details says how to fix each one by hand." }), (a.page != DETAILS).then(|| secondary("banner-stuck", "See how to fix", |a| a.show_page(DETAILS)))));
+    let stuck = if says_acts(a) { vec![] } else { overview::stuck(d.st()) };
+    if !stuck.is_empty() {
+        v.push(banner(C::Warn, stuck.into_iter().map(|(t, w)| format!("{t}. {w}")).collect::<Vec<_>>().join(" "), None));
     }
     v
 }

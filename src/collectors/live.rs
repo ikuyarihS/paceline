@@ -597,6 +597,25 @@ pub(crate) fn memory_priority(h: HANDLE) -> u32 {
     unsafe { GetProcessInformation(h, ProcessMemoryPriority, &mut mem as *mut u32 as *mut c_void, 4) };
     mem
 }
+/// (what is set on the process itself, whether it is on) of its power throttling, a bit each: 1 is the efficiency mode, 4 the
+/// timer; (0, 0) = Windows decides.
+pub(crate) fn throttling(h: HANDLE) -> Option<(u32, u32)> {
+    use windows_sys::Win32::System::Threading::{GetProcessInformation, ProcessPowerThrottling};
+    let mut v = [1u32, 0, 0];
+    (unsafe { GetProcessInformation(h, ProcessPowerThrottling, v.as_mut_ptr() as *mut c_void, 12) } != 0).then_some((v[1], v[2]))
+}
+/// The efficiency mode of a process now, query-only rights: `actuate::eco_of`.
+pub fn eco(pid: u32) -> Option<u32> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if null(h) {
+            return None;
+        }
+        let v = throttling(h);
+        CloseHandle(h);
+        v.map(crate::actuate::eco_of)
+    }
+}
 /// (priority class, I/O priority, memory priority) of a process now, query-only rights.
 pub fn priorities(pid: u32) -> Option<(u32, u32, u32)> {
     use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
@@ -701,9 +720,20 @@ extern "system" {
     fn NtQuerySystemInformation(class: i32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
 }
 
+#[cfg(test)]
+thread_local! {
+    static SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// How often this thread read the list of all processes.
+#[cfg(test)]
+pub fn snapshots() -> usize {
+    SNAPSHOTS.with(|c| c.get())
+}
 /// Every process with its CPU, disk, page-in and memory counters in ONE call (SystemProcessInformation): nothing is
 /// opened, so it costs little with hundreds of processes and never waits for a disk. Empty when Windows refuses.
 pub fn snapshot() -> Vec<Snap> {
+    #[cfg(test)]
+    SNAPSHOTS.with(|c| c.set(c.get() + 1));
     let mut out = Vec::new();
     let mut buf: Vec<u64> = vec![0; 96 * 1024];
     let mut need = 0u32;

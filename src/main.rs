@@ -405,12 +405,17 @@ fn status(root: &Path) -> Result<(), String> {
         Some(m) => println!("last self-meter: {m}"),
         None => println!("last self-meter: none yet (budget unproven)"),
     }
-    // changes Paceline could not undo, with the manual fix
-    let stuck = paceline::shadow::could_not_undo(&journal);
-    println!("changes Paceline could not undo: {}", stuck.len());
-    for e in stuck {
-        println!("  {} (pid {}): {:?} - {}", e.exe, e.pid, e.action, paceline::shadow::manual_fix(e));
-    }
+    // changes Paceline could not undo, of programs that still run: those the page lists, with what to do, and those that wait
+    let act = paceline::actuate::WinActuator::default();
+    let left: Vec<_> = paceline::shadow::left_in_place(&journal).into_iter().map(|x| x.0).filter(|e| !paceline::shadow::gone(&act, e)).collect();
+    let page = paceline::bus::http(cfg.view.port, "GET", "/api/status", "", 2).ok().and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok()).map(|r| r["status"].clone());
+    // (another folder's engine can answer on the port)
+    let page = page.filter(|s| s["root"].as_str().is_some_and(|r| Path::new(r) == root || std::fs::canonicalize(r).ok().is_some_and(|r| std::fs::canonicalize(root).ok() == Some(r))));
+    let (need, wait) = paceline::shadow::stuck_lines(&left, page.as_ref());
+    println!("changes that need your action: {}", need.len());
+    need.iter().for_each(|l| println!("  {l}"));
+    println!("changes that wait, nothing for you to do: {}{}", wait.len(), if wait.is_empty() { "" } else if page.is_some() { " (Paceline tries again by itself)" } else { " (Paceline is off or does not answer; it goes on with them when it runs)" });
+    wait.iter().for_each(|l| println!("  {l}"));
     println!("store {} bytes", store.total_bytes());
     Ok(())
 }

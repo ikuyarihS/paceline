@@ -27,6 +27,29 @@ pub fn never_note(day: &str) -> String {
     format!("{NEVER_NOTE}, {APP_NOTE} on {day}")
 }
 
+/// The note of a rule the app wrote: the day, and what the rule does.
+fn own_note(r: &Rule, day: &str) -> String {
+    if is_never(r) {
+        never_note(day)
+    } else if r.priority.as_deref() == Some("high") && r.exclude_restraint && r.cpu_set.is_some() {
+        app_note(day)
+    } else {
+        let g = gets(r).join(", ").to_lowercase();
+        format!("{APP_NOTE} on {day}: {}", if g.is_empty() { "nothing set yet" } else { &g })
+    }
+}
+/// The day in the note, when the note is the app's own and nobody wrote into it: it follows what the rule does.
+fn own_day(r: &Rule) -> Option<String> {
+    since(r).filter(|d| r.note == never_note(d) || r.note == app_note(d) || r.note == own_note(r, d))
+}
+/// The note of a rule as it was (the window's Undo).
+pub fn set_note(c: &Config, raw: &str, note: &str) -> Result<Config, String> {
+    let name = exe_name(raw)?;
+    let mut n = c.clone();
+    n.rules.iter_mut().find(|r| same(&r.name, &name)).ok_or(format!("no rule for {name}"))?.note = note.into();
+    Ok(n)
+}
+
 /// The day a rule was added, from its note ("... on YYYY-MM-DD ..."); None for a hand-written rule.
 pub fn since(r: &Rule) -> Option<String> {
     r.note.match_indices(" on ").find_map(|(i, _)| {
@@ -176,7 +199,7 @@ pub fn always(c: &Config, raw: &str, cpu: &str, today: &str) -> Result<Config, S
     n.exclusions.retain(|x| !same(x, &name));
     let (old, r) = match take(&mut n, &name) {
         Some((i, mut r)) => {
-            if r.note.is_empty() || r.note.starts_with(NEVER_NOTE) {
+            if r.note.is_empty() || r.note.starts_with(NEVER_NOTE) || own_day(&r).is_some() {
                 r.note = app_note(&since(&r).unwrap_or_else(|| today.to_string()));
             }
             r.priority = Some("high".into());
@@ -223,6 +246,7 @@ pub fn edit(c: &Config, raw: &str, priority: Option<&str>, cores: Option<&str>, 
     let name = exe_name(raw)?;
     let mut n = c.clone();
     let (old, mut r) = take(&mut n, &name).ok_or(format!("no rule for {name}"))?;
+    let day = own_day(&r);
     if let Some(p) = priority {
         r.priority = (!p.is_empty()).then(|| p.to_string());
     }
@@ -231,6 +255,9 @@ pub fn edit(c: &Config, raw: &str, priority: Option<&str>, cores: Option<&str>, 
     }
     if let Some(b) = never_slowed {
         r.exclude_restraint = b;
+    }
+    if let Some(d) = day {
+        r.note = own_note(&r, &d);
     }
     // the edited rule wins for its app(s), never over another app's own rule
     put(&mut n, r, Some(old));
@@ -397,10 +424,12 @@ pub fn list(c: &Config, gl: &GoalsCfg, journal: &[Entry], running: &[String], no
         let why = format!("rule {}", r.name);
         let last = live.iter().filter(|e| e.reason == why).map(|e| e.ts).max();
         let always = r.priority.as_deref() == Some("high") && r.exclude_restraint;
-        let (kind, got) = if is_never(r) { ("never", vec!["no rule changes it".to_string(), "never slowed".into()]) } else { (if always { "always" } else { "custom" }, gets(r)) };
+        // (its name is on the Never touch list too: the engine passes the rule over, governor::acting_rule)
+        let out = c.exclusions.iter().any(|x| name_matches(x, &r.name));
+        let (kind, got) = if out || is_never(r) { ("never", vec!["no rule changes it".to_string(), "never slowed".into()]) } else { (if always { "always" } else { "custom" }, gets(r)) };
         rows.push(json!({
             "name": r.name, "kind": kind, "from": origin(r),
-            "gets": got, "priority": r.priority, "cpu_set": r.cpu_set, "never_slowed": r.exclude_restraint,
+            "gets": got, "priority": r.priority, "cpu_set": r.cpu_set, "never_slowed": out || r.exclude_restraint, "note": r.note,
             "added": since(r), "last_applied": last, "running": is_running(&r.name),
         }));
     }
@@ -588,6 +617,37 @@ mod tests {
         // a protected or anti-cheat name is refused by the shared validator
         assert!(!validate(&always(&base, "lsass.exe", "ALL", "2026-12-21").unwrap()).is_empty());
         assert!(exe_name("  ").is_err());
+    }
+
+    /// The app's own note follows what the rule does, with its day; a note of the owner or of an import stays; `set_note`
+    /// gives back any note exactly.
+    #[test]
+    fn a_note_says_what_its_rule_does() {
+        let note = |c: &Config| c.rules[0].note.clone();
+        let n = never(&Config::default(), "a.exe", "2026-12-21").unwrap();
+        let slow = edit(&n, "a.exe", Some("below_normal"), None, Some(false)).unwrap();
+        assert_eq!(note(&slow), "added in the app on 2026-12-21: below normal priority");
+        assert!(origin(&slow.rules[0]) == "app" && since(&slow.rules[0]).as_deref() == Some("2026-12-21"));
+        assert_eq!(note(&edit(&slow, "a.exe", Some(""), None, Some(true)).unwrap()), note(&n));
+        assert_eq!(note(&always(&slow, "a.exe", "ALL", "2026-12-30").unwrap()), app_note("2026-12-21"));
+        let a = always(&Config::default(), "a.exe", "ALL", "2026-12-21").unwrap();
+        assert_eq!(note(&edit(&a, "a.exe", Some("normal"), None, None).unwrap()), "added in the app on 2026-12-21: normal priority, all cores, never slowed");
+        for own in ["mine", "imported from rules ini on 2026-12-21", "never touch, added in the app on 2026-12-21, for the kids", ""] {
+            let c = set_note(&n, "A.exe", own).unwrap();
+            assert_eq!(note(&edit(&c, "a.exe", Some("below_normal"), None, Some(false)).unwrap()), own);
+        }
+        // taken away and put back by Undo on another day
+        let back = edit(&never(&remove(&slow, "a.exe").unwrap(), "a.exe", "2026-12-31").unwrap(), "a.exe", Some("below_normal"), None, Some(false)).unwrap();
+        assert!(back != slow && set_note(&back, "a.exe", &note(&slow)).unwrap() == slow);
+        assert!(set_note(&back, "b.exe", "x").is_err());
+    }
+    /// A rule whose program is on the Never touch list too: the engine passes it over, so the list calls it that.
+    #[test]
+    fn a_rule_the_engine_passes_over_is_listed_so() {
+        let c = Config { rules: vec![Rule { name: "tool1.exe".into(), priority: Some("below_normal".into()), note: "mine".into(), ..Default::default() }], exclusions: vec!["tool*.exe".into()], ..Default::default() };
+        assert!(crate::governor::acting_rule(&c, "tool1.exe").is_none());
+        let v = list(&c, &GoalsCfg::default(), &[], &[], 1, "ALL", false);
+        assert_eq!((v["rules"][0]["kind"].as_str(), v["rules"][0]["never_slowed"].as_bool(), v["rules"][0]["note"].as_str()), (Some("never"), Some(true), Some("mine")));
     }
 
     #[test]

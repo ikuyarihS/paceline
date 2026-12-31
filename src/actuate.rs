@@ -261,6 +261,8 @@ pub fn restraint_memory(before: &str) -> u32 {
 
 #[cfg(windows)]
 pub use win::{empty_memory, not_lowered, RamLimits, WinActuator};
+#[cfg(windows)]
+pub(crate) use win::WRITE_ACCESS;
 #[cfg(test)]
 pub(crate) use win::raw_own;
 
@@ -285,7 +287,7 @@ mod win {
     pub fn write_opens() -> usize {
         WRITE_OPENS.with(|c| c.get())
     }
-    const WRITE_ACCESS: u32 = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SUSPEND_RESUME;
+    pub(crate) const WRITE_ACCESS: u32 = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SUSPEND_RESUME;
 
     type NtOne = unsafe extern "system" fn(*mut c_void) -> i32;
     type NtSet = unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;

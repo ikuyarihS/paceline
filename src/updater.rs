@@ -483,6 +483,10 @@ pub const NET_ERR: &str = "download failed";
 pub struct Status {
     /// checking | up_to_date | downloading | ready | waiting_game | waiting_jobs | applying | error | no_key
     pub state: String,
+    /// With waiting_game: the game is closed, but what its hold had paused still waits for the quiet minute or is let go a
+    /// few at a time. No state of its own: a window older than this engine takes one it does not know for "ready".
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub game_closed: bool,
     /// The update's version (downloading, ready, waiting_game, waiting_jobs, applying).
     pub version: String,
     /// 0 to 100 while downloading.
@@ -507,7 +511,7 @@ pub fn write_status(root: &Path, s: &Status) {
 /// The status a downloaded update waits in: ready, or waiting for the game to close.
 pub fn ready_status(st: &UpdateState, gaming: bool, now: u64) -> Option<Status> {
     let v = st.ready.clone()?;
-    Some(Status { state: if gaming { WAITING_GAME } else { READY }.into(), version: v, progress: 100.0, notes: st.ready_notes.clone(), error: String::new(), ts: now })
+    Some(Status { state: if gaming { WAITING_GAME } else { READY }.into(), version: v, progress: 100.0, notes: st.ready_notes.clone(), ts: now, ..Default::default() })
 }
 
 /// The status to write at an engine start, if the saved one no longer holds: a waiting update is

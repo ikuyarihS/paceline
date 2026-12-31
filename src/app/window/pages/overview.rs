@@ -1,5 +1,5 @@
-//! The Overview: what Paceline is doing, what is affected, what needs the owner. A status card with four counts, "Did your
-//! PC choke today?", the restart of Explorer, what is paused, Needs your action and Needs your attention, a tile per part and plugin, what is
+//! What the tiles of the Overview open (around.rs): what Paceline is doing, what is affected, what needs the owner. A status
+//! card with four counts, "Did your PC choke today?", the restart of Explorer, what is paused, Needs your action and Needs your attention, a tile per part and plugin, what is
 //! changed now, the last day's changes and undos, and Paceline's own cost. Data: the engine's status while it answers, and
 //! the files on disk always, so the page says what is true while Paceline is off. The load card is busy.rs.
 use super::super::charts::*;
@@ -50,29 +50,9 @@ pub fn open_now(a: &App) -> Vec<Arc<JRow>> {
     a.d.ov.open.iter().filter(|r| a.d.up || !r.by_handle).cloned().collect()
 }
 
-pub fn page(a: &App) -> Node {
-    let st = status(a);
-    let (acts, notes) = (actions(a), notes(a));
-    // first: only the banners stand above it (a lost engine; in a narrow window also a change that could not be undone)
-    let mut v = vec![busy::page(a), hero(a, &acts, &notes)];
-    v.extend(choke(a, st));
-    v.extend(stuck_card(a, st));
-    v.push(explorer(a));
-    v.extend(paused(a, st));
-    v.push(two(0.5, card("Needs your action", vec![items(acts, true)]), card("Needs your attention", vec![items(notes, false)])));
-    v.extend(care::jobs_card(a, st));
-    v.extend(care::ram_card(a, st));
-    v.push(rules::overview_card(a));
-    v.push(doing(a, st));
-    v.push(two(0.5, impacted(a), day_card(a)));
-    v.push(health(a));
-    v.push(legend());
-    colg(SP4, v)
-}
-
 // ---------- the status card ----------
 
-fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
+pub fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
     let (d, st) = (&a.d, status(a));
     let modes = &st["modes"];
     let live = modes.as_object().is_some_and(|m| m.values().any(|v| v == "live"));
@@ -225,7 +205,7 @@ pub fn actions(a: &App) -> Vec<Item> {
     let u = &d.upd;
     if u.is_ready() {
         let waits = u.waits();
-        v.push(Item::new(if u.state == "waiting_jobs" { format!("Update {} waits until your paused jobs go on", u.version) } else if waits { format!("Update {} waits until your game closes", u.version) } else { format!("Update {} is ready", u.version) }, "Downloaded and checked. It installs on Restart to update, or by itself the next time Paceline starts.", if waits { "" } else { "Restart to update" }, |a| ask_update(a, "apply")));
+        v.push(Item::new(if u.state == "waiting_jobs" { format!("Update {} waits until your paused jobs go on", u.version) } else if u.state == "game_closed" { format!("Update {} follows as soon as your paused programs run again", u.version) } else if waits { format!("Update {} waits until your game closes", u.version) } else { format!("Update {} is ready", u.version) }, "Downloaded and checked. It installs on Restart to update, or by itself the next time Paceline starts.", if waits { "" } else { "Restart to update" }, |a| ask_update(a, "apply")));
     }
     let p = &st["promotion"];
     if st["modes"]["restraint"] == "shadow" && p.is_object() && !yes(&p["auto"]) && !yes(&p["forced_live"]) {
@@ -234,7 +214,7 @@ pub fn actions(a: &App) -> Vec<Item> {
     v
 }
 /// Only what can be acted on; each is worked out from its cause at every look, so it clears when the cause is gone.
-fn notes(a: &App) -> Vec<Item> {
+pub fn notes(a: &App) -> Vec<Item> {
     let (d, st, now) = (&a.d, status(a), a.time());
     let mut v = Vec::new();
     if yes(&st["over_budget"]) {
@@ -304,7 +284,7 @@ fn dismiss(a: &mut App, key: &str) {
         })
     }, |_, _| {});
 }
-fn items(v: Vec<Item>, act: bool) -> Node {
+pub fn items(v: Vec<Item>, act: bool) -> Node {
     if v.is_empty() {
         return row(SP3, vec![check_icon(true), text(if act { "Nothing needs your action. Paceline handles the rest." } else { "Nothing needs your attention." }, MD, C::T1).star()]).m(0.0, SP1, 0.0, SP1);
     }
@@ -400,7 +380,7 @@ fn slowed_words(c: &Value, cur: &Value) -> Option<String> {
 }
 /// How often, what Paceline did, and the measured delay before and after: the engine's own figures (src/pressure.rs), so
 /// no benefit is claimed that was not measured. An engine from before this part: no card, never a made-up "no".
-fn choke(a: &App, st: &Value) -> Option<Node> {
+pub fn choke(a: &App, st: &Value) -> Option<Node> {
     let c = &st["choke"];
     if !c.is_object() || !a.d.on {
         return None;
@@ -498,7 +478,7 @@ fn choke(a: &App, st: &Value) -> Option<Node> {
 // ---------- an app in front that does not respond ----------
 
 /// Seen, not done: when an app in front did not respond, for how long, and how it went on. No card on a day without one.
-fn stuck_card(a: &App, st: &Value) -> Option<Node> {
+pub fn stuck_card(a: &App, st: &Value) -> Option<Node> {
     let (now, x) = (a.time(), &st["stuck"]);
     let today = |e: &&Value| local(ts(e)).day == local(now).day || num(&e["end"]).is_some_and(|t| local(t).day == local(now).day);
     let all = list(&x["past"]);
@@ -540,7 +520,7 @@ fn stuck_card(a: &App, st: &Value) -> Option<Node> {
 // ---------- restart Explorer ----------
 
 /// The same code as `paceline explorer restart` (src/explorer.rs). The first click asks, in place (no dialog).
-fn explorer(a: &App) -> Node {
+pub fn explorer(a: &App) -> Node {
     let runs = a.busy("explorer");
     if a.l.explorer_ask && !runs {
         let copy = if a.headless { a.l.explorer_copy } else { paceline::explorer::copying() };
@@ -584,7 +564,7 @@ pub fn paused_why(g: &Value) -> String {
     let t = if w.starts_with("quiet window") { "what it waited for has ended, and a quiet minute comes first".into() } else { plain_why(s(&g["part"]), w).replace("a game was running", "a game is running").replace("a recording was on", "a recording is on") };
     format!("{}.", cap(&t))
 }
-fn paused(a: &App, st: &Value) -> Option<Node> {
+pub fn paused(a: &App, st: &Value) -> Option<Node> {
     let g = paused_groups(st);
     if g.is_empty() {
         return None;
@@ -611,7 +591,7 @@ fn paused(a: &App, st: &Value) -> Option<Node> {
 
 // ---------- what it is doing ----------
 
-fn doing(a: &App, st: &Value) -> Node {
+pub fn doing(a: &App, st: &Value) -> Node {
     let (d, now) = (&a.d, a.time());
     let modes = &st["modes"];
     let mut v = Vec::new();
@@ -683,7 +663,7 @@ fn groups(open: &[Arc<JRow>]) -> Vec<Group> {
     v.sort_by(|a, b| newest(b).total_cmp(&newest(a)));
     v
 }
-fn impacted(a: &App) -> Node {
+pub fn impacted(a: &App) -> Node {
     let (d, now) = (&a.d, a.time());
     let g = groups(&open_now(a));
     let sub = if g.is_empty() && d.ov.unread {
@@ -728,7 +708,7 @@ fn mix(h: &[usize; DAY_KINDS.len()]) -> Vec<(C, usize)> {
     n.sort_by_key(|x| OUTCOMES.iter().position(|o| *o == x.0).unwrap_or(99));
     n.into_iter().map(|(k, n)| (fill(k), n)).collect()
 }
-fn day_card(a: &App) -> Node {
+pub fn day_card(a: &App) -> Node {
     let from = a.time() - 86400.0;
     // counted in one pass: a bad day has a hundred thousand rows, and this is made at every look
     let mut hours = [[0usize; DAY_KINDS.len()]; 24];
@@ -759,7 +739,7 @@ fn day_card(a: &App) -> Node {
 
 pub const BUDGET_CPU: f64 = 0.5;
 pub const BUDGET_RAM: f64 = 80.0;
-fn health(a: &App) -> Node {
+pub fn health(a: &App) -> Node {
     let m = &a.d.ov.meter;
     let on = a.d.on;
     let sub = match m.last() {
@@ -792,7 +772,7 @@ pub fn swatch(role: C, word: &str, shape: &'static str) -> Node {
         _ => c.round(r, 2.0, role),
     }).w(w).mid(), text(word, SM, C::T2).star().mid()])
 }
-fn legend() -> Node {
+pub fn legend() -> Node {
     let bands = |b: &charts::Band, w: [&str; 3]| b.words().into_iter().zip(w).map(|(t, w)| format!("{w}: {t}")).collect::<Vec<_>>();
     let (load, temp, ram) = (bands(&charts::LOAD, ["Light", "Medium", "Busy"]), bands(&charts::TEMP, ["Cool", "Warm", "Hot"]), bands(&charts::RAM, ["Fine", "Filling up", "Nearly full"]));
     let groups: Vec<(&str, Vec<(C, &str, &'static str)>)> = vec![
@@ -856,6 +836,7 @@ mod tests {
                 RAN.fetch_add(1, SeqCst);
                 Ok("back".into())
             };
+            a.l.sheet = Some(around::EXPLORER);
             a.build();
             assert!(a.rect("explorer-now").is_none());
             a.press("explorer-ask");
@@ -896,9 +877,13 @@ mod tests {
         (a.d.tried, a.d.up, a.d.ever, a.d.now) = (true, true, true, Some(1_800_000_000.0));
         a.d.reply = serde_json::json!({"status": status});
         a.d.ov = Arc::new(super::super::super::history::Overview { unread, ..Default::default() });
-        a.build();
+        // the orbit, and all that its tiles open
         let mut o = String::new();
-        all(&a.root, &mut o);
+        for i in std::iter::once(None).chain((0..around::SHEETS.len()).map(Some)) {
+            a.l.sheet = i;
+            a.build();
+            all(&a.root, &mut o);
+        }
         o
     }
     fn overloaded(kinds: &[&str]) -> Value {

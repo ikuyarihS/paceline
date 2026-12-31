@@ -40,7 +40,7 @@ fn friendly(n: &str) -> &str {
 fn nice(g: &Group) -> String {
     format!("{}{}", friendly(&g.name), if g.count > 1 { format!(" ({} copies)", g.count) } else { String::new() })
 }
-fn prio_words(p: &str) -> String {
+pub fn prio_words(p: &str) -> String {
     p.strip_prefix("Mixed: ").map_or(format!("{p} priority"), |m| format!("Mixed priority ({m})"))
 }
 fn prio_hint(p: &str) -> &'static str {
@@ -54,8 +54,13 @@ fn prio_hint(p: &str) -> &'static str {
     }
 }
 /// A program's kind now: a game that runs is one whatever its name says, but never your own jobs.
-fn kind_of(g: &Group, games: &[String]) -> String {
+pub fn kind_of(g: &Group, games: &[String]) -> String {
     if g.cat != "jobs" && games.iter().any(|x| x.eq_ignore_ascii_case(&g.name)) { "games".into() } else { g.cat.clone() }
+}
+
+/// The kind of a program of that name, when it runs.
+pub fn kind_of_name<'a>(a: &'a App, exe: &str) -> &'a str {
+    a.d.procs.groups.iter().find(|g| g.name.eq_ignore_ascii_case(exe)).map_or("apps", |g| g.cat.as_str())
 }
 
 pub fn page(a: &App) -> Node {
@@ -208,8 +213,11 @@ fn programs(a: &App) -> Node {
     let mut keys: Vec<Node> = kinds.iter().filter(|k| k.2 >= 0.05).map(|k| overview::swatch(k.0, &format!("{}: {} cores", k.1, cores(k.2)), "box").hug_text()).collect();
     keys.push(overview::swatch(C::Line, &format!("Free: {} cores", cores((n as f64 - total).max(0.0))), "box").hug_text());
     v.push(wrap(SP4, SP1, keys).bot(SP3));
-    let show: Vec<&Group> = p.groups.iter().filter(|g| g.cores >= 0.01).take(12).collect();
-    let rest = &p.groups[show.len()..];
+    let mut show: Vec<&Group> = p.groups.iter().filter(|g| g.cores >= 0.01).take(12).collect();
+    let lim = show.last().map(|g| cores(g.cores)).unwrap_or_default();
+    // one that is open is listed however little it uses: its history was asked for (the orbit's "History")
+    let (low, rest): (Vec<&Group>, Vec<&Group>) = p.groups[show.len()..].iter().partition(|g| a.l.open.contains(&format!("proc:{}", g.name.to_lowercase())));
+    show.extend(low);
     let rest_cores: f64 = rest.iter().map(|g| g.cores).sum();
     let max = show.iter().map(|g| g.cores).chain([p.other_cores, rest_cores]).fold(0.01, f64::max);
     let small = |t: &str| text(t, XS, C::T3).one();
@@ -252,14 +260,13 @@ fn programs(a: &App) -> Node {
         col(vec![line(a, role, name, Some(share_bar(vec![(role, c)], max, 6.0)), format!("{} of {n}", ink(part_ink(c, n as f64), cores(c))), String::new(), String::new(), false), text(sub, XS, C::T3).m(18.0, -SP1, 0.0, SP1)])
     };
     if !rest.is_empty() {
-        let lim = show.last().map(|g| cores(g.cores)).unwrap_or_default();
         let each = if lim.is_empty() { String::new() } else { format!(", each {}{lim} cores", if lim.starts_with("under ") { "" } else { "under " }) };
         v.push(plain(C::Pc, &count(rest.len(), "more program"), format!("{} processes{each}", rest.iter().map(|g| g.count).sum::<usize>()), rest_cores));
     }
     v.push(plain(C::Ctrl, "Short-lived and ended", "processes that started and ended between two looks, such as compilers and quick tools, plus time Windows spends on hardware".into(), p.other_cores));
     col(v).tag("box cpu-list")
 }
-fn game_names(a: &App) -> Vec<String> {
+pub fn game_names(a: &App) -> Vec<String> {
     let mut v: Vec<String> = a.d.ov.sessions.iter().flat_map(|x| x.ours.clone()).collect();
     v.extend(status(a)["game"].as_str().map(String::from));
     v
@@ -362,6 +369,13 @@ fn side(a: &App) -> Node {
         v.push(wrap(SP4, SP1, [(C::Calm, "Light"), (C::Warn, "Medium"), (C::Bad, "Busy")].into_iter().map(|(r, w)| overview::swatch(r, w, "box").hug_text()).collect()).top(SP2));
     }
     v.push(text("What uses the memory now", MD, C::T1).strong().head(2).top(SP5));
+    v.extend(memory(a));
+    col(v).tag("box cores-column")
+}
+/// How much is in use, by what kind of program, what the Memory plugin did, and the programs with the most.
+pub fn memory(a: &App) -> Vec<Node> {
+    let p = &a.d.procs;
+    let mut v = Vec::new();
     let (ram, games) = (&status(a)["ram"], game_names(a));
     let w = ram_words(ram, a.d.up);
     if !w.is_empty() {
@@ -399,7 +413,7 @@ fn side(a: &App) -> Node {
         row(0.0, vec![col(vec![dot(role, 10.0)]).w(18.0).mid(), runs(r, SM, C::T1).star().mid(), share_bar(vec![(role, g.ram_mb)], max, 6.0).w(48.0).m(SP2, 0.0, 0.0, 0.0).mid(), text(ink(part_ink(g.ram_mb, num(&ram["total_mb"]).unwrap_or(0.0)), gb(g.ram_mb)), SM, C::T2).one().tab().al(Al::Right).w(64.0).m(SP2, 0.0, 0.0, 0.0).mid()]).min(24.0)
     }).collect();
     v.push(col(l).tag("fit"));
-    col(v).tag("box cores-column")
+    v
 }
 
 // ---------- 7 days ----------

@@ -10,14 +10,18 @@ mod charts;
 pub mod data;
 pub mod fmt;
 pub mod history;
+pub mod orbit;
 mod pages;
 pub mod procs;
 pub mod render;
+pub mod seen;
 pub mod ui;
 
 use crate::base::*;
 use data::Data;
+use seen::{Area, Px};
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use ui::*;
@@ -40,10 +44,38 @@ pub const LOG: usize = 6;
 
 pub const WIN_W: f32 = 1040.0;
 const WIN_H: f32 = 860.0;
+/// What is left of that inside the frame.
+const SHOWN_H: f32 = 821.0;
 const MIN_W: f32 = 400.0;
 const MIN_H: f32 = 360.0;
 
 const WM_DO: u32 = WM_APP + 30;
+/// The timer of what moves.
+const STEP: usize = 3;
+/// The orbit's box on the page.
+pub const STAGE: &str = "stage";
+
+/// The places where a page is not what it was: (its boxes before, and now).
+fn changes(was: &[(R, Option<u64>)], now: &[(R, Option<u64>)]) -> Vec<R> {
+    let key = |x: &(R, Option<u64>)| Some(([x.0.x, x.0.y, x.0.w, x.0.h].map(f32::to_bits), x.1?));
+    let mut left: std::collections::HashMap<_, i32> = Default::default();
+    was.iter().filter_map(key).for_each(|k| *left.entry(k).or_default() += 1);
+    let mut v = Vec::new();
+    for x in now {
+        match key(x).and_then(|k| left.get_mut(&k)).filter(|n| **n > 0) {
+            Some(n) => *n -= 1,
+            None => v.push(x.0),
+        }
+    }
+    v.extend(was.iter().filter(|x| key(x).is_none_or(|k| match left.get_mut(&k) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            true
+        }
+        _ => false,
+    })).map(|x| x.0));
+    v
+}
 
 /// What the owner has open, typed and chosen: the pages are built from this and the data.
 #[derive(Default)]
@@ -74,6 +106,14 @@ pub struct Local {
     pub acted: acted::Acted,
     /// a render: every note dismissed
     pub hide_notes: bool,
+    /// the Overview: what is open instead of the orbit (pages/overview.rs SHEETS), the program that was pressed, where it may
+    /// run, the hour that is looked at with its record, and how the last change of a rule is taken back
+    pub sheet: Option<usize>,
+    pub sel: String,
+    pub lit: Option<Vec<bool>>,
+    pub hour: Option<usize>,
+    pub past: Option<history::Past>,
+    pub back: Option<pages::rules::Back>,
 }
 
 /// What must run outside the drawing thread's borrow: a menu or a dialog has a message loop of its own.
@@ -101,14 +141,35 @@ pub struct App {
     pub headless: bool,
     /// restarts Windows' Explorer; without a window (a picture, a test) never the real one
     pub explorer: fn() -> Result<String, String>,
+    /// the page as it is drawn, and the same with what moves laid over it: what the window shows
     back: Option<Back>,
+    front: Option<Back>,
+    /// what of the page, and of what is shown, is still to be drawn: what cannot be seen waits here
+    dirty: Area,
+    stale: Area,
+    /// the part of the window that can be seen
+    seen: Area,
+    hidden: bool,
+    pub scene: Rc<RefCell<orbit::Scene>>,
+    /// how full each room of the Details page is drawn (pages/details.rs `rooms`)
+    pub levels: Rc<RefCell<Vec<f32>>>,
+    moved: Vec<orbit::Mover>,
+    laid: Vec<R>,
+    looks: Vec<(R, Option<u64>)>,
+    stepped: Option<Instant>,
+    /// where the mouse went down
+    from: Option<(f32, f32)>,
+    /// how many pixels of the page and of the window were drawn so far
+    pub drawn: (i64, i64),
+    /// paceline.exe with these words; without a window never the real one
+    pub paceline: fn(&[&str]) -> crate::rules::Reply,
 }
 /// The bitmap the window is drawn in before it is shown (no flicker).
-struct Back {
-    dc: HDC,
+pub struct Back {
+    pub dc: HDC,
     bmp: HBITMAP,
     was: HGDIOBJ,
-    size: (i32, i32),
+    pub size: (i32, i32),
 }
 impl Drop for Back {
     fn drop(&mut self) {
@@ -120,7 +181,7 @@ impl Drop for Back {
     }
 }
 impl Back {
-    fn new(w: i32, h: i32) -> Back {
+    pub fn new(w: i32, h: i32) -> Back {
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -129,6 +190,20 @@ impl Back {
             let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
             Back { dc, bmp, was: SelectObject(dc, bmp), size: (w, h) }
         }
+    }
+    /// What is drawn in it: BGRX, the top line first.
+    fn pixels(&self) -> Vec<u8> {
+        let (w, h) = self.size;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            GdiFlush();
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+            SelectObject(self.dc, self.was);
+            GetDIBits(self.dc, self.bmp, 0, h as u32, px.as_mut_ptr() as _, &mut bi, DIB_RGB_COLORS);
+            SelectObject(self.dc, self.bmp);
+        }
+        px
     }
 }
 
@@ -175,7 +250,7 @@ impl App {
         let g = Gfx::new().expect("Windows' drawing (Direct2D) did not start");
         // a window opens before its reader has read the files (data.rs)
         let ov = std::sync::Arc::new(history::Overview { unread: !headless, ..Default::default() });
-        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: WIN_H, scroll: 0.0, height: 0.0, page: 0, d: Data { ov, ..Default::default() }, l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, explorer: if headless { || Err("no window, no restart".into()) } else { || paceline::explorer::restart(&root(), "button") }, back: None }
+        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: SHOWN_H, scroll: 0.0, height: 0.0, page: 0, d: Data { ov, ..Default::default() }, l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, explorer: if headless { || Err("no window, no restart".into()) } else { || paceline::explorer::restart(&root(), "button") }, back: None, front: None, dirty: Area::default(), stale: Area::default(), seen: Area::default(), hidden: false, scene: Default::default(), levels: Default::default(), moved: vec![], laid: vec![], looks: vec![], stepped: None, from: None, drawn: (0, 0), paceline: if headless { |_| crate::rules::Reply { err: "no window, no change".into(), ..Default::default() } } else { crate::rules::run } }
     }
     /// The width of a card's content on this page.
     pub fn inner(&self) -> f32 {
@@ -193,9 +268,39 @@ impl App {
         if self.page == LOG {
             acted::ask(self);
         }
+        // a pressed program that ended is not looked at any more
+        if !self.l.sel.is_empty() && !self.d.procs.groups.iter().any(|g| g.name.eq_ignore_ascii_case(&self.l.sel)) {
+            self.l.sel.clear();
+        }
         let mut root = pages::page(self);
         self.height = root.lay(&self.g, 0.0, 0.0, self.w);
         self.root = root;
+        self.take_scene();
+        if self.levels.borrow().len() != self.d.cores.len() {
+            *self.levels.borrow_mut() = self.d.cores.clone();
+        }
+        if !self.headless {
+            data::show_load(self.page == OVERVIEW && self.l.sheet == Some(pages::LOAD_SHEET));
+        }
+        if self.filling() {
+            self.stepped = Some(Instant::now());
+            self.pace();
+        }
+        // only what is not as it was is drawn again
+        let mut looks = Vec::new();
+        self.root.looks(&mut looks);
+        let mouse = self.now.mouse;
+        let mut pointed = false;
+        self.root.walk(&mut |n| {
+            pointed |= n.hover && mouse.is_some_and(|(x, y)| n.r.has(x, y));
+            true
+        });
+        if pointed {
+            self.redraw();
+        } else {
+            changes(&self.looks, &looks).into_iter().for_each(|r| self.dirt(r));
+        }
+        self.looks = looks;
         if self.headless {
             return;
         }
@@ -205,23 +310,85 @@ impl App {
             self.now.focus.clear();
         }
         self.tell_reader();
-        self.redraw();
+        self.wake();
+    }
+    /// The orbit takes what the page was built from.
+    fn take_scene(&mut self) {
+        let Some(r) = self.rect(STAGE) else { return };
+        let due = {
+            let mut s = self.scene.borrow_mut();
+            let Some(m) = s.next.take() else { return };
+            s.take(&self.g, m, r);
+            // the one the pointer rested on is gone: nothing holds the circle any more
+            s.hold = s.hold && self.now.hover.strip_prefix("orb-").is_some_and(|k| s.shows(k));
+            s.due()
+        };
+        self.place();
+        due.into_iter().for_each(|r| self.dirt(r));
+        self.stepped.get_or_insert(Instant::now());
+        self.pace();
+    }
+    /// The controls of what moves go with it.
+    fn place(&mut self) {
+        let s = self.scene.clone();
+        let s = s.borrow();
+        self.root.walk_mut(&mut |n| {
+            if n.tag == "orb" {
+                n.r = if n.id == orbit::DAY { s.r } else if n.id == orbit::HEART { s.heart() } else { s.place(&n.id[4..]).unwrap_or_default() };
+            }
+        });
     }
     fn tell_reader(&mut self) {
         let Some(mut a) = self.access.take() else { return };
         a.update(self);
         self.access = Some(a);
     }
-    pub fn redraw(&self) {
-        unsafe { InvalidateRect(self.hwnd as HWND, std::ptr::null(), 0) };
+    /// All of the window is drawn again.
+    pub fn redraw(&mut self) {
+        self.dirty = Area::of([0, 0, self.size.0, self.size.1]);
+        self.wake();
+    }
+    /// A place of the page, in the window's pixels.
+    fn px(&self, r: R) -> Px {
+        let k = self.dpi / 96.0;
+        let y = r.y - self.scroll;
+        [((r.x * k).floor() as i32).max(0), ((y * k).floor() as i32).max(0), ((r.right() * k).ceil() as i32).min(self.size.0), (((y + r.h) * k).ceil() as i32).min(self.size.1)]
+    }
+    /// This place of the page is drawn again.
+    pub fn dirt(&mut self, r: R) {
+        let r = self.px(r.grown(1.0));
+        self.dirty.add(r);
+        self.wake();
+    }
+    /// A control looks different now (pointed at, pressed, with the keyboard's frame).
+    fn mark(&mut self, id: &str) {
+        if id == orbit::HEART || id == orbit::DAY {
+            let r = self.scene.borrow().r;
+            let r = self.px(r.grown(4.0));
+            self.stale.add(r);
+            self.wake();
+        } else if let Some(r) = self.rect(id).filter(|_| !id.starts_with("orb-")) {
+            self.dirt(r.grown(7.0));
+        } else {
+            self.wake();
+        }
+    }
+    /// Windows asks for a picture soon.
+    fn wake(&self) {
+        if !self.headless {
+            unsafe { InvalidateRect(self.hwnd as HWND, &RECT { left: 0, top: 0, right: 1, bottom: 1 }, 0) };
+        }
     }
     pub fn show_page(&mut self, i: usize) {
+        // the Overview's own tab goes back to the orbit
+        pages::close_sheet(self);
         if i != self.page {
             if self.page == LOG {
                 acted::close(self);
             }
             (self.page, self.scroll) = (i, 0.0);
             self.l.explorer_ask = false;
+            self.redraw();
             self.l.say.clear();
             self.l.said = None;
             data::look_now(i);
@@ -315,43 +482,228 @@ impl App {
     }
 
     // ---------- drawing ----------
-    fn paint(&mut self, dc: HDC) {
+
+    /// Draws what is due and can be seen into `out`. The rest stays due.
+    fn show(&mut self, out: HDC) {
         let (w, h) = self.size;
         if w <= 0 || h <= 0 {
             return;
         }
         if self.back.as_ref().is_none_or(|b| b.size != (w, h)) {
-            self.back = Some(Back::new(w, h));
+            self.front = None;
+            self.back = None;
+            (self.back, self.front) = (Some(Back::new(w, h)), Some(Back::new(w, h)));
+            self.dirty = Area::of([0, 0, w, h]);
+            self.stale = self.dirty.clone();
         }
-        let back = self.back.as_ref().unwrap();
-        if let Ok(c) = Canvas::on(&self.g, windows::Win32::Graphics::Gdi::HDC(back.dc), w, h, self.dpi, self.dark) {
-            c.clear(C::Bg);
-            c.origin(-self.scroll);
-            self.root.paint(&c, R::new(0.0, self.scroll, self.w, self.view_h), &self.now);
-            c.tips_now(R::new(0.0, self.scroll, self.w, self.view_h));
-            c.origin(0.0);
-            if let Some((t, since, (x, y))) = &self.tip {
-                if since.elapsed() >= Duration::from_millis(500) {
-                    let mut n = text(t.clone(), SM, C::T1).max(320.0).hug().pad(10.0, 6.0, 10.0, 7.0).bg(C::S1).line(C::Ctrl).rad(4.0);
-                    let need = n.nat(&self.g).min(340.0);
-                    let th = n.lay(&self.g, x.min(self.w - need - 8.0).max(4.0), y + 20.0, need);
-                    if y + 20.0 + th > self.view_h {
-                        n.shift(0.0, -th - 26.0);
+        let k = self.dpi / 96.0;
+        // the page itself
+        let mut now = self.dirty.shared(&self.seen);
+        if !now.is_empty() {
+            // a few boxes one by one, many of them as the one around them
+            if now.boxes().len() > 6 {
+                now = Area::of(now.around().unwrap()).shared(&self.seen);
+            }
+            self.dirty = self.dirty.without(&now);
+            self.stale.add_all(&now);
+            self.drawn.0 += now.size();
+            let back = self.back.as_ref().unwrap();
+            if let Ok(c) = Canvas::on(&self.g, windows::Win32::Graphics::Gdi::HDC(back.dc), w, h, self.dpi, self.dark) {
+                let view = R::new(0.0, self.scroll, self.w, h as f32 / k);
+                for b in now.boxes() {
+                    let r = R::new(b[0] as f32 / k, b[1] as f32 / k, (b[2] - b[0]) as f32 / k, (b[3] - b[1]) as f32 / k);
+                    c.origin(0.0);
+                    c.clip(r, || {
+                        c.clear(C::Bg);
+                        c.origin(-self.scroll);
+                        self.root.paint(&c, R::new(r.x, r.y + self.scroll, r.w, r.h), &self.now);
+                        c.tips_now(view);
+                        c.origin(0.0);
+                        self.paint_tip(&c);
+                    });
+                }
+                c.end();
+            }
+        }
+        // what moves: where it was and where it is now
+        let s = self.scene.clone();
+        let mut s = s.borrow_mut();
+        let on = self.on_orbit();
+        let movers = if on { s.movers(&self.g, self.dpi, self.dark, self.scroll, &self.now) } else { vec![] };
+        for (a, b) in [(&self.moved, &movers), (&movers, &self.moved)] {
+            for m in a.iter().filter(|m| !b.contains(m)) {
+                self.stale.add([m.r[0].max(0), m.r[1].max(0), m.r[2].min(w), m.r[3].min(h)]);
+            }
+        }
+        self.moved = movers;
+        let over = if on { s.over(&self.now) } else { vec![] };
+        for r in self.laid.iter().chain(&over) {
+            let r = self.px(r.grown(4.0));
+            self.stale.add(r);
+        }
+        self.laid = over;
+        let go = self.stale.shared(&self.seen);
+        if go.is_empty() {
+            return;
+        }
+        self.stale = self.stale.without(&go);
+        self.drawn.1 += go.size();
+        let (back, front) = (self.back.as_ref().unwrap(), self.front.as_ref().unwrap());
+        unsafe {
+            for b in go.boxes() {
+                BitBlt(front.dc, b[0], b[1], b[2] - b[0], b[3] - b[1], back.dc, b[0], b[1], SRCCOPY);
+            }
+            if !self.laid.is_empty() {
+                if let Ok(c) = Canvas::on(&self.g, windows::Win32::Graphics::Gdi::HDC(front.dc), w, h, self.dpi, self.dark) {
+                    for b in go.boxes() {
+                        c.origin(0.0);
+                        c.clip(R::new(b[0] as f32 / k, b[1] as f32 / k, (b[2] - b[0]) as f32 / k, (b[3] - b[1]) as f32 / k), || {
+                            c.origin(-self.scroll);
+                            s.draw_over(&c, &self.now);
+                        });
                     }
-                    n.paint(&c, R::new(0.0, 0.0, self.w, self.view_h), &Now::default());
+                    c.end();
                 }
             }
-            c.end();
+            for b in go.boxes() {
+                let clip = CreateRectRgn(b[0], b[1], b[2], b[3]);
+                SelectClipRgn(front.dc, clip);
+                self.moved.iter().filter(|m| m.r[0] < b[2] && b[0] < m.r[2] && m.r[1] < b[3] && b[1] < m.r[3]).for_each(|m| s.lay(m, front.dc));
+                SelectClipRgn(front.dc, std::ptr::null_mut());
+                DeleteObject(clip);
+                if !out.is_null() {
+                    BitBlt(out, b[0], b[1], b[2] - b[0], b[3] - b[1], front.dc, b[0], b[1], SRCCOPY);
+                }
+            }
         }
-        unsafe { BitBlt(dc, 0, 0, w, h, back.dc, 0, 0, SRCCOPY) };
+    }
+    /// The words at a control the pointer rests on.
+    fn paint_tip(&self, c: &Canvas) {
+        let Some((t, since, (x, y))) = &self.tip else { return };
+        if since.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        let mut n = text(t.clone(), SM, C::T1).max(320.0).hug().pad(10.0, 6.0, 10.0, 7.0).bg(C::S1).line(C::Ctrl).rad(4.0);
+        let need = n.nat(&self.g).min(340.0);
+        let th = n.lay(&self.g, x.min(self.w - need - 8.0).max(4.0), y + 20.0, need);
+        if y + 20.0 + th > self.view_h {
+            n.shift(0.0, -th - 26.0);
+        }
+        n.paint(c, R::new(0.0, 0.0, self.w, self.view_h), &Now::default());
+    }
+    /// The orbit was changed by hand: what that needs is drawn.
+    pub fn scene_moved(&mut self) {
+        let due = self.scene.borrow_mut().due();
+        due.into_iter().for_each(|r| self.dirt(r));
+        self.wake();
+        self.stepped = Some(Instant::now());
+        self.pace();
+    }
+    pub fn from(&self) -> Option<(f32, f32)> {
+        self.from
+    }
+    /// The height a page has without scrolling.
+    pub fn shown_h(&self) -> f32 {
+        self.view_h
+    }
+    /// Another page in the same place: from its top on.
+    pub fn top(&mut self) {
+        self.scroll = 0.0;
+        self.now.focus.clear();
+        self.redraw();
+    }
+    fn on_orbit(&self) -> bool {
+        self.page == OVERVIEW && self.l.sheet.is_none()
+    }
+    /// What can be seen of the window now. Hidden: the reader rests too, as in a minimised window.
+    fn see(&mut self) {
+        self.seen = seen::now(self.hwnd, self.size);
+        let hidden = self.seen.is_empty();
+        if hidden != self.hidden {
+            self.hidden = hidden;
+            self.stepped = None;
+        }
+        data::shown(!hidden);
+    }
+    /// Draws what is due now, and says when to look again.
+    fn flush(&mut self) {
+        if self.headless {
+            return;
+        }
+        self.see();
+        if !self.hidden {
+            unsafe {
+                let dc = GetDC(self.hwnd as HWND);
+                self.show(dc);
+                ReleaseDC(self.hwnd as HWND, dc);
+            }
+        }
+        self.pace();
+    }
+    /// The next step of what moves.
+    fn tick(&mut self) {
+        let dt = self.stepped.map_or(0.0, |t| t.elapsed().as_secs_f32());
+        self.see();
+        if !self.hidden && self.on_orbit() && self.stage_seen() {
+            self.stepped = Some(Instant::now());
+            let due = {
+                let mut s = self.scene.borrow_mut();
+                s.step(dt);
+                s.due()
+            };
+            due.into_iter().for_each(|r| self.dirt(r));
+            self.place();
+        } else if !self.hidden && self.filling() {
+            self.stepped = Some(Instant::now());
+            let k = if self.scene.borrow().still { 1.0 } else { 1.0 - (-dt.min(0.25) * 6.0).exp() };
+            for (v, to) in self.levels.borrow_mut().iter_mut().zip(&self.d.cores) {
+                *v = if (*to - *v).abs() < 1.5 { *to } else { *v + (*to - *v) * k };
+            }
+            if let Some(r) = self.rect(pages::ROOMS) {
+                self.dirt(r);
+            }
+        }
+        self.flush();
+    }
+    /// The rooms of the Details page are on their way to the last reading.
+    fn filling(&self) -> bool {
+        self.page == DETAILS && *self.levels.borrow() != self.d.cores
+    }
+    fn stage_seen(&self) -> bool {
+        self.seen.meets(&self.px(self.scene.borrow().r))
+    }
+    /// The timer that draws: as often as something moves by a pixel, a few times a second while a covered part waits to be
+    /// drawn, twice a second to see whether a hidden window shows again, and not at all else.
+    fn pace(&mut self) {
+        if self.headless {
+            return;
+        }
+        let ms = if self.hidden {
+            // (Windows itself says when the window, the screen or the lock comes back)
+            let told = unsafe { IsIconic(self.hwnd as HWND) != 0 } || seen::SCREEN_OFF.load(SeqCst) || seen::LOCKED.load(SeqCst);
+            if told { None } else { Some(500) }
+        } else {
+            let step = if self.filling() { Some(if self.scene.borrow().still { 1000 } else { 80 }) } else if self.on_orbit() && self.stage_seen() { self.scene.borrow().wait(self.dpi / 96.0).map(|s| (s * 1000.0) as u32) } else { None };
+            let due = (!self.dirty.is_empty() || !self.stale.is_empty()).then_some(250);
+            step.into_iter().chain(due).min()
+        };
+        unsafe {
+            match ms {
+                Some(ms) => drop(SetTimer(self.hwnd as HWND, STEP, ms.max(15), None)),
+                None => drop(KillTimer(self.hwnd as HWND, STEP)),
+            }
+        }
     }
 
     // ---------- scrolling ----------
     fn scroll_to(&mut self, y: f32) {
+        let was = self.scroll;
         self.scroll = y.clamp(0.0, (self.height - self.view_h).max(0.0)).round();
         let si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_POS, nMin: 0, nMax: self.height.ceil() as i32 - 1, nPage: self.view_h.max(1.0) as u32, nPos: self.scroll as i32, nTrackPos: 0 };
         unsafe { windows_sys::Win32::UI::Controls::SetScrollInfo(self.hwnd as HWND, SB_VERT, &si, 1) };
-        self.redraw();
+        if self.scroll != was {
+            self.redraw();
+        }
     }
 
     // ---------- mouse and keyboard ----------
@@ -361,7 +713,7 @@ impl App {
             if !n.r.has(x, y) && n.r.h > 0.0 {
                 return false;
             }
-            if n.r.has(x, y) {
+            if n.r.has(x, y) && (n.id != orbit::DAY || orbit::Scene::hour_at(n.r, x, y).is_some()) {
                 if n.act.is_some() && n.hit.as_ref().is_none_or(|h| h(n.r, (x, y))) {
                     id = n.id.clone();
                 }
@@ -378,6 +730,9 @@ impl App {
         if self.now.down == acted::BAR {
             return acted::drag(self, y);
         }
+        if pages::drag_to(self, x, y) {
+            return;
+        }
         let (id, tip) = self.at(x, y);
         let mut drawn = false;
         self.root.walk(&mut |n| {
@@ -386,13 +741,17 @@ impl App {
         });
         self.now.mouse = Some((x, y));
         if self.tip.as_ref().map(|t| t.0.as_str()).unwrap_or("") != tip {
+            let shown = self.tip.as_ref().is_some_and(|t| t.1.elapsed() >= Duration::from_millis(500));
             self.tip = (!tip.is_empty()).then(|| (tip, Instant::now(), (x, y - self.scroll)));
             unsafe { SetTimer(self.hwnd as HWND, 2, 520, None) };
-            drawn = true;
+            drawn |= shown;
         }
         if id != self.now.hover {
-            self.now.hover = id;
-            drawn = true;
+            let was = std::mem::replace(&mut self.now.hover, id.clone());
+            self.mark(&was);
+            self.mark(&id);
+            // a program that is pointed at waits to be pressed
+            self.scene.borrow_mut().hold = id.starts_with("orb-") && id != orbit::DAY && id != orbit::HEART;
         }
         if drawn {
             self.redraw();
@@ -423,7 +782,9 @@ impl App {
         v
     }
     fn focus(&mut self, id: &str) {
-        self.now.focus = id.to_string();
+        let was = std::mem::replace(&mut self.now.focus, id.to_string());
+        self.mark(&was);
+        self.mark(id);
         // the keyboard comes in with all of the text marked, as everywhere in Windows
         self.now.sel = (0, if self.input() { self.typed().chars().count() } else { 0 });
         let mut r = None;
@@ -441,7 +802,6 @@ impl App {
             }
         }
         self.tell_reader();
-        self.redraw();
     }
     /// The text field that is typed in.
     fn input(&self) -> bool {
@@ -552,6 +912,15 @@ impl App {
                 return true;
             }
         }
+        if self.on_orbit() && pages::orbit_key(self, k) {
+            self.build();
+            return true;
+        }
+        if k == VK_ESCAPE && self.page == OVERVIEW && self.l.sheet.is_some() {
+            pages::close_sheet(self);
+            self.build();
+            return true;
+        }
         match k {
             VK_TAB => {
                 let v = self.stops();
@@ -582,8 +951,12 @@ impl App {
     }
     fn frame(&self) {
         let v = self.dark as i32;
+        // the title bar in the page's colour (Windows 11; older ones keep their own)
+        let bg = C::Bg.rgb(self.dark);
+        let bar = (bg & 255) << 16 | bg & 0xff00 | bg >> 16;
         unsafe {
             DwmSetWindowAttribute(self.hwnd as HWND, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &v as *const _ as _, 4);
+            DwmSetWindowAttribute(self.hwnd as HWND, DWMWA_CAPTION_COLOR as u32, &bar as *const _ as _, 4);
             windows_sys::Win32::UI::Controls::SetWindowTheme(self.hwnd as HWND, ids(if self.dark { "DarkMode_Explorer" } else { "Explorer" }).as_ptr(), std::ptr::null());
         }
     }
@@ -693,16 +1066,44 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     match m {
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let dc = BeginPaint(h, &mut ps);
-            with(|a| a.paint(dc));
+            BeginPaint(h, &mut ps);
             EndPaint(h, &ps);
+            let r = ps.rcPaint;
+            with(|a| {
+                a.stale.add([r.left, r.top, r.right, r.bottom]);
+                a.flush();
+            });
         }
         WM_ERASEBKGND => return 1,
         WM_SIZE if wp != SIZE_MINIMIZED as usize => {
-            with(|a| a.sized((lp & 0xffff) as i32, (lp >> 16 & 0xffff) as i32));
-            data::shown(true);
+            with(|a| {
+                a.sized((lp & 0xffff) as i32, (lp >> 16 & 0xffff) as i32);
+                a.flush();
+            });
         }
-        WM_SIZE => data::shown(false),
+        WM_SIZE => {
+            with(|a| a.flush());
+        }
+        // the lock and the screen: nothing is drawn behind them
+        WM_WTSSESSION_CHANGE if wp as u32 == WTS_SESSION_LOCK || wp as u32 == WTS_SESSION_UNLOCK => {
+            seen::LOCKED.store(wp as u32 == WTS_SESSION_LOCK, SeqCst);
+            with(|a| a.flush());
+        }
+        WM_POWERBROADCAST if wp as u32 == PBT_POWERSETTINGCHANGE => {
+            let p = &*(lp as *const windows_sys::Win32::System::Power::POWERBROADCAST_SETTING);
+            if p.DataLength >= 1 {
+                seen::SCREEN_OFF.store(p.Data[0] == 0, SeqCst);
+                with(|a| a.flush());
+            }
+            return 1;
+        }
+        WM_CAPTURECHANGED => {
+            with(|a| {
+                if pages::drag_end(a, false) {
+                    a.build();
+                }
+            });
+        }
         WM_GETMINMAXINFO => {
             let k = GetDpiForWindow(h) as f32 / 96.0;
             (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (MIN_W * k) as i32, y: (MIN_H * k) as i32 };
@@ -715,10 +1116,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_SETTINGCHANGE => {
             let dark = system_dark();
             with(|a| {
+                let still = less_motion();
+                if a.scene.borrow().still != still {
+                    a.scene.borrow_mut().still = still;
+                    a.build();
+                }
                 if a.dark != dark {
                     a.dark = dark;
                     a.frame();
                     a.build();
+                    a.redraw();
                 }
             });
         }
@@ -730,8 +1137,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         0x02A3 => {
             // WM_MOUSELEAVE
             with(|a| {
-                (a.now.hover, a.now.mouse, a.tip) = (String::new(), None, None);
-                a.redraw();
+                // what was pointed at, and the words beside the pointer
+                let mut all = a.tip.take().is_some_and(|t| t.1.elapsed() >= Duration::from_millis(500));
+                let (was, at) = (std::mem::take(&mut a.now.hover), a.now.mouse.take());
+                a.root.walk(&mut |n| {
+                    all |= n.hover && at.is_some_and(|(x, y)| n.r.has(x, y));
+                    true
+                });
+                a.mark(&was);
+                a.scene.borrow_mut().hold = false;
+                if all {
+                    a.redraw();
+                }
+                a.pace();
             });
         }
         WM_LBUTTONDOWN => {
@@ -739,26 +1157,33 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             with(|a| {
                 a.now.down = a.now.hover.clone();
                 // a click takes the focus ring away; the text field keeps it, to be typed in
-                a.now.focus = if a.now.down.starts_with("in-") { a.now.down.clone() } else { String::new() };
-                a.tip = None;
+                let was = std::mem::replace(&mut a.now.focus, if a.now.down.starts_with("in-") { a.now.down.clone() } else { String::new() });
+                a.mark(&was);
+                a.mark(&a.now.down.clone());
+                a.from = a.now.mouse;
+                if a.tip.take().is_some_and(|t| t.1.elapsed() >= Duration::from_millis(500)) {
+                    a.redraw();
+                }
                 if a.now.down == acted::BAR {
                     acted::drag(a, xy().1 * 96.0 / a.dpi + a.scroll);
                 }
                 if a.input() {
                     a.cursor_at(xy().0 * 96.0 / a.dpi);
                 }
-                a.redraw();
             });
         }
         WM_LBUTTONUP => {
-            ReleaseCapture();
             with(|a| {
                 let id = std::mem::take(&mut a.now.down);
-                if !id.is_empty() && id == a.now.hover {
+                a.from = None;
+                if pages::drag_end(a, true) {
+                    a.build();
+                } else if !id.is_empty() && id == a.now.hover {
                     a.press(&id);
                 }
-                a.redraw();
+                a.mark(&id);
             });
+            ReleaseCapture();
         }
         WM_MOUSEWHEEL => {
             let d = (wp >> 16 & 0xffff) as i16 as f32 / 120.0;
@@ -823,10 +1248,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             });
         }
         WM_TIMER => {
-            if wp == 2 {
-                KillTimer(h, 2);
+            if wp == STEP {
+                with(|a| a.tick());
+                return 0;
             }
-            with(|a| a.redraw());
+            KillTimer(h, wp);
+            with(|a| if a.tip.is_some() { a.redraw() });
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
             with(|a| {
@@ -870,6 +1297,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_CLOSE => {
             // an action that runs is finished first, unseen
+            KillTimer(h, STEP);
             ShowWindow(h, SW_HIDE);
             data::shown(false);
             let t = Instant::now();
@@ -901,6 +1329,26 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     DefWindowProcW(h, m, wp, lp)
 }
 
+/// Windows is set to show no animations.
+fn less_motion() -> bool {
+    let mut on = 1i32;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut _ as _, 0) != 0 && on == 0 }
+}
+/// The PC is locked at this moment (told by a message from then on).
+fn locked() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::*;
+    let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+    unsafe {
+        if WTSQuerySessionInformationW(std::ptr::null_mut(), WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut p, &mut n) == 0 || p.is_null() {
+            return false;
+        }
+        let i = &*(p as *const WTSINFOEXW);
+        let r = i.Level == 1 && i.Data.WTSInfoExLevel1.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK;
+        WTSFreeMemory(p as _);
+        r
+    }
+}
+
 /// The window's process: until it is closed. 0 = closed by the owner.
 pub fn run() -> i32 {
     unsafe {
@@ -921,6 +1369,13 @@ pub fn run() -> i32 {
         (a.hwnd, a.dpi) = (h as isize, dpi);
         a.access = Some(access::Access::new(h as isize));
         a.frame();
+        a.scene.borrow_mut().still = less_motion();
+        // asked before it is looked at: a lock in between is told by its message
+        windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(h, 0);
+        seen::LOCKED.store(locked(), SeqCst);
+        // GUID_SESSION_DISPLAY_STATUS; Windows says at once how it is now
+        let screen = windows_sys::core::GUID { data1: 0x2b84c20e, data2: 0xad23, data3: 0x4ddf, data4: [0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5] };
+        windows_sys::Win32::System::Power::RegisterPowerSettingNotification(h as HANDLE, &screen, 0);
         APP.with(|x| *x.borrow_mut() = Some(a));
         // its size on the screen it opens on, never larger than that screen's free part
         let mut mi: MONITORINFO = std::mem::zeroed();
@@ -952,21 +1407,11 @@ pub fn picture(a: &mut App, dpi: f32, png: &str) -> Result<(), String> {
     a.build();
     let k = dpi / 96.0;
     let (w, h) = ((a.w * k).ceil() as i32, (a.height.ceil() * k).ceil() as i32);
-    let b = Back::new(w, h);
-    let c = Canvas::on(&a.g, windows::Win32::Graphics::Gdi::HDC(b.dc), w, h, dpi, a.dark).map_err(|e| e.to_string())?;
-    c.clear(C::Bg);
-    a.root.paint(&c, R::new(0.0, 0.0, a.w, a.height), &a.now);
-    c.tips_now(R::new(0.0, 0.0, a.w, a.height));
-    c.end();
-    let mut px = vec![0u8; (w * h * 4) as usize];
-    unsafe {
-        GdiFlush();
-        let mut bi: BITMAPINFO = std::mem::zeroed();
-        bi.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
-        SelectObject(b.dc, b.was);
-        GetDIBits(b.dc, b.bmp, 0, h as u32, px.as_mut_ptr() as _, &mut bi, DIB_RGB_COLORS);
-        SelectObject(b.dc, b.bmp);
-    }
+    // the way the window itself is drawn, all of it seen
+    (a.dpi, a.size, a.seen) = (dpi, (w, h), Area::of([0, 0, w, h]));
+    a.show(std::ptr::null_mut());
+    let Some(b) = &a.front else { return Err("nothing to draw".into()) };
+    let px = b.pixels();
     std::fs::write(png, png_of(&px, w as usize, h as usize)).map_err(|e| e.to_string())?;
     println!("rendered {png} {w}x{h}");
     if std::env::var("PACELINE_RENDER_TEXT").as_deref() == Ok("1") {
@@ -1003,6 +1448,10 @@ impl App {
     }
     pub fn look(&mut self, hover: &str, focus: &str) {
         (self.now.hover, self.now.focus) = (hover.into(), focus.into());
+    }
+    /// The mouse went down on a program of the orbit at a place of the page.
+    pub fn hold(&mut self, key: &str, at: (f32, f32)) {
+        (self.now.down, self.from) = (format!("orb-{key}"), Some(at));
     }
     /// The pointer on a place of a drawing, by its share of the box.
     pub fn point(&mut self, id: &str, x: f32, y: f32) {
@@ -1087,4 +1536,129 @@ fn zlib(d: &[u8]) -> Vec<u8> {
     let (a, b) = d.iter().fold((1u32, 0u32), |(a, b), x| ((a + *x as u32) % 65521, (b + (a + *x as u32) % 65521) % 65521));
     o.extend((b << 16 | a).to_be_bytes());
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const W: i32 = 1040;
+    const H: i32 = 821;
+    /// The window's own drawing without a window: the orbit's fixture, nothing seen yet.
+    fn window() -> App {
+        let mut a = render::orbit_app(W as f32);
+        (a.dpi, a.size) = (96.0, (W, H));
+        a.build();
+        a.redraw();
+        a
+    }
+    fn px(a: &App) -> Vec<u8> {
+        a.front.as_ref().unwrap().pixels()
+    }
+    /// The same page drawn in one go.
+    fn afresh(a: &mut App) -> Vec<u8> {
+        let was = (a.seen.clone(), a.drawn);
+        a.seen = Area::of([0, 0, W, H]);
+        a.redraw();
+        a.show(std::ptr::null_mut());
+        let v = px(a);
+        (a.seen, a.drawn) = was;
+        v
+    }
+    fn differ(a: &[u8], b: &[u8], r: Px) -> usize {
+        (r[1]..r[3]).flat_map(|y| (r[0]..r[2]).map(move |x| ((y * W + x) * 4) as usize)).filter(|i| a[*i..i + 3].iter().zip(&b[*i..i + 3]).any(|(p, q)| p.abs_diff(*q) > 2)).count()
+    }
+    /// Covered half: only the open half is drawn, also while it moves. Covered whole: nothing. Uncovered: what is missing, and
+    /// then the window shows exactly what it would have shown uncovered all the time.
+    #[test]
+    fn only_what_can_be_seen_is_drawn_and_the_rest_follows() {
+        let mut a = window();
+        let (left, right) = ([0, 0, W / 2, H], [W / 2, 0, W, H]);
+        a.seen = seen::left_of([0, 0, W, H], &[seen::Cover { r: right, round: 0 }]);
+        a.show(std::ptr::null_mut());
+        assert_eq!(a.drawn, ((W / 2 * H) as i64, (W / 2 * H) as i64), "the open half, once");
+        assert!(px(&a).chunks(4).enumerate().all(|(i, p)| (i as i32 % W) < W / 2 || p[..3] == [0, 0, 0]), "nothing under the cover");
+        // it moves on: a few small places, all of them open
+        a.drawn = (0, 0);
+        for _ in 0..20 {
+            a.scene.borrow_mut().step(0.2);
+            a.show(std::ptr::null_mut());
+        }
+        assert!(a.drawn.0 == 0 && a.drawn.1 > 0 && a.drawn.1 < 20 * 40_000, "{:?}", a.drawn);
+        assert!(px(&a).chunks(4).enumerate().all(|(i, p)| (i as i32 % W) < W / 2 || p[..3] == [0, 0, 0]));
+        // covered whole, minimised, locked: not one pixel, whatever comes in
+        a.seen = Area::default();
+        a.drawn = (0, 0);
+        a.d.reply["status"]["cpu_total"] = 55.0.into();
+        a.build();
+        a.scene.borrow_mut().step(1.0);
+        a.show(std::ptr::null_mut());
+        assert_eq!(a.drawn, (0, 0));
+        // uncovered again
+        a.seen = Area::of([0, 0, W, H]);
+        a.show(std::ptr::null_mut());
+        assert!(a.drawn.1 >= (W / 2 * H) as i64);
+        let shown = px(&a);
+        assert!(a.dirty.is_empty() && a.stale.is_empty(), "nothing is left to draw");
+        let whole = afresh(&mut a);
+        assert_eq!((differ(&shown, &whole, left), differ(&shown, &whole, right)), (0, 0));
+    }
+    /// New readings draw only what they change, and what is drawn that way is what all of it drawn anew would be.
+    #[test]
+    fn a_reading_draws_only_what_it_changes() {
+        let mut a = window();
+        a.seen = Area::of([0, 0, W, H]);
+        a.show(std::ptr::null_mut());
+        a.drawn = (0, 0);
+        a.build();
+        a.show(std::ptr::null_mut());
+        assert_eq!(a.drawn.0, 0, "the same readings: nothing");
+        a.d.reply["status"]["cpu_total"] = 33.0.into();
+        a.d.reply["status"]["choke"]["late_ms"] = 3.into();
+        a.build();
+        a.show(std::ptr::null_mut());
+        let all = (W * H) as i64;
+        assert!(a.drawn.0 > 0 && a.drawn.0 < all / 4, "{:?} of {all}", a.drawn);
+        let shown = px(&a);
+        let whole = afresh(&mut a);
+        assert_eq!(differ(&shown, &whole, [0, 0, W, H]), 0);
+        // the pointer on a tile, then beside it: that tile
+        a.drawn = (0, 0);
+        let r = a.rect("tile-3").unwrap();
+        a.mouse(r.x + 5.0, r.y + 5.0);
+        a.show(std::ptr::null_mut());
+        assert!(a.now.hover == "tile-3" && a.drawn.0 > 0 && a.drawn.0 < 40_000, "{:?}", a.drawn);
+    }
+    /// A press lights the cores in the picture that is shown, and the next press puts them out.
+    #[test]
+    fn a_press_lights_the_cores_at_once() {
+        let mut a = window();
+        a.seen = Area::of([0, 0, W, H]);
+        a.show(std::ptr::null_mut());
+        a.l.lit = Some((0..16).map(|i| i >= 12).collect());
+        let h = a.scene.borrow().heart().grown(30.0);
+        let ring = [h.x as i32, h.y as i32, h.right() as i32, h.bottom() as i32];
+        let before = px(&a);
+        for on in [true, false] {
+            a.press("orb-python.exe");
+            for _ in 0..60 {
+                a.scene.borrow_mut().step(0.05);
+                let due = a.scene.borrow_mut().due();
+                due.into_iter().for_each(|r| a.dirt(r));
+                a.show(std::ptr::null_mut());
+            }
+            let shown = px(&a);
+            assert_eq!(differ(&shown, &before, ring) > 2000, on, "(the programs near it moved on meanwhile)");
+            let whole = afresh(&mut a);
+            assert_eq!(differ(&shown, &whole, ring), 0, "{on}");
+        }
+    }
+    /// Text that goes, comes or moves: its old and its new place; the same boxes give none.
+    #[test]
+    fn a_page_differs_where_its_boxes_do() {
+        let r = |x: f32| R::new(x, 0.0, 10.0, 10.0);
+        let was = [(r(0.0), Some(1)), (r(20.0), Some(2)), (r(20.0), Some(2)), (r(40.0), None)];
+        assert_eq!(changes(&was[..3], &was[..3]), []);
+        assert_eq!(changes(&was, &was), [r(40.0), r(40.0)], "a drawing that does not say what it is drawn from");
+        assert_eq!(changes(&was[..3], &[(r(0.0), Some(7)), (r(20.0), Some(2))]), [r(0.0), r(0.0), r(20.0)]);
+    }
 }

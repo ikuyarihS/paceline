@@ -56,8 +56,8 @@ foreach ($v in 'light-1040', 'dark-1040', 'light-420', 'dark-420') {
     Test-Row ($cpu.Count -eq 1 -and $ram.Count -eq 1) "row 1 ${v}: labels 'CPU $wantCpu%' and 'RAM $wantRam%' ($($labs.Count) end labels)"
     Test-Row (@($labs | Where-Object { $_ -match 'OVERLAP|CUT' }).Count -eq 0 -and $labs.Count -gt 0) "row 1 ${v}: the end labels do not touch and stay inside the chart"
 }
-# rows 2 to 5: every Overview render of the fixture (all ranges)
-$over = @($dumps | Where-Object { $_.Name -like 'status-ram-close-overview-*' })
+# rows 2 to 5: every render of the fixture with the CPU and memory lists (behind the Overview's tile "Last hour"; all ranges)
+$over = @($dumps | Where-Object { $_.Name -match '^status-ram-close-overview-(load|live6m)-' })
 foreach ($d in $over) {
     $L = @(Get-Content $d.FullName); $n = $d.Name -replace '^status-ram-close-overview-', '' -replace '\.png\.txt$', ''
     Test-Row (@($L | Where-Object { $_ -match '\| What uses the memory now$' }).Count -eq 1) "row 2 ${n}: one 'What uses the memory now' block"
@@ -76,7 +76,7 @@ foreach ($d in $over) {
     $cut = @($L | Where-Object { $_ -match '^CUT' })
     Test-Row ($cut.Count -eq 0) "row 5 ${n}: nothing clipped ($($cut.Count) CUT$(if ($cut.Count) { ': ' + ($cut[0] -replace '^CUT \S+ w\d+ \| ', '') }))"
 }
-if ($over.Count -lt 4) { Test-Row $false "rows 2 to 5: only $($over.Count) Overview renders" }
+if ($over.Count -lt 8) { Test-Row $false "rows 2 to 5: only $($over.Count) Overview renders" }
 # rows 6 to 10: the memory states (status-ram-close-memory-<state>-...)
 $mj = Get-Content (Join-Path $repo 'ui\fixtures\ram-close\memory.json') -Raw | ConvertFrom-Json
 $hs = $mj.helper_status

@@ -64,7 +64,7 @@ fn limits_card() -> Node {
     let all: [&'static Band; 3] = [&LOAD, &TEMP, &RAM];
     let std = all.iter().all(|b| b.get() == b.std);
     card("Colour limits", vec![
-        text("Numbers are green at first, orange from the first limit and red from the second. Only the colours change, not what Paceline does.", SM, C::T2).m(0.0, -SP2, 0.0, SP4),
+        text("Numbers are plain at first, orange from the first limit and red from the second. Only the colours change, not what Paceline does.", SM, C::T2).m(0.0, -SP2, 0.0, SP4),
         line(&TEMP, "Temperatures", "CPU and graphics cards.", "Warm from", "Hot from"),
         line(&LOAD, "Load", "CPU, cores and graphics cards. The chart's zones move too.", "Medium from", "Busy from"),
         line(&RAM, "Memory in use", "Part of the PC's memory.", "Filling from", "Full from"),
@@ -110,6 +110,7 @@ fn state_words(u: &Info) -> (C, String, String) {
         "downloading" => t(C::Acc, format!("Downloading version {v}: {}", pct(u.progress)), "In the background, so you can keep working. Paceline says when it is ready."),
         "ready" => t(C::Acc, format!("Update ready: version {v}"), "Downloaded and checked. Restart to update now, or it updates by itself the next time Paceline starts."),
         "waiting_game" => (C::Warn, "Waiting until your game closes".into(), format!("Paceline never switches versions while you play. It restarts into version {v} when the game closes.")),
+        "game_closed" => (C::Warn, "Your game is closed, the update follows".into(), format!("Paceline lets your paused programs run again first, a few at a time. As soon as all of them run, it restarts into version {v}.")),
         "waiting_jobs" => (C::Warn, "Waiting until your paused jobs go on".into(), format!("Some of your background jobs are paused now. Paceline lets them go on a few at a time first, then it restarts into version {v}, within a few minutes.")),
         "applying" => t(C::Acc, format!("Restarting into version {v}"), "The engine and plugins restart. Your rules, data and settings stay."),
         "error" => t(C::Bad, if u.error.is_empty() { "The update check failed".into() } else { u.error.clone() }, "Paceline tries again at the next check. Check now tries at once."),
@@ -157,6 +158,7 @@ fn updates_card(a: &App) -> Node {
             let w = match u.state.as_str() {
                 "waiting_game" => "Waiting until your game closes",
                 "waiting_jobs" => "Waiting for your jobs",
+                "game_closed" => "Waiting for paused programs",
                 "applying" => "Restarting",
                 _ => "Restart to update",
             };

@@ -1,10 +1,11 @@
 //! `PacelineApp.exe --render <dir> [--fixture <status.json>]`: the window's pages drawn to PNG files, no window made. A
+//! `status-orbit` draws the Overview's orbit in all its states at 100, 125 and 150 %. A
 //! fixture is a saved /api/status reply; next to it lie the other saved replies (bus.json, rules.json, games.json,
 //! memory.json, procs.json, choke.json, update\*.json, data\). `--fixture live` reads the running Paceline. No fixture: the
 //! not-running view. With PACELINE_RENDER_TEXT=1 every text's box goes to <png>.txt, CUT when it does not fit.
 use super::data::{self, RANGES};
 use super::history::Store;
-use super::pages::{plugins, rules};
+use super::pages::{around, plugins, rules};
 use super::procs::Usage;
 use super::*;
 use crate::updates::Info;
@@ -38,6 +39,15 @@ fn read(p: &Path) -> Option<Value> {
 
 /// What a picture shows besides the data.
 type Tweak<'t> = &'t dyn Fn(&mut App);
+/// The Overview is the orbit; its other pictures are what a tile opens, by the first words of their name: a check
+/// (probes/*.ps1) finds what it reads under the name it had when all of it was one page.
+fn sheet_of(name: &str) -> Option<usize> {
+    let own = [("overview-explorer", around::EXPLORER), ("choke-", around::FULL), ("overview-sheet-full", around::FULL), ("overview-parts", around::PARTS), ("overview-off", around::PARTS), ("overview-rules-empty", around::PARTS), ("overview-attention", around::NEEDS), ("overview-needs", around::NEEDS), ("overview-jobs", around::JOBS), ("overview-no-jobs", around::JOBS), ("overview-sheet-memory", around::MEMORY), ("overview-changed", around::CHANGED)];
+    if matches!(name, "overview" | "overview-switched") || name.starts_with("orbit") {
+        return None;
+    }
+    Some(own.iter().find(|x| name.starts_with(x.0)).map_or(around::LOAD, |x| x.1))
+}
 struct Shot<'t> {
     name: &'t str,
     page: usize,
@@ -66,7 +76,10 @@ impl Set {
             a.d.ov = Arc::new(self.store.overview(&self.dir, t));
             a.d.load = Arc::new(data::load(&mut self.store, &self.dir, s.range, t, &a.d.reply));
             a.d.procs = Arc::new(self.procs.clone());
+            a.d.hour = Arc::new(self.store.range(&self.dir, t - 3600.0, t, 20, &a.d.reply["status"]["steps"]));
+            (a.d.day, a.d.full) = (self.store.hours(&self.dir, t), self.store.episodes(&self.dir, t));
         }
+        a.l.sheet = if s.page == OVERVIEW { sheet_of(s.name) } else { None };
         a
     }
     fn shot(&mut self, s: Shot) {
@@ -74,7 +87,7 @@ impl Set {
         if let Some(t) = s.tweak {
             t(&mut a);
         }
-        let png = self.out.join(format!("{}-{}-{}-{:.0}{}.png", self.stem, s.name, if s.dark { "dark" } else { "light" }, s.w, if s.dpi > 96.0 { "@150" } else { "" }));
+        let png = self.out.join(format!("{}-{}-{}-{:.0}{}.png", self.stem, s.name, if s.dark { "dark" } else { "light" }, s.w, if s.dpi > 130.0 { "@150" } else if s.dpi > 96.0 { "@125" } else { "" }));
         match picture(&mut a, s.dpi, &png.to_string_lossy()) {
             Ok(()) => self.n += 1,
             Err(e) => {
@@ -134,6 +147,13 @@ pub fn all(out: &Path, fixture: Option<&str>) -> i32 {
             }
         }
     }
+    if s.reply.is_some() && !matches!(stem.as_str(), "status-acted" | "status-orbit") {
+        for name in ["overview-load", "overview-sheet-memory", "overview-sheet-full", "overview-jobs", "overview-changed", "overview-needs", "overview-parts", "overview-explorer"] {
+            for (dark, w) in [(true, WIN_W), (false, WIN_W), (true, NARROW), (false, NARROW)] {
+                s.shot(plain(name, OVERVIEW, dark, w, 96.0));
+            }
+        }
+    }
     if s.reply.is_none() || live {
         println!("rendered {} views into {}", s.n, out.display());
         return (s.bad > 0) as i32;
@@ -182,10 +202,87 @@ pub fn all(out: &Path, fixture: Option<&str>) -> i32 {
         }
         "status" => main_states(&mut s, &fdir),
         "status-acted" => acted_states(&mut s),
+        "status-orbit" => orbit_states(&mut s),
         _ => {}
     }
     println!("rendered {} views into {}", s.n, out.display());
     (s.bad > 0) as i32
+}
+
+/// The orbit in each of its states (ui/fixtures/orbit): the saved reply is a calm PC, the others are laid over it.
+fn orbit_states(s: &mut Set) {
+    let own = |k: &'static str| move |a: &mut App| {
+        let o = a.d.reply["states"][k].clone();
+        o["status"].as_object().into_iter().flatten().for_each(|(k, v)| a.d.reply["status"][k] = v.clone());
+        if o["procs"].is_object() {
+            a.d.procs = Arc::new(Usage::from_json(&o["procs"]));
+        }
+        if let Some(l) = o["open"].as_array() {
+            let mut ov = (*a.d.ov).clone();
+            ov.open = l.iter().map(super::history::open_row).collect();
+            a.d.ov = Arc::new(ov);
+        }
+    };
+    let (full, helped, many, bare) = (own("full"), own("helped"), own("many"), own("bare"));
+    let states: Vec<(&str, Box<dyn Fn(&mut App)>)> = vec![
+        ("orbit-calm", Box::new(|_| {})),
+        ("orbit-full", Box::new(full)),
+        ("orbit-helped", Box::new(helped)),
+        ("orbit-many", Box::new(many)),
+        ("orbit-no-answer-time", Box::new(bare)),
+        ("orbit-off", Box::new(|a| {
+            (a.d.on, a.d.up, a.d.reply) = (false, false, Value::Null);
+            a.d.procs = Default::default();
+        })),
+        ("orbit-not-running", Box::new(|a| {
+            (a.d.up, a.d.reply) = (false, Value::Null);
+            a.d.procs = Default::default();
+        })),
+        ("orbit-off-pressed", Box::new(|a| {
+            (a.d.on, a.d.up, a.d.reply) = (false, false, Value::Null);
+            a.l.sel = "python.exe".into();
+        })),
+        ("orbit-pressed", Box::new(|a| (a.l.sel, a.l.lit) = ("python.exe".into(), Some((0..16).map(|i| i >= 12).collect())))),
+        ("orbit-pressed-spared", Box::new(|a| (a.l.sel, a.l.lit) = ("msmpeng.exe".into(), Some(vec![true; 16])))),
+        ("orbit-pulled", Box::new(|a| pull(a, "python.exe", orbit::SLOWED))),
+        ("orbit-pulled-spared", Box::new(|a| pull(a, "msmpeng.exe", orbit::SLOWED))),
+        ("orbit-after-pull", Box::new(|a| {
+            a.paceline = |_| crate::rules::Reply { ok: true, ..Default::default() };
+            rules::move_to(a, "python.exe", orbit::SLOWED);
+        })),
+        ("orbit-hour", Box::new(|a| {
+            let h = a.d.day.iter().enumerate().max_by_key(|x| x.1.full).map_or(0, |x| x.0);
+            around::show_hour(a, Some(h));
+        })),
+        ("orbit-hour-empty", Box::new(|a| {
+            let h = a.d.day.iter().position(|h| !h.seen).unwrap_or(0);
+            around::show_hour(a, Some(h));
+        })),
+        ("orbit-keyboard", Box::new(|a| a.look("tile-0", "orb-python.exe"))),
+        ("orbit-keyboard-day", Box::new(|a| a.look("on-off", orbit::DAY))),
+    ];
+    for (n, t) in &states {
+        for (dark, w, dpi) in [(true, WIN_W, 96.0), (true, WIN_W, 120.0), (true, WIN_W, 144.0), (true, NARROW, 96.0), (true, SMALLEST, 96.0), (true, 720.0, 96.0), (true, 900.0, 96.0), (true, 1400.0, 96.0), (false, WIN_W, 96.0), (false, NARROW, 96.0)] {
+            let main = matches!(*n, "orbit-calm" | "orbit-full" | "orbit-helped" | "orbit-off" | "orbit-not-running");
+            if main || w == WIN_W && dpi == 96.0 && dark || w == NARROW && dark {
+                s.shot(Shot { name: n, page: OVERVIEW, dark, w, dpi, range: 1, off: false, tweak: Some(t.as_ref()) });
+            }
+        }
+    }
+    let rooms = |a: &mut App| own("helped")(a);
+    for (n, t) in [("details-rooms", None), ("details-rooms-helped", Some(&rooms as Tweak))] {
+        for (dark, w, dpi) in [(true, WIN_W, 96.0), (true, WIN_W, 144.0), (true, NARROW, 96.0), (false, WIN_W, 96.0)] {
+            s.shot(Shot { name: n, page: DETAILS, dark, w, dpi, range: 1, off: false, tweak: t });
+        }
+    }
+}
+/// A program held over a ring, as with the mouse.
+fn pull(a: &mut App, key: &str, ring: usize) {
+    a.build();
+    let r = a.scene.borrow().r;
+    let u = (r.w.min(r.h) / 2.0 - 4.0) / 3.42 * orbit::RINGS[ring].0;
+    a.hold(key, (r.x + r.w / 2.0, r.y + r.h / 2.0));
+    around::drag_to(a, r.x + r.w / 2.0 - u * 0.8, r.y + r.h / 2.0 + u * 0.6);
 }
 
 /// The time of ui/fixtures/acted.
@@ -466,6 +563,7 @@ fn main_states(s: &mut Set, fdir: &Path) {
             s.dir = bare.clone();
         }
         s.four("overview-rules-empty", OVERVIEW, &|_| {});
+        s.four("overview-changed-rules-empty", OVERVIEW, &|_| {});
         s.dir = dir;
         let _ = std::fs::remove_dir_all(&bare);
     }
@@ -520,6 +618,15 @@ fn main_states(s: &mut Set, fdir: &Path) {
     s.shot(Shot { name: "hover-switch", page: SETTINGS, dark: false, w: WIN_W, dpi: 96.0, range: 1, off: false, tweak: Some(&first_tip) });
 }
 
+/// The orbit's calm PC, as its pictures draw it.
+#[cfg(test)]
+pub fn orbit_app(w: f32) -> App {
+    // the zone other tests set too: set while one runs, it would move its hours
+    std::env::set_var("PACELINE_UTC_OFFSET_SECS", "0");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/fixtures/orbit");
+    let mut s = Set { out: PathBuf::new(), stem: String::new(), reply: read(&dir.join("status-orbit.json")), dir: dir.join("data"), bus: None, rules: read(&dir.join("rules.json")), games: None, memory: None, procs: Usage::from_json(&read(&dir.join("procs.json")).expect("procs.json")), import: None, n: 0, bad: 0, store: Store::default() };
+    s.app(&Shot { name: "orbit", page: OVERVIEW, dark: true, w, dpi: 96.0, range: 1, off: false, tweak: None })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,7 +642,7 @@ mod tests {
     fn the_overview_counts_every_row_of_a_merged_one() {
         let row = |id, kind: &str, n| Arc::new(super::super::history::JRow { id, ts: 1000.0, pid: 9, n, what: Arc::new(super::super::history::What { kind: kind.into(), feature: "calm".into(), exe: "a.exe".into(), reason: "x; do this".into(), action: Arc::new(Value::Null), by_handle: false, who: "a.exe".into() }) });
         let mut s = Set { out: PathBuf::new(), stem: String::new(), reply: None, dir: PathBuf::new(), bus: None, rules: None, games: None, memory: None, procs: Usage::default(), import: None, n: 0, bad: 0, store: Store::default() };
-        let mut a = s.app(&Shot { name: "", page: 0, dark: false, w: WIN_W, dpi: 96.0, range: 1, off: false, tweak: None });
+        let mut a = s.app(&Shot { name: "overview-load", page: 0, dark: false, w: WIN_W, dpi: 96.0, range: 1, off: false, tweak: None });
         a.d.now = Some(1010.0);
         a.d.ov = Arc::new(super::super::history::Overview { rows: vec![row(1, "live", 40), row(41, "live", 2), row(43, "undo", 7), row(50, "unrestorable", 3)], ..Default::default() });
         a.build();
@@ -560,7 +667,7 @@ mod tests {
                 reply["status"]["choke"] = read(&ui.join("choke.json")).expect("choke.json")["now"]["choke"].clone();
             }
             let mut s = Set { out: PathBuf::new(), stem: String::new(), reply: Some(reply), dir: dir.join("data"), bus: None, rules: None, games: None, memory: None, procs: Usage::default(), import: None, n: 0, bad: 0, store: Store::default() };
-            let mut a = s.app(&Shot { name: "", page: 0, dark: false, w, dpi: 96.0, range, off: false, tweak: None });
+            let mut a = s.app(&Shot { name: "overview-load", page: 0, dark: false, w, dpi: 96.0, range, off: false, tweak: None });
             let mut y = None;
             // whatever a click on the switch said
             for n in if choke { 0..25 } else { 0..1 } {
@@ -580,9 +687,6 @@ mod tests {
                 assert_eq!(y, look("status.json", false, w, 0), "at {w} another range moves the chart");
                 assert!(y < 360.0, "at {w} the chart starts at {y}: something stands above its card");
                 for (f, choke) in [("status.json", true), ("status-day.json", false), ("ram-close/status-ram-close.json", false), ("jobs/status-jobs.json", false), ("status-stuck.json", false)] {
-                    if f == "status-stuck.json" && w < 760.0 {
-                        continue; // no room in the header: the banner says it
-                    }
                     let z = look(f, choke, w, range);
                     assert!((z - y).abs() < 0.5, "{f} at {w}: the chart moved from {y} to {z}");
                 }

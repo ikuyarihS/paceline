@@ -391,6 +391,11 @@ pub fn hands_off(exe: &str) -> bool {
     HANDS_OFF.contains(&e.as_str()) || crate::safety::input_program(&e) || e.starts_with("paceline") || crate::safety::readonly_reason(&e, &[]).is_some()
 }
 
+/// It starts games (LAUNCHERS): what it starts takes over its priority.
+pub fn starts_games(exe: &str) -> bool {
+    LAUNCHERS.contains(&exe.to_ascii_lowercase().as_str())
+}
+
 /// Chat apps, by the start of their name: used within the last minutes counts as in use (CHAT_KEEP_MS).
 const CHATS: &[&str] = &[
     "telegram", "ayugram", "discord", "whatsapp", "slack", "teams", "ms-teams", "msteams", "zalo", "signal", "viber", "line.exe", "messenger", "skype", "wechat", "weixin", "qq.exe",
@@ -641,8 +646,12 @@ const RESUME_START_SECS: u64 = 60;
 
 /// Episode::kinds of the times a game ran and background apps were slowed for it: nothing choked.
 const GAME: &str = "game";
-fn app_name(line: &str) -> &str {
-    line.split([' ', ':']).next().unwrap_or("")
+/// The program in a line of `Episode::calmed` ("<name> (<n> processes): <what it did>" or "<name>: <what it did>"), or in
+/// `App::who` alone. A name can hold spaces, brackets and dots; a colon never (Windows allows none in a file name).
+pub fn app_name(line: &str) -> &str {
+    let who = line.split_once(": ").map_or(line, |x| x.0);
+    let n = who.strip_suffix(" processes)").and_then(|x| x.rsplit_once(" (")).filter(|x| !x.1.is_empty() && x.1.bytes().all(|b| b.is_ascii_digit()));
+    n.map_or(who, |x| x.0)
 }
 impl Episode {
     pub fn game(&self) -> bool {
@@ -1574,6 +1583,20 @@ mod tests {
         }
     }
 
+    /// The name comes out of its line as `App::who` put it in, and two apps with the same first word are two.
+    #[test]
+    fn a_calmed_line_gives_its_program_back() {
+        for name in ["msedge.exe", "Docker Desktop.exe", "Adobe Premiere Pro.exe", "Tool (x86) 2.1.exe", "Tool (2 processes).exe", "a (b).c d.exe", "Secure System"] {
+            for n in [1, 3] {
+                let who = App { name: name.into(), pids: vec![1; n], cpu: 31.0, ..Default::default() }.who();
+                assert_eq!((app_name(&who), app_name(&format!("{who}: 31% CPU, 1.0 MB/s disk"))), (name, name));
+            }
+        }
+        let mut e = Episode::default();
+        e.slowed(&["Docker Desktop.exe (3 processes): 31% CPU".into(), "Docker Helper.exe: 9% CPU".into()], true);
+        e.slowed(&["Docker Desktop.exe (2 processes): 4% CPU".into()], false);
+        assert_eq!(e.calmed.len(), 2, "{:?}", e.calmed);
+    }
     /// The delay before is that of the choke, not of the calm moment it began in; the delay after counts only while the
     /// PC is still full, so a load that ended by itself is not told as our help.
     #[test]

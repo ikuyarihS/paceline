@@ -20,8 +20,20 @@ pub struct Group {
     pub priority: String,
     pub cat: String,
     pub count: usize,
+    /// how many of its processes Paceline has no right to change
+    pub locked: usize,
     pub cores: f64,
     pub ram_mb: f64,
+    /// its processes now (never saved)
+    pub pids: Vec<u32>,
+}
+/// Windows' answer about a program with more rights (`why_words`).
+const MORE_RIGHTS: &str = "the program runs as administrator or as another user";
+impl Group {
+    /// Paceline can change none of its processes.
+    pub fn shut(&self) -> bool {
+        self.locked > 0 && self.locked >= self.count || self.path_why.contains(MORE_RIGHTS)
+    }
 }
 #[derive(Default, Clone, Debug)]
 pub struct Usage {
@@ -30,6 +42,8 @@ pub struct Usage {
     pub total_pct: f64,
     pub cores: usize,
     pub core_pct: Vec<f64>,
+    /// the core each logical processor is a part of; empty = not known
+    pub core_of: Vec<u8>,
     pub groups: Vec<Group>,
     pub other_cores: f64,
 }
@@ -37,12 +51,12 @@ impl Usage {
     pub fn to_json(&self) -> Value {
         let r = |v: f64, k: f64| (v * k).round() / k;
         json!({"ts": self.ts, "secs": r(self.secs, 1000.0), "total_pct": r(self.total_pct, 100.0), "cores": self.cores,
-            "core_pct": self.core_pct.iter().map(|c| r(*c, 10.0)).collect::<Vec<_>>(), "other_cores": r(self.other_cores, 1000.0),
-            "groups": self.groups.iter().map(|g| json!({"name": g.name, "path": g.path, "path_why": g.path_why, "priority": g.priority, "cat": g.cat, "count": g.count, "cores": r(g.cores, 1000.0), "ram_mb": r(g.ram_mb, 10.0)})).collect::<Vec<_>>()})
+            "core_pct": self.core_pct.iter().map(|c| r(*c, 10.0)).collect::<Vec<_>>(), "core_of": self.core_of, "other_cores": r(self.other_cores, 1000.0),
+            "groups": self.groups.iter().map(|g| json!({"name": g.name, "path": g.path, "path_why": g.path_why, "priority": g.priority, "cat": g.cat, "count": g.count, "locked": g.locked, "cores": r(g.cores, 1000.0), "ram_mb": r(g.ram_mb, 10.0)})).collect::<Vec<_>>()})
     }
     pub fn from_json(o: &Value) -> Usage {
-        let groups = super::fmt::list(&o["groups"]).iter().map(|g| Group { name: s(&g["name"]).into(), path: g["path"].as_str().map(String::from), path_why: s(&g["path_why"]).into(), priority: s(&g["priority"]).into(), cat: super::fmt::or(&g["cat"], "apps").into(), count: f(&g["count"]) as usize, cores: f(&g["cores"]), ram_mb: f(&g["ram_mb"]) }).collect();
-        Usage { ts: f(&o["ts"]), secs: f(&o["secs"]), total_pct: f(&o["total_pct"]), cores: f(&o["cores"]) as usize, core_pct: super::fmt::list(&o["core_pct"]).iter().map(f).collect(), groups, other_cores: f(&o["other_cores"]) }
+        let groups = super::fmt::list(&o["groups"]).iter().map(|g| Group { name: s(&g["name"]).into(), path: g["path"].as_str().map(String::from), path_why: s(&g["path_why"]).into(), priority: s(&g["priority"]).into(), cat: super::fmt::or(&g["cat"], "apps").into(), count: f(&g["count"]) as usize, locked: f(&g["locked"]) as usize, cores: f(&g["cores"]), ram_mb: f(&g["ram_mb"]), pids: vec![] }).collect();
+        Usage { ts: f(&o["ts"]), secs: f(&o["secs"]), total_pct: f(&o["total_pct"]), cores: f(&o["cores"]) as usize, core_pct: super::fmt::list(&o["core_pct"]).iter().map(f).collect(), core_of: super::fmt::list(&o["core_of"]).iter().map(|v| f(v) as u8).collect(), groups, other_cores: f(&o["other_cores"]) }
     }
 }
 
@@ -118,6 +132,58 @@ fn take() -> Snap {
         }
     }
     sn
+}
+
+/// The core each logical processor belongs to: two threads of one core stand together in the pictures. Empty = not told.
+pub fn core_of(n: usize) -> Vec<u8> {
+    static SETS: OnceLock<Vec<paceline::collectors::CpuSet>> = OnceLock::new();
+    let sets = SETS.get_or_init(paceline::collectors::live::cpu_sets);
+    let v: Vec<u8> = (0..n).filter_map(|i| sets.iter().find(|s| s.group == 0 && s.logical as usize == i).map(|s| s.core)).collect();
+    if v.len() == n && sets.len() == n { v } else { vec![] }
+}
+/// The logical processors of a list of Windows' cpu set numbers, as in a stored change.
+pub fn of_sets(ids: &[u32], n: usize) -> Vec<bool> {
+    let sets = paceline::collectors::live::cpu_sets();
+    (0..n).map(|i| sets.iter().any(|s| s.group == 0 && s.logical as usize == i && ids.contains(&s.id))).collect()
+}
+/// Where these processes may run: the cores they were given, else those Windows lets them use. None: it does not say.
+pub fn may_run_on(pids: &[u32], n: usize) -> Option<Vec<bool>> {
+    let mut v = vec![false; n];
+    let mut told = false;
+    for p in pids {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, *p);
+            if h.is_null() {
+                continue;
+            }
+            let (mut ids, mut len) = ([0u32; 256], 0u32);
+            let given = GetProcessDefaultCpuSets(h, ids.as_mut_ptr(), 256, &mut len) != 0 && len > 0;
+            let (mut mine, mut all) = (0usize, 0usize);
+            if given {
+                of_sets(&ids[..len as usize], n).into_iter().enumerate().for_each(|(i, on)| v[i] |= on);
+                told = true;
+            } else if GetProcessAffinityMask(h, &mut mine, &mut all) != 0 {
+                // (0: it runs in several groups of processors)
+                (0..n).for_each(|i| v[i] |= mine == 0 || i >= 64 || mine >> i & 1 == 1);
+                told = true;
+            }
+            CloseHandle(h);
+        }
+    }
+    told.then_some(v)
+}
+/// Each logical processor's load since the last call, in percent.
+pub fn cores_now(prev: &mut Vec<(i64, i64)>) -> Vec<f32> {
+    let n = paceline::collectors::live::logical_cpus() as usize;
+    let (mut b, mut ret) = (vec![0u8; 48 * n], 0);
+    if unsafe { NtQuerySystemInformation(8, b.as_mut_ptr(), b.len() as u32, &mut ret) } != 0 {
+        prev.clear();
+        return vec![];
+    }
+    let now: Vec<(i64, i64)> = (0..n).map(|c| (i64_at(&b, c * 48), i64_at(&b, c * 48 + 8) + i64_at(&b, c * 48 + 16))).collect();
+    let v = if prev.len() == n { prev.iter().zip(&now).map(|(a, b)| if b.1 > a.1 { (100.0 * (1.0 - (b.0 - a.0) as f32 / (b.1 - a.1) as f32)).clamp(0.0, 100.0) } else { 0.0 }).collect() } else { vec![] };
+    *prev = now;
+    v
 }
 
 fn has(l: &[&str], n: &str) -> bool {
@@ -215,7 +281,7 @@ fn why_words(pid: u32, err: u32, protected: bool) -> String {
     match err {
         _ if pid <= 4 => "Part of Windows itself (no program file)".into(),
         5 if protected => "Path unknown: a protected Windows process (Windows lets no program look inside it)".into(),
-        5 => "Path unknown: Windows denied Paceline a look (the program runs as administrator or as another user)".into(),
+        5 => format!("Path unknown: Windows denied Paceline a look ({MORE_RIGHTS})"),
         87 | 299 => "Path unknown: the program ended before Paceline could read it".into(),
         0 => "Path unknown".into(),
         e => format!("Path unknown (Windows error {e})"),
@@ -228,6 +294,8 @@ pub struct Sampler {
     /// path, Windows' error, and whether the process itself says it is protected
     paths: HashMap<Key, (Option<String>, u32, Option<bool>)>,
     services: HashMap<String, bool>,
+    /// the processes Paceline has no right to change, each asked once
+    locked: HashMap<Key, bool>,
 }
 impl Sampler {
     fn path(&mut self, k: Key) -> (Option<String>, u32, Option<bool>) {
@@ -253,6 +321,19 @@ impl Sampler {
                 r
             })
             .clone()
+    }
+    /// Not asked of Windows' own, an anti-cheat and what lies in a game folder: those are never slowed, and left alone here.
+    fn locked(&mut self, k: Key, name: &str) -> bool {
+        if let Some(v) = self.locked.get(&k) {
+            return *v;
+        }
+        if self.locked.len() > 4000 {
+            self.locked.clear();
+        }
+        let spared = k.0 <= 4 || paceline::safety::readonly_reason(name, &[]).is_some() || self.path(k).0.is_some_and(|p| paceline::safety::game_library(&p).is_some());
+        let v = !spared && paceline::collectors::live::may_change(k.0) == Some(false);
+        self.locked.insert(k, v);
+        v
     }
     /// What used the CPU since the last look; the first look waits for its second snapshot.
     pub fn look(&mut self) -> Usage {
@@ -308,11 +389,11 @@ impl Sampler {
                     pr.push(w);
                 }
             }
-            groups.push(Group { cat: category(&name, path.as_deref()).into(), path_why, priority: if pr.len() == 1 { pr[0].into() } else { format!("Mixed: {}", pr.join(", ")) }, count: v.len(), cores: v.iter().map(|x| x.1).sum::<f64>() * scale, ram_mb: v.iter().map(|x| b.procs[&x.0].ram_mb).sum(), name, path });
+            groups.push(Group { cat: category(&name, path.as_deref()).into(), path_why, priority: if pr.len() == 1 { pr[0].into() } else { format!("Mixed: {}", pr.join(", ")) }, count: v.len(), locked: v.iter().filter(|x| self.locked(x.0, &name)).count(), cores: v.iter().map(|x| x.1).sum::<f64>() * scale, ram_mb: v.iter().map(|x| b.procs[&x.0].ram_mb).sum(), pids: v.iter().map(|x| x.0 .0).collect(), name, path });
         }
         groups.sort_by(|x, y| y.cores.total_cmp(&x.cores).then(y.ram_mb.total_cmp(&x.ram_mb)));
         self.prev = Some(b);
-        Usage { ts: paceline::util::now_ms() as f64 / 1000.0, secs: wall / 1e7, total_pct: total, cores: n, core_pct, groups, other_cores: (all - sum).max(0.0) }
+        Usage { ts: paceline::util::now_ms() as f64 / 1000.0, secs: wall / 1e7, total_pct: total, cores: n, core_pct, core_of: core_of(n), groups, other_cores: (all - sum).max(0.0) }
     }
 }
 
@@ -339,6 +420,18 @@ mod tests {
         assert_eq!(u.core_pct.len(), u.cores);
         let back = Usage::from_json(&u.to_json());
         assert_eq!(back.groups.len(), u.groups.len());
+    }
+    #[test]
+    fn a_program_says_where_it_may_run() {
+        let n = paceline::collectors::live::logical_cpus() as usize;
+        let v = may_run_on(&[std::process::id()], n).expect("this process");
+        assert!(v.len() == n && v.iter().any(|x| *x));
+        assert_eq!(may_run_on(&[], n), None);
+        let mut prev = vec![];
+        assert!(cores_now(&mut prev).is_empty(), "one look says nothing yet");
+        std::thread::sleep(Duration::from_millis(50));
+        let c = cores_now(&mut prev);
+        assert!(c.len() == n && c.iter().all(|x| (0.0..=100.0).contains(x)));
     }
     #[test]
     fn programs_have_their_kind() {

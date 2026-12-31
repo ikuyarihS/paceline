@@ -3,6 +3,8 @@
 //! from where the last read stopped; a file no longer on disk leaves the memory.
 use super::fmt::{list, num, yes};
 use crate::base::{f, s};
+use super::orbit::Hour;
+use paceline::pressure::Episode;
 use paceline::shadow::Many;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -234,6 +236,8 @@ pub struct Store {
     ahead: Vec<(PathBuf, JRow, Option<i64>)>,
     now: f64,
     load: HashMap<PathBuf, (Tail, BTreeMap<i64, Agg>)>,
+    /// the times the PC was full, and the files' sizes they were read at
+    full: (Vec<(PathBuf, u64)>, Arc<Vec<Episode>>),
 }
 
 /// One 20-second step of the load: sums and counts of its samples.
@@ -497,10 +501,145 @@ impl Store {
         (b > a).then(|| (a, b.min(now)))
     }
 
+    /// The times the PC was full in the last 24 hours and a bit, oldest first.
+    pub fn episodes(&mut self, data: &Path, now: f64) -> Arc<Vec<Episode>> {
+        let fs: Vec<(PathBuf, u64)> = files(&data.join("store"), "chokes").into_iter().filter(|(_, d)| (*d + 1) as f64 * 86400.0 > now - 90_000.0).map(|(p, _)| (p.clone(), std::fs::metadata(&p).map_or(0, |m| m.len()))).collect();
+        if fs != self.full.0 || self.full.1.iter().any(|e| (e.ts as f64) < now - 90_000.0) {
+            let all: Vec<String> = fs.iter().filter_map(|(p, _)| paceline::util::read_lines(p).ok()).collect();
+            let mut v: Vec<Episode> = Episode::read(all.iter().flat_map(|t| t.lines())).into_iter().filter(|e| e.ts as f64 >= now - 90_000.0 && e.ts as f64 <= now).collect();
+            v.sort_by_key(|e| e.ts);
+            self.full = (fs, Arc::new(v));
+        }
+        self.full.1.clone()
+    }
+    /// The last 24 hours, each at its hour of the day; the hours after this one are yesterday's.
+    pub fn hours(&mut self, data: &Path, now: f64) -> [Hour; 24] {
+        let mut v = [Hour::default(); 24];
+        let from = hours_from(now);
+        for (k, _) in self.steps(data, from, now) {
+            v[super::fmt::local((k * STEP) as f64).h as usize % 24].seen = true;
+        }
+        for e in self.episodes(data, now).iter().filter(|e| e.ts as f64 >= from) {
+            let h = &mut v[super::fmt::local(e.ts as f64).h as usize % 24];
+            (h.seen, h.full, h.helped) = (true, h.full + 1, h.helped + helps(e) as u32);
+        }
+        v
+    }
+
     /// Is there any sample before `t`? A gap at a range's start is then "Paceline was not running", not "no data yet".
     pub fn any_before(&mut self, data: &Path, t: f64) -> bool {
         !self.steps(data, t - 86400.0, t).is_empty() || files(&data.join("store"), "samples").iter().any(|(_, d)| ((d + 1) as f64) * 86400.0 < t - 86400.0)
     }
+}
+
+/// A change in place as a picture's fixture writes it: {exe, pid, n, ts, feature, action}.
+pub fn open_row(o: &Value) -> Arc<JRow> {
+    let what = Texts::default().what("live", s(&o["feature"]), s(&o["exe"]), s(&o["reason"]), Arc::new(o["action"].clone()), false);
+    Arc::new(JRow { id: f(&o["ts"]) as i64, ts: f(&o["ts"]), pid: f(&o["pid"]) as u32, n: (f(&o["n"]) as u32).max(1), what })
+}
+/// The first moment of the 24 hours that end with this one.
+fn hours_from(now: f64) -> f64 {
+    let l = super::fmt::local(now);
+    now.floor() - (l.mi * 60 + l.s) as f64 - 23.0 * 3600.0
+}
+/// The clock hour `h` of the last 24: from, to.
+pub fn hour_span(h: usize, now: f64) -> (f64, f64) {
+    let a = (0..24).map(|i| hours_from(now) + i as f64 * 3600.0).find(|t| super::fmt::local(*t).h as usize == h).unwrap_or(now - 3600.0);
+    (a, a + 3600.0)
+}
+/// Paceline did something about it.
+pub fn helps(e: &Episode) -> bool {
+    !e.calmed.is_empty() || e.paused > 0
+}
+/// What is on record of an hour: who took the CPU, how it was, and what Paceline did. Averages of its samples.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Past {
+    pub hour: usize,
+    pub from: f64,
+    pub to: f64,
+    /// how many samples there are; 0 = nothing is on record
+    pub n: usize,
+    pub cpu: f64,
+    pub gpu: Option<f64>,
+    pub ram_mb: Option<f64>,
+    pub late: Option<f64>,
+    /// the program that was in front most of the time
+    pub front: String,
+    /// (program, its part of the CPU in percent), the biggest first
+    pub top: Vec<(String, f64)>,
+    pub full: usize,
+    pub helped: usize,
+    /// the programs that were slowed, each once; the most jobs that were paused at a time, and how often some were (which
+    /// ones is not stored, so they are never added up: the same ones can be paused each time)
+    pub calmed: Vec<String>,
+    pub paused: usize,
+    pub pauses: usize,
+    /// the answer time before and after, of the longest time it was full
+    pub wait: Option<(f64, f64)>,
+    pub why: String,
+}
+pub fn past(data: &Path, hour: usize, now: f64) -> Past {
+    let (from, to) = hour_span(hour, now);
+    let mut p = Past { hour, from, to: to.min(now), ..Default::default() };
+    let store = data.join("store");
+    let mut top: HashMap<String, f64> = HashMap::new();
+    let mut front: HashMap<String, usize> = HashMap::new();
+    // (sum, how many) of each reading that a sample can lack
+    let mut mean = [(0.0, 0usize); 3];
+    let mut each = |l: &str| {
+        if value(l.as_bytes(), b"\"ts\":").is_none_or(|t| t < from || t >= to || t > now) {
+            return;
+        }
+        let Ok(o) = serde_json::from_str::<Value>(l) else { return };
+        let Some(cpu) = num(&o["total"]) else { return };
+        p.n += 1;
+        p.cpu += cpu;
+        for (m, k) in mean.iter_mut().zip(["gpu", "ram_mb", "late"]) {
+            if let Some(v) = num(&o[k]) {
+                *m = (m.0 + v, m.1 + 1);
+            }
+        }
+        if let Some(f) = o["fg"].as_str() {
+            *front.entry(f.into()).or_default() += 1;
+        }
+        for t in list(&o["top"]) {
+            if let (Some(e), Some(v)) = (t[0].as_str(), num(&t[1])) {
+                *top.entry(e.into()).or_default() += v;
+            }
+        }
+    };
+    let day = |t: f64| (t / 86400.0).floor() as i64;
+    for (f, _) in files(&store, "samples").into_iter().filter(|(_, d)| *d >= day(from) && *d <= day(to)) {
+        Tail::default().lines(&f, &mut each);
+    }
+    if p.n > 0 {
+        p.cpu /= p.n as f64;
+        [p.gpu, p.ram_mb, p.late] = mean.map(|(s, n)| (n > 0).then(|| s / n as f64));
+        p.top = top.into_iter().map(|(e, v)| (e, v / p.n as f64)).collect();
+        p.top.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        p.front = front.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map(|x| x.0).unwrap_or_default();
+    }
+    let lines: Vec<String> = ["chokes", "covers"].iter().flat_map(|k| files(&store, k)).filter(|(_, d)| *d >= day(from) - 1 && *d <= day(to)).filter_map(|(f, _)| paceline::util::read_lines(&f).ok()).collect();
+    let mut long = 0;
+    for e in Episode::read(lines.iter().flat_map(|t| t.lines())).into_iter().filter(|e| e.ts as f64 >= from && (e.ts as f64) < to && e.ts as f64 <= now) {
+        p.full += !e.game() as usize;
+        p.helped += (!e.game() && helps(&e)) as usize;
+        p.paused = p.paused.max(e.paused as usize);
+        p.pauses += (e.paused > 0) as usize;
+        for c in &e.calmed {
+            let n = paceline::pressure::app_name(c).to_string();
+            if !n.is_empty() && !p.calmed.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+                p.calmed.push(n);
+            }
+        }
+        if e.end.saturating_sub(e.ts) >= long && !e.game() {
+            long = e.end.saturating_sub(e.ts);
+            (p.wait, p.why) = (e.late_before.zip(e.late_after), e.words.clone());
+        } else if p.why.is_empty() {
+            p.why = e.words.clone();
+        }
+    }
+    p
 }
 
 /// One sample line into its step. Read by key, not as JSON: a week of them is 50 MB.
@@ -552,6 +691,32 @@ mod tests {
     use super::*;
     fn line(ts: u64, total: f64, more: &str) -> String {
         format!("{{\"ts\":{ts},\"total\":{total}{more}}}\n")
+    }
+    /// An hour of the ring shows what is on record, and nothing else: another hour, an empty one, one that is not over.
+    #[test]
+    fn an_hour_tells_only_what_is_on_record() {
+        std::env::set_var("PACELINE_UTC_OFFSET_SECS", "0");
+        let d = paceline::util::test_dir("window-hours");
+        let store = d.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let t0 = 1_800_000_000u64 / 86400 * 86400 + 14 * 3600; // 14:00
+        let now = (t0 + 3600 + 600) as f64; // 15:10
+        let day = paceline::util::day_string(t0);
+        let s = |t: u64, cpu: f64, top: &str| line(t, cpu, &format!(",\"late\":4,\"fg\":\"game.exe\",\"gpu\":50,\"top\":{top}"));
+        std::fs::write(store.join(format!("samples-{day}.jsonl")), s(t0 - 10, 99.0, "[[\"other.exe\",90]]") + &s(t0 + 5, 40.0, "[[\"a.exe\",20],[\"a.exe\",10],[\"b.exe\",6]]") + &s(t0 + 9, 60.0, "[[\"a.exe\",30],[null,3]]") + &s(t0 + 3600, 1.0, "[]")).unwrap();
+        let e = |ts: u64, end: u64, calmed: &str, more: &str| format!("{{\"ts\":{ts},\"end\":{end},\"kinds\":[\"cpu\"],\"words\":\"w{ts}\",\"calmed\":{calmed},\"paused\":2,\"slowed\":7{more}}}\n");
+        std::fs::write(store.join(format!("chokes-{day}.jsonl")), e(t0 + 100, t0 + 160, "[\"B.exe (3 processes): 9% CPU\",\"My Tool (x86) 2.1.exe (2 processes): 5% CPU\"]", ",\"late_before\":14.0,\"late_after\":1.0") + &e(t0 + 300, t0 + 310, "[]", "") + &e(t0 + 3700, t0 + 3710, "[\"c.exe: 1% CPU\"]", "")).unwrap();
+        let p = past(&d, 14, now);
+        assert_eq!((p.n, p.cpu, p.late, p.gpu, p.ram_mb, p.front.as_str()), (2, 50.0, Some(4.0), Some(50.0), None, "game.exe"));
+        assert_eq!(p.top, [("a.exe".to_string(), 30.0), ("b.exe".to_string(), 3.0)]);
+        assert_eq!((p.full, p.helped, p.paused, p.pauses, p.calmed.clone(), p.wait), (2, 2, 2, 2, vec!["B.exe".to_string(), "My Tool (x86) 2.1.exe".to_string()], Some((14.0, 1.0))));
+        assert_eq!((past(&d, 15, now).n, past(&d, 15, now).full), (1, 1));
+        // yesterday 20:00 has no record
+        let none = past(&d, 20, now);
+        assert_eq!((none.n, none.full, none.from), (0, 0, (t0 + 6 * 3600 - 86400) as f64));
+        let h = Store::default().hours(&d, now);
+        assert_eq!(h[14], Hour { seen: true, full: 2, helped: 2 });
+        assert!(h[15].seen && h[13].seen && !h[20].seen && h[20].full == 0);
     }
     #[test]
     fn a_day_is_read_on_and_a_half_written_line_waits() {

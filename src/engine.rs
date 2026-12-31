@@ -221,6 +221,23 @@ pub fn update_waits(game_in_front: bool, holding: bool, releasing: bool) -> bool
     game_in_front || holding || releasing
 }
 
+/// What the update waits for, in the words of the hub (`updater::Status::state` and `game_closed`). `game`: one runs, or a
+/// recording or the pause file holds; `waits`: `update_waits`; `cause`: what the hold was for (empty: an engine restart
+/// found it).
+pub fn update_waits_for(game: bool, waits: bool, cause: &str) -> (&'static str, bool) {
+    use crate::updater::{WAITING_GAME, WAITING_JOBS};
+    let by_game = !cause.is_empty() && cause != PAUSE_FILE && !cause.starts_with(RECORDING);
+    match (waits, game, by_game) {
+        (true, true, _) => (WAITING_GAME, false),
+        // its game is gone: nobody has to close anything
+        (true, false, true) => (WAITING_GAME, true),
+        _ => (WAITING_JOBS, false),
+    }
+}
+/// `hold_cause` of what is no game.
+const RECORDING: &str = "the RecBox recording";
+const PAUSE_FILE: &str = "your pause file";
+
 /// Everything paused now, by whichever part: (pid, exe).
 pub fn paused_now(open: &[crate::shadow::Entry]) -> Vec<(u32, String)> {
     open.iter().filter(|e| matches!(e.action, crate::safety::Action::Suspend)).map(|e| (e.pid, e.exe.clone())).collect()
@@ -1985,12 +2002,12 @@ mod win {
             if !now_games.is_empty() {
                 hold_cause = now_games.join(", ");
             } else if let Some(r) = &rec_exe {
-                hold_cause = format!("the RecBox recording ({r})");
+                hold_cause = format!("{} ({r})", crate::engine::RECORDING);
             }
             // the owner's pause file holds like a game, for as long as it is there (governor2's flag)
             let by_file = crate::engine::pause_file_name(&cfg.hold.pause_file);
             if by_file.is_some() && now_games.is_empty() && rec_exe.is_none() {
-                hold_cause = "your pause file".into();
+                hold_cause = crate::engine::PAUSE_FILE.into();
             }
             hold.releasing = release.active();
             let step = hold.update_with(games.iter().copied(), recording.is_some() || by_file.is_some(), same, !own_jobs.is_empty(), now);
@@ -2594,12 +2611,13 @@ mod win {
                     updater::Gate::Wait => {
                         // said once, and again when another check's result took its place
                         let said = updater::read_status(root);
-                        let state = if gaming { updater::WAITING_GAME } else { updater::WAITING_JOBS };
-                        let other = said.state != state || Some(&said.version) != target.as_ref();
+                        let there = game_fg.is_some() || !games.is_empty() || !hold.games.is_empty() || recording.is_some() || by_file.is_some();
+                        let (state, game_closed) = crate::engine::update_waits_for(there, gaming, &hold_cause);
+                        let other = said.state != state || said.game_closed != game_closed || Some(&said.version) != target.as_ref();
                         if !waiting_said || other && said.state != updater::CHECKING && said.state != updater::DOWNLOADING {
                             waiting_said = true;
                             let notes = if rollback_asked { String::new() } else { up.ready_notes.clone() };
-                            updater::write_status(root, &updater::Status { state: state.into(), version: target.clone().unwrap_or_default(), progress: 100.0, notes, ts: now, ..Default::default() });
+                            updater::write_status(root, &updater::Status { state: state.into(), game_closed, version: target.clone().unwrap_or_default(), progress: 100.0, notes, ts: now, ..Default::default() });
                         }
                     }
                     updater::Gate::Apply => {
@@ -3400,6 +3418,29 @@ mod tests {
             assert!(update_waits(g, h, r));
         }
         assert!(!update_waits(false, false, false));
+    }
+    /// The card said "Waiting until your game closes" while no game was there any more: the hold's quiet minute and the staged
+    /// release still ran. It says so only while one is.
+    #[test]
+    fn an_update_says_the_game_is_closed_when_it_is() {
+        // (state, the game is closed): the state is one the windows before this one know too, else they offer a restart
+        const WAITING_GAME: (&str, bool) = ("waiting_game", false);
+        const GAME_CLOSED: (&str, bool) = ("waiting_game", true);
+        const WAITING_JOBS: (&str, bool) = ("waiting_jobs", false);
+        // (a game runs, the hold holds, the release runs, what it was for)
+        let of = |game: bool, holding: bool, releasing: bool, cause: &str| update_waits_for(game, update_waits(false, holding, releasing), cause);
+        assert_eq!(of(true, true, false, "plgame.exe"), WAITING_GAME);
+        assert_eq!(update_waits_for(true, update_waits(true, false, false), ""), WAITING_GAME, "a game with no job to pause");
+        // it closed: the quiet minute, then the release
+        assert_eq!((of(false, true, false, "plgame.exe"), of(false, false, true, "plgame.exe")), (GAME_CLOSED, GAME_CLOSED));
+        // back in the game while the release ran
+        assert_eq!(of(true, true, true, "plgame.exe"), WAITING_GAME);
+        // what was no game is not called one
+        for cause in ["", PAUSE_FILE, "the RecBox recording (RecBox.exe)"] {
+            assert_eq!(of(false, false, true, cause), WAITING_JOBS, "{cause}");
+        }
+        // jobs another part paused, after a game or not
+        assert_eq!((of(false, false, false, "plgame.exe"), of(false, false, false, "")), (WAITING_JOBS, WAITING_JOBS));
     }
 
     /// 174 jobs of the overload pause, an update asked for: it waits while they are paused, and is never put off for ever.

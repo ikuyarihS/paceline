@@ -35,15 +35,16 @@ impl Info {
     pub fn is_ready(&self) -> bool {
         self.state == "ready" || self.waits() && !self.going_back()
     }
-    /// The switch was asked for and waits: for the game, or for jobs that are paused.
+    /// The switch was asked for and waits: for the game, for what the game had paused, or for jobs that are paused.
     pub fn waits(&self) -> bool {
-        matches!(self.state.as_str(), "waiting_game" | "waiting_jobs")
+        matches!(self.state.as_str(), "waiting_game" | "game_closed" | "waiting_jobs")
     }
     /// The tray menu's line.
     pub fn tray_words(&self) -> &'static str {
         match self.state.as_str() {
             "waiting_game" => "Update waits until your game closes",
             "waiting_jobs" => "Update waits until your paused jobs go on",
+            "game_closed" => "Update follows when your paused programs run again",
             _ => "Update ready: restart",
         }
     }
@@ -57,6 +58,10 @@ impl Info {
             last_check: f(&state["last_check"]), auto_off: state["auto_off"].as_bool().unwrap_or(false),
             ..Default::default()
         };
+        // the engine says it beside a state that older windows know (updater::Status::game_closed)
+        if u.state == "waiting_game" && status["game_closed"] == true {
+            u.state = "game_closed".into();
+        }
         let newer = |a: &str, b: &str| matches!((Version::parse(a), Version::parse(b)), (Ok(a), Ok(b)) if a > b);
         for g in state["bad"].as_array().into_iter().flatten().map(s) {
             if newer(g, &u.current) && (u.given_up.is_empty() || newer(g, &u.given_up)) {
@@ -66,7 +71,7 @@ impl Info {
         let ch = s(&state["channel"]);
         u.channel = if ch == "stable" || ch == "beta" { ch } else if cfg_channel == "beta" { "beta" } else { "stable" }.to_string();
         // a download waiting (update.json) wins over an older line; a check that never finished says so
-        if !u.ready.is_empty() && !matches!(u.state.as_str(), "waiting_game" | "waiting_jobs" | "applying" | "checking" | "downloading") {
+        if !u.ready.is_empty() && !matches!(u.state.as_str(), "waiting_game" | "game_closed" | "waiting_jobs" | "applying" | "checking" | "downloading") {
             if u.version != u.ready {
                 u.notes = t(&state["ready_notes"]);
             }
@@ -309,6 +314,9 @@ mod tests {
         assert!(u.going_back() && !u.is_ready());
         let u = Info::from(&json!({"state": "waiting_jobs", "version": "0.4.0"}), &json!({"current": "0.3.0", "previous": "0.2.0", "ready": "0.4.0"}), "", 0.0);
         assert!(u.is_ready() && u.waits() && u.state == "waiting_jobs" && u.tray_words().contains("paused jobs"));
+        // the game is closed, what it had paused is still let go: it waits, and no line says that a game runs
+        let u = Info::from(&json!({"state": "waiting_game", "game_closed": true, "version": "0.4.0"}), &json!({"current": "0.3.0", "previous": "0.2.0", "ready": "0.4.0"}), "", 0.0);
+        assert!(u.is_ready() && u.waits() && u.state == "game_closed" && !u.tray_words().contains("game"));
         let u = Info::from(&json!({"state": "waiting_game", "version": "0.2.0"}), &json!({"current": "0.3.0", "previous": "0.2.0", "ready": "0.4.0"}), "", 0.0);
         assert!(u.going_back() && !u.is_ready());
         let u = Info::from(&json!({"state": "up_to_date"}), &json!({"current": "0.3.0", "bad": ["0.3.1", "0.4.0-beta.2", "0.2.0"]}), "", 0.0);

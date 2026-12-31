@@ -1,0 +1,215 @@
+{
+ "ts": 1798349820,
+ "secs": 8.0,
+ "total_pct": 21.4,
+ "cores": 16,
+ "core_pct": [
+  33.5,
+  33.6,
+  33.3,
+  26.1,
+  27.4,
+  24.3,
+  21.9,
+  36.6,
+  16.3,
+  7.6,
+  27.8,
+  20.9,
+  22.5,
+  24.1,
+  13.0,
+  11.4
+ ],
+ "core_of": [
+  0,
+  0,
+  1,
+  1,
+  2,
+  2,
+  3,
+  3,
+  4,
+  4,
+  5,
+  5,
+  6,
+  6,
+  7,
+  7
+ ],
+ "other_cores": 0.985,
+ "groups": [
+  {
+   "name": "editor.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 6,
+   "cores": 0.5,
+   "ram_mb": 1130
+  },
+  {
+   "name": "browser.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 23,
+   "cores": 0.62,
+   "ram_mb": 1640
+  },
+  {
+   "name": "python.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "jobs",
+   "count": 3,
+   "cores": 0.44,
+   "ram_mb": 2210
+  },
+  {
+   "name": "node.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "jobs",
+   "count": 16,
+   "cores": 0.31,
+   "ram_mb": 2010
+  },
+  {
+   "name": "MsMpEng.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "security",
+   "count": 1,
+   "cores": 0.26,
+   "ram_mb": 797
+  },
+  {
+   "name": "chat.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 6,
+   "cores": 0.16,
+   "ram_mb": 525
+  },
+  {
+   "name": "music.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 4,
+   "cores": 0.11,
+   "ram_mb": 310
+  },
+  {
+   "name": "helper0.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 1,
+   "cores": 0.004,
+   "ram_mb": 30
+  },
+  {
+   "name": "helper1.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 1,
+   "cores": 0.004,
+   "ram_mb": 30
+  },
+  {
+   "name": "helper2.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 1,
+   "cores": 0.004,
+   "ram_mb": 30
+  },
+  {
+   "name": "helper3.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 1,
+   "cores": 0.004,
+   "ram_mb": 30
+  },
+  {
+   "name": "helper4.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 1,
+   "cores": 0.004,
+   "ram_mb": 30
+  },
+  {
+   "name": "helper5.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 1,
+   "cores": 0.004,
+   "ram_mb": 30
+  },
+  {
+   "name": "helper6.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 1,
+   "cores": 0.004,
+   "ram_mb": 30
+  },
+  {
+   "name": "helper7.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 1,
+   "cores": 0.004,
+   "ram_mb": 30
+  },
+  {
+   "name": "helper8.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "apps",
+   "count": 1,
+   "cores": 0.004,
+   "ram_mb": 30
+  },
+  {
+   "name": "svchost.exe",
+   "path": null,
+   "path_why": "Path unknown",
+   "priority": "Normal",
+   "cat": "system",
+   "count": 80,
+   "cores": 0.003,
+   "ram_mb": 600
+  }
+ ]
+}

@@ -412,6 +412,48 @@ pub fn ui_access(pid: u32) -> bool {
     }
 }
 
+/// May this program change that process, as the actuator would open it (actuate::WRITE_ACCESS)? Read from the process's own
+/// access list, so nothing is opened for write: one that runs as administrator or as another user says no, and mostly lets
+/// its path be read all the same. None: it is gone, or Windows does not say.
+pub fn may_change(pid: u32) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    // this program's own token, as the check wants it (0: not to be had)
+    static ME: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    unsafe {
+        let me = *ME.get_or_init(|| {
+            let (mut t, mut d): (HANDLE, HANDLE) = std::mem::zeroed();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut t) == 0 {
+                return 0;
+            }
+            let ok = DuplicateToken(t, SecurityIdentification, &mut d) != 0;
+            CloseHandle(t);
+            if ok { d as usize } else { 0 }
+        }) as HANDLE;
+        if null(me) {
+            return None;
+        }
+        let h = OpenProcess(READ_CONTROL, 0, pid);
+        if null(h) {
+            return (GetLastError() == ERROR_ACCESS_DENIED).then_some(false);
+        }
+        // (u64s: the list is aligned)
+        let (mut sd, mut need) = (vec![0u64; 512], 0u32);
+        let what = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+        let read = GetKernelObjectSecurity(h, what, sd.as_mut_ptr() as *mut c_void, 4096, &mut need) != 0;
+        CloseHandle(h);
+        if !read {
+            return None;
+        }
+        let map = GENERIC_MAPPING { GenericRead: 0, GenericWrite: 0, GenericExecute: 0, GenericAll: 0x001F_FFFF };
+        let (mut set, mut len, mut got, mut yes) = ([0u64; 16], 128u32, 0u32, 0i32);
+        let ok = AccessCheck(sd.as_mut_ptr() as *mut c_void, me, crate::actuate::WRITE_ACCESS, &map, set.as_mut_ptr() as *mut PRIVILEGE_SET, &mut len, &mut got, &mut yes) != 0;
+        ok.then_some(yes != 0)
+    }
+}
+
 /// Full command line of a process (query-only rights, ProcessCommandLineInformation = 60):
 /// governor2 picks its job roots by a regex over the command line, never by exe name.
 pub fn command_line(pid: u32) -> Option<String> {
@@ -1410,6 +1452,25 @@ mod tests {
         let seen: Vec<u32> = super::processes().iter().filter(|p| p.exe.eq_ignore_ascii_case("ctfmon.exe") && super::user_sid(p.pid).is_some()).map(|p| p.pid).collect();
         println!("ctfmon asked: {}", seen.len());
         assert!(seen.into_iter().all(super::ui_access));
+    }
+    /// A program that lets its path be read and not itself be changed (as one that runs as administrator does) is told from
+    /// one that may be changed.
+    #[test]
+    fn a_program_with_more_rights_is_told() {
+        use windows_sys::Win32::Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SetKernelObjectSecurity, DACL_SECURITY_INFORMATION};
+        let mut k = crate::util::hidden("ping.exe").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().expect("spawn");
+        let before = may_change(k.id());
+        let sd: Vec<u16> = "D:(D;;0x2200;;;WD)(A;;0x1fffff;;;WD)\0".encode_utf16().collect();
+        let set = unsafe {
+            let mut p = std::ptr::null_mut();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sd.as_ptr(), 1, &mut p, std::ptr::null_mut()) != 0 && SetKernelObjectSecurity(std::os::windows::io::AsRawHandle::as_raw_handle(&k), DACL_SECURITY_INFORMATION, p) != 0
+        };
+        let (after, path) = (may_change(k.id()), identity(k.id()));
+        let _ = k.kill();
+        let _ = k.wait();
+        assert!(set && path.is_some());
+        assert_eq!((before, after), (Some(true), Some(false)));
+        assert_eq!((may_change(std::process::id()), may_change(4)), (Some(true), Some(false)));
     }
     /// A port of this very process is found, on both kinds of address, and is gone once it is closed; its handles are counted.
     /// Servers that wait at their pipes are told from a program that only reads a pipe without a name, all in one short time.

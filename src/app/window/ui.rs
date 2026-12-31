@@ -26,24 +26,38 @@ pub const SP5: f32 = 24.0;
 pub const PAGE_MAX: f32 = 1200.0;
 pub const TWO_COL_MIN: f32 = 760.0;
 
-/// The colour roles (scripts/palette.json, DESIGN.md Tokens).
+/// The colour roles (scripts/palette.json app-light and app-dark, DESIGN.md Desktop app).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[rustfmt::skip]
-pub enum C { Bg, S1, S2, S3, Line, Ctrl, T1, T2, T3, Acc, OnAcc, Watch, Warn, Bad, Pc, Calm, Cool, Gpu, Gpu2, CatSystem, CatSecurity, CatJobs, CatGames }
+pub enum C { Bg, S1, S2, S3, Line, Ctrl, T1, T2, T3, Acc, OnAcc, Watch, Warn, Bad, Pc, Calm, Cool, Gpu, Gpu2, CatSystem, CatSecurity, CatJobs, CatGames,
+    /// the orbit: a program, a slowed one, the middle while the PC is full, and while Paceline helps; a mixed colour
+    Disc, DiscAcc, HeartWarn, HeartAcc, Rgb(u32) }
 impl C {
     #[rustfmt::skip]
     pub fn rgb(self, dark: bool) -> u32 {
         let (l, d) = match self {
             C::Bg => (0xf4f6f7, 0x0f1214), C::S1 => (0xffffff, 0x161a1e), C::S2 => (0xeef1f3, 0x1d2226), C::S3 => (0xe3e8eb, 0x252b30),
             C::Line => (0xd6dce0, 0x2c3339), C::Ctrl => (0x8a959e, 0x5f6b75), C::T1 => (0x13181c, 0xe8ebee), C::T2 => (0x4a5560, 0xa7b0b9),
-            C::T3 => (0x5f6a74, 0x8a949e), C::Acc => (0x0a6f6a, 0x3fb8c8), C::OnAcc => (0xffffff, 0x062a30), C::Watch => (0x2f3a46, 0xd0d8e8),
-            C::Warn => (0x7a5200, 0xf0b84a), C::Bad => (0xc2185b, 0xf56b6b), C::Pc => (0x6b7883, 0x8f9daa), C::Calm => (0x739a75, 0xc0dfbb),
+            C::T3 => (0x5f6a74, 0x8a949e), C::Acc => (0x0b62a4, 0x6db8f2), C::OnAcc => (0xffffff, 0x08222f), C::Watch => (0x2f3a46, 0xd0d8e8),
+            C::Warn => (0x7a5200, 0xf0b84a), C::Bad => (0xc2185b, 0xf56b6b), C::Pc => (0x6b7883, 0x8f9daa), C::Calm => (0x7d93a8, 0xb4c4d3),
             // calm as words, and the lines of the graphics card and of a second one
-            C::Cool => (0x3f7a44, 0xc0dfbb), C::Gpu => (0xa33a93, 0xe39bd6), C::Gpu2 => (0x5f7d00, 0xa9d13f),
+            C::Cool => (0x3c5468, 0xd3dee8), C::Gpu => (0xa33a93, 0xe39bd6), C::Gpu2 => (0x6a45c2, 0xb397ff),
             C::CatSystem => (0x5886cd, 0x4287c6), C::CatSecurity => (0xb3781b, 0xd29559), C::CatJobs => (0x6e3015, 0xb05424), C::CatGames => (0x572b83, 0xbebde8),
+            C::Disc => (0xd3dbe2, 0x39434c), C::DiscAcc => (0xb9d8f1, 0x1b3f5b), C::HeartWarn => (0xf7dfb0, 0x4a3312), C::HeartAcc => (0xcfe5f7, 0x1b3447), C::Rgb(v) => (v, v),
         };
         if dark { d } else { l }
     }
+}
+
+/// Between two colours; blue and amber meet in grey, never in green.
+pub fn blend(a: C, b: C, k: f32, dark: bool) -> C {
+    let (x, y, k) = (a.rgb(dark), b.rgb(dark), k.clamp(0.0, 1.0));
+    if k == 0.0 || k == 1.0 {
+        return if k == 0.0 { a } else { b };
+    }
+    let m = |s: u32| ((x >> s & 255) as f32 + ((y >> s & 255) as f32 - (x >> s & 255) as f32) * k).round() as u32;
+    let (r, g, b) = (m(16), m(8), m(0));
+    C::Rgb(r << 16 | g.min(r.max(b)) << 8 | b)
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -69,6 +83,9 @@ impl R {
     pub fn meets(&self, o: &R) -> bool {
         self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
     }
+    pub fn grown(&self, by: f32) -> R {
+        R::new(self.x - by, self.y - by, self.w + 2.0 * by, self.h + 2.0 * by)
+    }
     fn f(&self) -> D2D_RECT_F {
         D2D_RECT_F { left: self.x, top: self.y, right: self.right(), bottom: self.bottom() }
     }
@@ -76,7 +93,7 @@ impl R {
 
 // ---------- text ----------
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Al {
     Left,
     Center,
@@ -98,6 +115,8 @@ pub struct Gfx {
     dw: IDWriteFactory,
     family: HSTRING,
     formats: RefCell<HashMap<(u32, bool), IDWriteTextFormat>>,
+    /// what is drawn with, by scale and whether it keeps what is see-through: made once, not at every picture
+    targets: RefCell<HashMap<(u32, bool), ID2D1DCRenderTarget>>,
 }
 impl Gfx {
     pub fn new() -> windows::core::Result<Gfx> {
@@ -111,7 +130,7 @@ impl Gfx {
             if let Some(f) = fonts {
                 f.FindFamilyName(&var, &mut i, &mut there)?;
             }
-            Ok(Gfx { d2, dw, family: if there.as_bool() { var } else { HSTRING::from("Segoe UI") }, formats: Default::default() })
+            Ok(Gfx { d2, dw, family: if there.as_bool() { var } else { HSTRING::from("Segoe UI") }, formats: Default::default(), targets: Default::default() })
         }
     }
     fn format(&self, size: f32, strong: bool) -> IDWriteTextFormat {
@@ -193,13 +212,30 @@ pub struct Canvas<'a> {
 impl<'a> Canvas<'a> {
     /// Draws into a device context (a bitmap of the window's size); software, so no graphics driver is loaded.
     pub fn on(g: &'a Gfx, dc: HDC, w: i32, h: i32, dpi: f32, dark: bool) -> windows::core::Result<Canvas<'a>> {
+        Canvas::over(g, dc, w, h, dpi, dark, false)
+    }
+    /// `clear`: a picture to lay over another one, see-through where nothing is drawn.
+    pub fn over(g: &'a Gfx, dc: HDC, w: i32, h: i32, dpi: f32, dark: bool, clear: bool) -> windows::core::Result<Canvas<'a>> {
         unsafe {
-            let p = D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: dpi, dpiY: dpi, ..Default::default() };
-            let t = g.d2.CreateDCRenderTarget(&p)?;
+            let k = (dpi.to_bits(), clear);
+            let had = g.targets.borrow().get(&k).cloned();
+            let t = match had {
+                Some(t) => t,
+                None => {
+                    let p = D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: if clear { D2D1_ALPHA_MODE_PREMULTIPLIED } else { D2D1_ALPHA_MODE_IGNORE } }, dpiX: dpi, dpiY: dpi, ..Default::default() };
+                    let t = g.d2.CreateDCRenderTarget(&p)?;
+                    g.targets.borrow_mut().insert(k, t.clone());
+                    t
+                }
+            };
             t.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
             let rt: ID2D1RenderTarget = t.cast()?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             rt.BeginDraw();
+            rt.SetTransform(&Matrix3x2::identity());
+            if clear {
+                rt.Clear(None);
+            }
             let brush = rt.CreateSolidColorBrush(&Default::default(), None)?;
             Ok(Canvas { g, rt, dark, brush, tips: Default::default() })
         }
@@ -225,12 +261,16 @@ impl<'a> Canvas<'a> {
         n.paint(self, view, &Now::default());
     }
     pub fn end(&self) {
-        unsafe {
-            let _ = self.rt.EndDraw(None, None);
+        // (a target that is lost is made anew the next time)
+        if unsafe { self.rt.EndDraw(None, None) }.is_err() {
+            self.g.targets.borrow_mut().clear();
         }
     }
     pub fn origin(&self, y: f32) {
         unsafe { self.rt.SetTransform(&Matrix3x2::translation(0.0, y)) };
+    }
+    pub fn move_by(&self, x: f32, y: f32) {
+        unsafe { self.rt.SetTransform(&Matrix3x2::translation(x, y)) };
     }
     fn b(&self, c: C, a: f32) -> &ID2D1SolidColorBrush {
         let v = c.rgb(self.dark);
@@ -286,6 +326,13 @@ impl<'a> Canvas<'a> {
             s.Close().ok()?;
             Some(g)
         }
+    }
+    /// A circle's line, see-through by `a`.
+    pub fn circle_a(&self, x: f32, y: f32, r: f32, c: C, w: f32, a: f32) {
+        unsafe { self.rt.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r, radiusY: r }, self.b(c, a), w, None) };
+    }
+    pub fn line_a(&self, a: (f32, f32), b: (f32, f32), c: C, w: f32, k: f32) {
+        unsafe { self.rt.DrawLine(D2D_POINT_2F { x: a.0, y: a.1 }, D2D_POINT_2F { x: b.0, y: b.1 }, self.b(c, k), w, None) };
     }
     pub fn poly(&self, p: &[(f32, f32)], c: C, w: f32) {
         if let Some(g) = self.path(p, false) {
@@ -404,6 +451,8 @@ pub struct Node {
     pub live: bool,
     pub tag: &'static str,
     pub hover: bool,
+    /// a drawing: what it is drawn from, as a number. The same one again is not drawn again; 0 = not known
+    pub same: u64,
     /// what a drawing says of itself in the text dump of a picture (src/app/window/mod.rs dump): (its box, what it is drawn on)
     pub tell: Option<Tell>,
 }
@@ -412,7 +461,7 @@ pub type Hit = Rc<dyn Fn(R, (f32, f32)) -> bool>;
 pub type Tell = Rc<dyn Fn(&Gfx, R, C, bool) -> String>;
 
 pub fn node(k: K, kids: Vec<Node>) -> Node {
-    Node { k, kids, r: R::default(), m: [0.0; 4], p: [0.0; 4], w: W::Auto, min_h: 0.0, max_w: f32::INFINITY, bg: None, line: None, rad: 0.0, under: false, vc: false, hug: false, id: String::new(), name: String::new(), tip: String::new(), act: None, hit: None, off: false, level: 0, live: false, tag: "", hover: false, tell: None }
+    Node { k, kids, r: R::default(), m: [0.0; 4], p: [0.0; 4], w: W::Auto, min_h: 0.0, max_w: f32::INFINITY, bg: None, line: None, rad: 0.0, under: false, vc: false, hug: false, id: String::new(), name: String::new(), tip: String::new(), act: None, hit: None, off: false, level: 0, live: false, tag: "", hover: false, same: 0, tell: None }
 }
 pub fn col(kids: Vec<Node>) -> Node {
     node(K::Col(0.0), kids)
@@ -615,6 +664,11 @@ impl Node {
     }
     pub fn tells(mut self, f: impl Fn(&Gfx, R, C, bool) -> String + 'static) -> Node {
         self.tell = Some(Rc::new(f));
+        self
+    }
+    /// What a drawing is drawn from: while that stays, it is not drawn again.
+    pub fn from(mut self, of: impl std::hash::Hash) -> Node {
+        self.same = number_of(of) | 1;
         self
     }
     pub fn hovers(mut self) -> Node {
@@ -905,13 +959,54 @@ pub struct Now {
 pub fn head(t: &str, n: usize) -> &str {
     t.char_indices().nth(n).map_or(t, |(i, _)| &t[..i])
 }
+pub fn number_of(of: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    of.hash(&mut h);
+    h.finish()
+}
 impl Node {
+    /// Every box that shows something, and a number for what it shows: two pages differ where these do.
+    /// None: it cannot be told (a drawing that does not say what it is drawn from).
+    pub fn looks(&self, out: &mut Vec<(R, Option<u64>)>) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut shows = self.bg.is_some() || self.line.is_some() || self.under;
+        (self.bg, self.line, self.rad.to_bits(), self.under).hash(&mut h);
+        match &self.k {
+            K::Text { runs, font, .. } => {
+                shows = true;
+                runs.iter().for_each(|r| (&r.text, r.strong, r.role).hash(&mut h));
+                (font.size.to_bits(), font.role, font.strong, font.wrap, font.al as u8, font.tab, self.p[0].to_bits(), self.p[1].to_bits()).hash(&mut h);
+            }
+            K::Ctl { look, text, on } => {
+                shows = true;
+                (*look as u8, text, on, self.off).hash(&mut h);
+            }
+            K::Draw { .. } => {
+                shows = true;
+                self.same.hash(&mut h);
+            }
+            _ => {}
+        }
+        if shows && self.tag != "orb" {
+            out.push((self.r, if matches!(self.k, K::Draw { .. }) && self.same == 0 { None } else { Some(h.finish()) }));
+        }
+        self.kids.iter().for_each(|k| k.looks(out));
+    }
+    pub fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
+        f(self);
+        self.kids.iter_mut().for_each(|k| k.walk_mut(f));
+    }
     pub fn paint(&self, c: &Canvas, view: R, now: &Now) {
-        if !self.r.meets(&view) && self.r.h > 0.0 {
+        // (what moves is laid over the page: src/app/window/orbit.rs)
+        if self.tag == "orb" || !self.r.meets(&view.grown(6.0)) && self.r.h > 0.0 {
             return;
         }
         let r = self.r;
         if let Some(b) = self.bg {
+            // a whole box that can be pressed
+            let b = if self.act.is_some() && matches!(self.k, K::Col(_)) && !self.id.is_empty() && !self.off { if now.down == self.id { C::S3 } else if now.hover == self.id { C::S2 } else { b } } else { b };
             if self.rad > 0.0 { c.round(r, self.rad, b) } else { c.fill(r, b) }
         }
         let (over, down) = (!self.id.is_empty() && now.hover == self.id && !self.off, !self.id.is_empty() && now.down == self.id && !self.off);
@@ -1011,13 +1106,10 @@ impl Node {
                 mid(t, SM, if on { C::OnAcc } else { C::T1 }, true, 0.0);
             }
             Look::Tab => {
-                if over && !on {
+                if over || on {
                     c.round(R::new(r.x, r.y + 4.0, r.w, r.h - 8.0), 4.0, C::S2);
                 }
-                mid(t, MD, if on { C::T1 } else { C::T2 }, on, 0.0);
-                if on {
-                    c.round(R::new(r.x + 12.0, r.bottom() - 3.0, r.w - 24.0, 3.0), 1.5, C::Acc);
-                }
+                mid(t, MD, if on || over { C::T1 } else { C::T2 }, on, 0.0);
             }
             Look::Link => {
                 if over {

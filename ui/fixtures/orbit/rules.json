@@ -1,0 +1,58 @@
+{
+ "ts": 1798349820,
+ "best_cpu_set": "ALL",
+ "best_cores": "all cores",
+ "hybrid": false,
+ "goals": [
+  {
+   "key": "smooth",
+   "name": "Keep the app in front smooth",
+   "on": true,
+   "did": "Nothing needed it in the last hour."
+  },
+  {
+   "key": "cores",
+   "name": "Use cores efficiently",
+   "on": true,
+   "did": "Nothing needed it in the last hour."
+  },
+  {
+   "key": "prioritize",
+   "name": "Prioritize my games and listed apps",
+   "on": true,
+   "did": "Nothing needed it in the last hour."
+  }
+ ],
+ "goals_warning": null,
+ "rules": [
+  {
+   "name": "music.exe",
+   "kind": "never",
+   "from": "app",
+   "gets": [
+    "no rule changes it",
+    "never slowed"
+   ],
+   "priority": null,
+   "cpu_set": null,
+   "never_slowed": true,
+   "added": "2026-12-20",
+   "last_applied": null,
+   "running": true
+  }
+ ],
+ "running": [
+  "browser.exe",
+  "chat.exe",
+  "editor.exe"
+ ],
+ "protected": [
+  "MsMpEng.exe",
+  "svchost.exe"
+ ],
+ "choices": {
+  "start_limit": true,
+  "start_wait_secs": 45,
+  "warning": null
+ }
+}

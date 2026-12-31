@@ -16,7 +16,7 @@ const USAGE: &str = "paceline <command>
   rules always <exe>          Always prioritize: High priority, never slowed, the best cores of this CPU
   rules never <exe>           Never touch: never slowed, its rule removed
   rules remove <exe>          remove the rule (and the Never touch entry) of that app
-  rules edit <exe> [--priority normal|above_normal|high|none] [--cores ROLE|none] [--never-slowed yes|no]
+  rules edit <exe> [--priority normal|above_normal|high|none] [--cores ROLE|none] [--never-slowed yes|no] [--note TEXT, the last one]
   goal smooth|cores|prioritize on|off   the three goal switches
   games [--json]              every process Paceline treats as a game, why, when last seen, your overrides
   games always|never|auto <exe>   Always a game / Never a game / let detection decide
@@ -539,8 +539,16 @@ fn goal_cmd(root: &Path, which: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn note_of(a: &[String]) -> (&[String], Option<&str>) {
+    match a {
+        [head @ .., k, text] if k == "--note" => (head, Some(text.as_str())),
+        _ => (a, None),
+    }
+}
 fn rules_cmd(root: &Path, a: &[String]) -> Result<(), String> {
     let arg = |i: usize| a.get(i).map(|s| s.as_str()).unwrap_or("");
+    // (the note is free text, so it is the last one and no other is looked for in it)
+    let (a, note) = note_of(a);
     let opt = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).map(|s| s.as_str());
     let today = paceline::util::local_day_string(paceline::util::now_secs());
     match arg(0) {
@@ -561,9 +569,13 @@ fn rules_cmd(root: &Path, a: &[String]) -> Result<(), String> {
                 None => None,
                 Some(x) => return Err(format!("--never-slowed {x}: yes or no")),
             };
-            edit_config(root, |c| paceline::rules::edit(c, arg(1), pr, cores, calm), &format!("edit {}", arg(1)))
+            let new = |c: &paceline::config::Config| {
+                let n = paceline::rules::edit(c, arg(1), pr, cores, calm)?;
+                note.map_or(Ok(n.clone()), |t| paceline::rules::set_note(&n, arg(1), t))
+            };
+            edit_config(root, new, &format!("edit {}", arg(1)))
         }
-        _ => Err("usage: paceline rules [--json] | rules always|never|remove <exe> | rules edit <exe> [--priority P] [--cores ROLE] [--never-slowed yes|no]".into()),
+        _ => Err("usage: paceline rules [--json] | rules always|never|remove <exe> | rules edit <exe> [--priority P] [--cores ROLE] [--never-slowed yes|no] [--note TEXT]".into()),
     }
 }
 
@@ -809,4 +821,16 @@ fn aggregate(stats: &str, seq: &str, out: &str) -> Result<(), String> {
     std::fs::write(out, serde_json::to_string_pretty(&p).unwrap()).map_err(|e| e.to_string())?;
     println!("{} priors written to {out}; review the diff, then sign-file it", p.priors.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_note_is_free_text() {
+        let of = |w: &[&str]| w.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let a = of(&["edit", "a.exe", "--priority", "none", "--note", "--cores"]);
+        assert_eq!(note_of(&a), (&a[..4], Some("--cores")));
+        assert_eq!(note_of(&a[..4]), (&a[..4], None));
+    }
 }

@@ -45,6 +45,8 @@ fn say_rules(a: &mut App, t: String) {
     data::lists_now();
 }
 fn run_then(a: &mut App, args: Vec<String>, done: impl FnOnce(&mut App, rules::Reply) + Send + 'static) {
+    // (another change of the rules: the one before it is no longer the last one)
+    a.l.back = None;
     a.act("rules", move || rules::run(&args.iter().map(|x| x.as_str()).collect::<Vec<_>>()), done);
 }
 pub fn rule_act(a: &mut App, verb: &'static str, exe: &str) {
@@ -250,6 +252,10 @@ pub fn actions(a: &App, exe: &str, at: &str) -> Option<Node> {
     }
     Some(wrap(SP1, SP1, v).top(SP1))
 }
+/// A program row has something to press: it is no protected one.
+pub fn has_actions(a: &App, exe: &str) -> bool {
+    exe.contains('.') && (rule_of(a, exe).is_some() || !a.d.rules.as_ref().is_some_and(|d| list(&d["protected"]).iter().any(|x| s(x).eq_ignore_ascii_case(exe))))
+}
 /// The Overview's card: the three goals in one line each and the rules' count, with the way to the page.
 pub fn overview_card(a: &App) -> Node {
     let none = Value::Null;
@@ -268,6 +274,277 @@ pub fn overview_card(a: &App) -> Node {
     }
     v.push(secondary("open-rules", "Open Your rules", |a| a.show_page(RULES)).top(SP3));
     card("Your rules and goals", v)
+}
+
+// ---------- a program pulled to another ring of the orbit ----------
+
+/// How the last such change is taken back.
+#[derive(Clone, Debug)]
+pub struct Back {
+    pub exe: String,
+    pub title: String,
+    pub sub: String,
+    cmds: Vec<Vec<String>>,
+    /// the rule before it, and as it was set
+    was: Option<Value>,
+    now: Option<Value>,
+}
+/// What a pull does, with paceline.exe's own words for "Your rules" and nothing else.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    /// one line before it is done, and one after
+    pub will: String,
+    done: String,
+    pub cmds: Vec<Vec<String>>,
+    pub undo: Vec<Vec<String>>,
+    now: Option<Value>,
+}
+const LOWER: &str = "below_normal";
+fn rule_of<'a>(a: &'a App, exe: &str) -> Option<&'a Value> {
+    a.d.rules.as_ref().and_then(|d| list(&d["rules"]).iter().find(|r| s(&r["name"]).eq_ignore_ascii_case(exe)))
+}
+/// The rule the engine takes for it: its own, else the first whose pattern has its name.
+fn acts_on<'a>(a: &'a App, exe: &str) -> Option<&'a Value> {
+    rule_of(a, exe).or_else(|| a.d.rules.as_ref().and_then(|d| list(&d["rules"]).iter().find(|r| paceline::config::name_matches(s(&r["name"]), exe))))
+}
+fn lower(r: &Value) -> bool {
+    r["kind"] != "never" && matches!(s(&r["priority"]), "idle" | "below_normal")
+}
+fn rules_act(a: &App) -> bool {
+    status(a)["modes"]["rules"].as_str().is_none_or(|m| m == "live") && a.d.rules.as_ref().and_then(|d| goal_of(d, "prioritize")).is_none_or(|g| yes(&g["on"]))
+}
+/// Why no rule does anything now, and when it will: Paceline is off, or its engine does not run. None = they work.
+pub fn rests(a: &App) -> Option<(&'static str, &'static str)> {
+    Some(if alive(a) {
+        return None;
+    } else if !a.d.on {
+        ("Paceline is off, so a rule would change nothing now. Turn it on first.", "It works once Paceline is on.")
+    } else if a.d.tried && !a.d.up {
+        ("Paceline is not running, so a rule would change nothing now. Start it first.", "It works once Paceline runs again.")
+    } else {
+        ("Paceline is starting. Try again in a few seconds.", "It works in a few seconds, once Paceline has started.")
+    })
+}
+/// The card of a pull that slowed a program, while its rule does nothing: when it will, or why it cannot. Only that card
+/// promises an act of Paceline: the others (a rule that is gone, or keeps it from being slowed) stay true while nothing runs.
+pub fn waits(a: &App, b: &Back) -> Option<String> {
+    b.now.as_ref().filter(|r| lower(r))?;
+    rests(a).map(|r| r.1).or((!rules_act(a)).then_some("It works once Paceline acts by your rules again.")).map(String::from).or_else(|| shut(a, &b.exe, &super::super::orbit::short_name(&b.exe)))
+}
+/// A rule of the owner keeps it slowed now: the engine acts by it, and is able to.
+pub fn slows(a: &App, exe: &str) -> bool {
+    alive(a) && rules_act(a) && acts_on(a, exe).is_some_and(lower) && !guarded(a, exe) && shut(a, exe, "").is_none()
+}
+/// A part of Windows, an anti-cheat, or read-only in config.json.
+fn guarded(a: &App, exe: &str) -> bool {
+    a.d.rules.as_ref().is_some_and(|d| list(&d["protected"]).iter().any(|x| s(x).eq_ignore_ascii_case(exe))) || paceline::safety::readonly_reason(exe, &[]).is_some()
+}
+fn group<'a>(a: &'a App, exe: &str) -> Option<&'a super::super::procs::Group> {
+    a.d.procs.groups.iter().find(|g| g.name.eq_ignore_ascii_case(exe))
+}
+/// Why the engine cannot carry out a rule for it: Windows gives Paceline no right to it, or the engine tried and was refused
+/// (it tries a rule once for each process, and writes down what came of it).
+fn shut(a: &App, exe: &str, name: &str) -> Option<String> {
+    let g = group(a, exe)?;
+    if g.shut() {
+        return Some(format!("{name} stays normal: it runs as administrator or as another user, and Windows does not let Paceline change it."));
+    }
+    let no = |r: &std::sync::Arc<super::super::history::JRow>| &*r.feature == "rules" && matches!(&*r.kind, "failed" | "denied") && r.action.get("priority").is_some() && g.pids.contains(&r.pid) && r.exe.eq_ignore_ascii_case(exe);
+    let done = |r: &std::sync::Arc<super::super::history::JRow>| &*r.feature == "rules" && r.exe.eq_ignore_ascii_case(exe);
+    (a.d.ov.rows.iter().any(no) && !super::overview::open_now(a).iter().any(done)).then(|| format!("{name} stays normal: Paceline tried to change it and was refused. The Decisions log says why."))
+}
+/// Some of its processes only have more rights than Paceline: what stays as it is, in one sentence.
+fn partly(a: &App, exe: &str) -> String {
+    group(a, exe).filter(|g| g.locked > 0 && !g.shut()).map_or(String::new(), |g| format!(" {} of its {} processes stay as they are: Windows does not let Paceline change them.", g.locked, g.count))
+}
+/// Why it must not be slowed; None = it may.
+fn spared(a: &App, exe: &str, name: &str) -> Option<String> {
+    let front = |v: &Value| s(v).eq_ignore_ascii_case(exe);
+    let st = status(a);
+    Some(if !exe.contains('.') || guarded(a, exe) {
+        format!("{name} stays normal: it is a part of Windows or of an anti-cheat, and Paceline never changes those.")
+    } else if exe.to_lowercase().starts_with("paceline") {
+        format!("{name} stays normal: it is Paceline itself.")
+    } else if paceline::safety::input_program(exe) {
+        format!("{name} stays normal: what you type or click goes through it.")
+    } else if paceline::pressure::hands_off(exe) {
+        format!("{name} stays normal: your screen, a recording or your fans need it in time.")
+    } else if paceline::pressure::starts_games(exe) {
+        format!("{name} stays normal: the games it starts would run slowed too.")
+    } else if front(&st["game"]) || list(&st["games"]).iter().any(front) || busy::game_names(a).iter().any(|g| g.eq_ignore_ascii_case(exe)) {
+        format!("{name} stays normal: it is a game.")
+    } else if let Some(w) = shut(a, exe, name) {
+        w
+    } else {
+        match acts_on(a, exe) {
+            Some(r) if r["kind"] == "never" => format!("{name} stays normal: you marked it Never touch. Your rules can change that."),
+            Some(r) if yes(&r["never_slowed"]) => format!("{name} stays normal: your rule says it is never slowed. Your rules can change that."),
+            _ => return None,
+        }
+    })
+}
+/// What pulling `exe` to a ring does, or why it cannot go there.
+pub fn plan(a: &App, exe: &str, ring: usize) -> Result<Plan, String> {
+    use super::super::orbit::{short_name, NORMAL, PAUSED};
+    let name = short_name(exe);
+    let v = |w: &[&str]| w.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    if let Some((why, _)) = rests(a) {
+        return Err(why.into());
+    }
+    if a.d.rules.is_none() {
+        return Err("Your rules are not read yet. Try again in a few seconds.".into());
+    }
+    if ring == PAUSED {
+        return Err("Paceline pauses programs by itself, when a game or a full PC needs the room.".into());
+    }
+    // what no rule ends: a pause, and the low priority of a background job (src/engine.rs `never_jobs`, `keeps`)
+    if around::ring_now(a, exe) == PAUSED {
+        return Err(format!("{name} is paused now, and a rule does not end a pause. It runs again by itself once there is room."));
+    }
+    if ring == NORMAL && super::overview::open_now(a).iter().any(|r| &*r.feature == paceline::jobs::LOW && r.exe.eq_ignore_ascii_case(exe)) {
+        return Err(format!("{name} is one of your background jobs: they run at low priority, and a rule here does not change that."));
+    }
+    let own = rule_of(a, exe);
+    let old = own.map(|r| s(&r["priority"]).to_string()).unwrap_or_default();
+    let back_to = if old.is_empty() { "none" } else { &old };
+    // Undo gives the rule its old note too, with the day in it
+    let as_noted = |mut w: Vec<String>| {
+        w.extend(own.map(|r| s(&r["note"])).filter(|n| !n.is_empty()).into_iter().flat_map(|n| ["--note".to_string(), n.to_string()]));
+        w
+    };
+    let row = |r: Option<&Value>, prio: Option<&str>, never: bool| {
+        let mut r = r.cloned().unwrap_or_else(|| serde_json::json!({"name": exe, "from": "app", "added": null, "last_applied": null, "running": true, "cpu_set": null}));
+        r["priority"] = prio.map_or(Value::Null, |p| p.into());
+        r["never_slowed"] = never.into();
+        r["kind"] = "custom".into();
+        // (paceline.exe writes a new one, and the list that follows has it)
+        r.as_object_mut().map(|o| o.remove("note"));
+        r["gets"] = serde_json::json!(prio.map(|p| format!("{} priority", cap(&p.replace('_', " ")))).into_iter().chain(never.then(|| "never slowed".to_string())).collect::<Vec<_>>());
+        r
+    };
+    if ring != NORMAL {
+        if let Some(w) = spared(a, exe, &name) {
+            return Err(w);
+        }
+        if status(a)["modes"]["rules"].as_str().is_some_and(|m| m != "live") {
+            return Err("Paceline only watches now and changes nothing by your rules. Details says what each part does.".into());
+        }
+        if !rules_act(a) {
+            return Err("Your rules are switched off. Turn on \"Prioritize my games and listed apps\" in Your rules first.".into());
+        }
+        if own.is_some_and(lower) {
+            return Err(format!("{name} has a rule for that already."));
+        }
+        let mut cmds = vec![v(&["rules", "edit", exe, "--priority", LOWER, "--never-slowed", "no"])];
+        let undo = if own.is_some() {
+            vec![as_noted(v(&["rules", "edit", exe, "--priority", back_to]))]
+        } else {
+            // (a rule has to be there before it can be edited; this one changes nothing by itself)
+            cmds.insert(0, v(&["rules", "never", exe]));
+            vec![v(&["rules", "remove", exe])]
+        };
+        return Ok(Plan { will: format!("{name} will run slowed from now on: its priority goes below the others.{}", partly(a, exe)), done: format!("{name} runs slowed from now on"), cmds, undo, now: Some(row(own, Some(LOWER), false)) });
+    }
+    if let Some(r) = acts_on(a, exe).filter(|r| lower(r)) {
+        if own.is_none() {
+            return Err(format!("{name} is slowed by your rule for {}. Your rules can change that.", s(&r["name"])));
+        }
+        // a rule that only slows it goes; one that does more keeps the rest
+        let only = names(&r["gets"]).len() <= 1 && s(&r["cpu_set"]).is_empty() && r["from"] == "app";
+        let (cmds, undo, now) = if only {
+            (vec![v(&["rules", "remove", exe])], vec![v(&["rules", "never", exe]), as_noted(v(&["rules", "edit", exe, "--priority", back_to, "--never-slowed", "no"]))], None)
+        } else {
+            (vec![v(&["rules", "edit", exe, "--priority", "none"])], vec![as_noted(v(&["rules", "edit", exe, "--priority", back_to]))], Some(row(own, None, yes(&r["never_slowed"]))))
+        };
+        return Ok(Plan { will: format!("{name} will run as Windows sets it again."), done: format!("{name} runs as Windows sets it again"), cmds, undo, now });
+    }
+    if around::ring_now(a, exe) == NORMAL {
+        return Err(format!("{name} runs normally already."));
+    }
+    if own.is_some_and(|r| r["kind"] == "never" || yes(&r["never_slowed"])) {
+        return Err(format!("{name} has a rule for that already. Paceline lets it go in a moment."));
+    }
+    let (cmds, undo, now) = if own.is_some() {
+        (vec![v(&["rules", "edit", exe, "--never-slowed", "yes"])], vec![as_noted(v(&["rules", "edit", exe, "--never-slowed", "no"]))], row(own, Some(old.as_str()).filter(|p| !p.is_empty()), true))
+    } else {
+        let mut r = row(None, None, true);
+        r["kind"] = "never".into();
+        (vec![v(&["rules", "never", exe])], vec![v(&["rules", "remove", exe])], r)
+    };
+    Ok(Plan { will: format!("{name} will never be slowed by Paceline from now on."), done: format!("{name} is never slowed from now on"), cmds, undo, now: Some(now) })
+}
+/// All of them, one after the other. One that fails takes back what went before it, so no half of a change stays.
+fn run_all(run: fn(&[&str]) -> rules::Reply, cmds: &[Vec<String>], undo: &[Vec<String>]) -> Result<(), String> {
+    let one = |c: &Vec<String>| run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>());
+    for (i, c) in cmds.iter().enumerate() {
+        let r = one(c);
+        if !r.ok {
+            if i > 0 {
+                undo.iter().for_each(|u| drop(one(u)));
+            }
+            return Err(r.message());
+        }
+    }
+    Ok(())
+}
+/// Off the window's thread; without a window (a test) at once.
+fn do_it<T: Send + 'static>(a: &mut App, work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&mut App, T) + Send + 'static) {
+    if a.headless {
+        let r = work();
+        return done(a, r);
+    }
+    a.act("rules", work, done);
+}
+/// The rule as it is known here: shown at once, the list from paceline.exe follows.
+fn put_rule(a: &mut App, exe: &str, row: Option<Value>) {
+    if let Some(l) = a.d.rules.as_mut().and_then(|d| d["rules"].as_array_mut()) {
+        l.retain(|r| !s(&r["name"]).eq_ignore_ascii_case(exe));
+        l.extend(row);
+    }
+}
+pub fn move_to(a: &mut App, exe: &str, ring: usize) {
+    let p = match plan(a, exe, ring) {
+        Ok(p) => p,
+        Err(w) => return say(a, w),
+    };
+    if a.busy("rules") {
+        return say(a, "The change before this one is still being saved.");
+    }
+    let (exe, was, run) = (exe.to_string(), rule_of(a, exe).cloned(), a.paceline);
+    let (cmds, undo) = (p.cmds.clone(), p.undo.clone());
+    a.l.back = None;
+    do_it(a, move || run_all(run, &cmds, &undo), move |a, r| match r {
+        Ok(()) => {
+            put_rule(a, &exe, p.now.clone());
+            a.l.sel.clear();
+            a.l.said = None;
+            a.l.back = Some(Back { exe, title: p.done, sub: if p.now.is_some() { "It is in Your rules now." } else { "Its rule is gone from Your rules." }.into(), cmds: p.undo, was, now: p.now });
+            data::lists_now();
+        }
+        Err(e) => say(a, format!("Not saved: {e}")),
+    });
+}
+/// Undo after a pull: the rule is as it was before.
+pub fn take_back(a: &mut App) {
+    let Some(b) = a.l.back.take() else { return };
+    let name = super::super::orbit::short_name(&b.exe);
+    let same = |x: Option<&Value>, y: Option<&Value>| x.map(|r| (s(&r["priority"]), yes(&r["never_slowed"]))) == y.map(|r| (s(&r["priority"]), yes(&r["never_slowed"])));
+    if !same(rule_of(a, &b.exe), b.now.as_ref()) {
+        return say(a, format!("The rule for {name} was changed since, so it stays. Your rules shows it."));
+    }
+    let run = a.paceline;
+    let (cmds, again) = (b.cmds.clone(), b.clone());
+    do_it(a, move || run_all(run, &cmds, &[]), move |a, r| match r {
+        Ok(()) => {
+            put_rule(a, &b.exe, b.was);
+            say(a, format!("Undone: {name} is as it was before."));
+            data::lists_now();
+        }
+        Err(e) => {
+            say(a, format!("Not undone: {e}"));
+            a.l.back = Some(again);
+        }
+    });
 }
 
 // ---------- the import ----------

@@ -1,0 +1,2275 @@
+{
+ "status": {
+  "ts": 1798349820,
+  "version": "0.4.16",
+  "modes": {
+   "hold": "live",
+   "learner": "live",
+   "power": "live",
+   "restraint": "live",
+   "rules": "live",
+   "calm": "live",
+   "jobs": "live"
+  },
+  "cpu_total": 21.4,
+  "cpu_pct_1m": 0.06,
+  "ram_mb": 39,
+  "over_budget": false,
+  "game": null,
+  "foreground": "editor.exe",
+  "games": [],
+  "on_ac": true,
+  "baseline_days": 6,
+  "learning_off": false,
+  "kernel_anti_cheat": [],
+  "could_not_undo": [],
+  "temp_cpu": 61,
+  "temp_gpu": 48,
+  "gpu": 2,
+  "ram": {
+   "ts": 1798349820,
+   "used_mb": 19140,
+   "total_mb": 32372,
+   "standby_mb": 9000,
+   "free_mb": 4232,
+   "pct": 59.1
+  },
+  "promotion": {
+   "auto": true,
+   "forced_live": false,
+   "conditions": []
+  },
+  "steps": [],
+  "stuck": {
+   "now": null,
+   "past": [],
+   "today": 0
+  },
+  "choke": {
+   "on": true,
+   "active": [],
+   "now": null,
+   "for_game": [],
+   "held": 0,
+   "held_apps": 0,
+   "cpu": 21,
+   "late_ms": 1,
+   "today": {
+    "times": 32,
+    "acted": 30,
+    "nothing": 2,
+    "games": 0,
+    "secs": 900,
+    "slowed_secs": 1500,
+    "late_before": 14,
+    "late_after": 1
+   },
+   "past": [
+    {
+     "ts": 1798349120,
+     "end": 1798349183,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (97%)",
+     "calmed": [
+      "python.exe (3 processes): 31% CPU",
+      "node.exe (16 processes): 22% CPU"
+     ],
+     "paused": 2,
+     "already": false,
+     "nothing": "",
+     "late_before": 14,
+     "late_after": 1,
+     "front": "editor.exe",
+     "slowed": 33
+    },
+    {
+     "ts": 1798348420,
+     "end": 1798348460,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the disk is stuck (54 requests waiting)",
+     "calmed": [
+      "python.exe (3 processes): 31% CPU",
+      "node.exe (16 processes): 22% CPU"
+     ],
+     "paused": 0,
+     "already": false,
+     "nothing": "",
+     "late_before": 14,
+     "late_after": 1,
+     "front": "editor.exe",
+     "slowed": 26
+    },
+    {
+     "ts": 1798347720,
+     "end": 1798347737,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (97%)",
+     "calmed": [
+      "python.exe (3 processes): 31% CPU",
+      "node.exe (16 processes): 22% CPU"
+     ],
+     "paused": 0,
+     "already": false,
+     "nothing": "",
+     "late_before": 14,
+     "late_after": 1,
+     "front": "editor.exe",
+     "slowed": 19
+    },
+    {
+     "ts": 1798346870,
+     "end": 1798347002,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the disk is stuck (54 requests waiting)",
+     "calmed": [
+      "python.exe (3 processes): 31% CPU",
+      "node.exe (16 processes): 22% CPU"
+     ],
+     "paused": 2,
+     "already": false,
+     "nothing": "",
+     "late_before": 14,
+     "late_after": 1,
+     "front": "editor.exe",
+     "slowed": 54
+    },
+    {
+     "ts": 1798346320,
+     "end": 1798346429,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (97%)",
+     "calmed": [
+      "python.exe (3 processes): 31% CPU",
+      "node.exe (16 processes): 22% CPU"
+     ],
+     "paused": 0,
+     "already": false,
+     "nothing": "",
+     "late_before": 14,
+     "late_after": 1,
+     "front": "editor.exe",
+     "slowed": 47
+    },
+    {
+     "ts": 1798345770,
+     "end": 1798345856,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the disk is stuck (54 requests waiting)",
+     "calmed": [
+      "python.exe (3 processes): 31% CPU",
+      "node.exe (16 processes): 22% CPU"
+     ],
+     "paused": 0,
+     "already": false,
+     "nothing": "",
+     "late_before": 14,
+     "late_after": 1,
+     "front": "editor.exe",
+     "slowed": 40
+    },
+    {
+     "ts": 1798345220,
+     "end": 1798345283,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the CPU is full (97%)",
+     "calmed": [],
+     "paused": 0,
+     "already": false,
+     "nothing": "no background app was behind it",
+     "late_before": null,
+     "late_after": null,
+     "front": "editor.exe",
+     "slowed": 0
+    },
+    {
+     "ts": 1798344670,
+     "end": 1798344710,
+     "kinds": [
+      "cpu"
+     ],
+     "words": "the disk is stuck (54 requests waiting)",
+     "calmed": [
+      "python.exe (3 processes): 31% CPU",
+      "node.exe (16 processes): 22% CPU"
+     ],
+     "paused": 0,
+     "already": false,
+     "nothing": "",
+     "late_before": 14,
+     "late_after": 1,
+     "front": "editor.exe",
+     "slowed": 26
+    }
+   ]
+  },
+  "hold_state": {
+   "holding": false,
+   "paused": [],
+   "low_priority": 0,
+   "freed": null
+  },
+  "job_list": {
+   "servers": [
+    {
+     "id": "0123456789abcdef",
+     "name": "mock",
+     "exe": "python.exe",
+     "port": 5173,
+     "kept": false,
+     "paused": false
+    }
+   ],
+   "jobs": [
+    {
+     "exe": "node.exe",
+     "n": 16,
+     "paused": 0
+    },
+    {
+     "exe": "bash.exe",
+     "n": 12,
+     "paused": 0
+    },
+    {
+     "exe": "git.exe",
+     "n": 1,
+     "paused": 0
+    }
+   ],
+   "marks": [],
+   "more": 12
+  },
+  "start_limit": {
+   "on": true,
+   "waiting": 0,
+   "waits": 0,
+   "waited_secs": 0
+  },
+  "leaks": {
+   "list": [],
+   "ignored": [],
+   "top": [
+    [
+     "python.exe",
+     2210,
+     6
+    ],
+    [
+     "node.exe",
+     2010,
+     80
+    ],
+    [
+     "browser.exe",
+     1640,
+     23
+    ]
+   ]
+  }
+ },
+ "history": [],
+ "recent": [],
+ "states": {
+  "full": {
+   "status": {
+    "cpu_total": 90.2,
+    "game": "game.exe",
+    "gpu": 58,
+    "temp_cpu": 63,
+    "temp_gpu": 49,
+    "ram": {
+     "ts": 1798349820,
+     "used_mb": 22840,
+     "total_mb": 32372,
+     "standby_mb": 9000,
+     "free_mb": 532,
+     "pct": 70.6
+    },
+    "choke": {
+     "on": true,
+     "active": [
+      "cpu"
+     ],
+     "now": {
+      "ts": 1798349779,
+      "end": 1798349820,
+      "kinds": [
+       "cpu"
+      ],
+      "words": "the CPU is full (90%)",
+      "calmed": [],
+      "paused": 0,
+      "already": false,
+      "nothing": "",
+      "late_before": null,
+      "late_after": null,
+      "front": "game.exe",
+      "slowed": 0
+     },
+     "for_game": [],
+     "held": 0,
+     "held_apps": 0,
+     "cpu": 21,
+     "late_ms": 9,
+     "today": {
+      "times": 32,
+      "acted": 30,
+      "nothing": 2,
+      "games": 0,
+      "secs": 900,
+      "slowed_secs": 1500,
+      "late_before": 14,
+      "late_after": 1
+     },
+     "past": [
+      {
+       "ts": 1798349120,
+       "end": 1798349183,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 2,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 33
+      },
+      {
+       "ts": 1798348420,
+       "end": 1798348460,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 26
+      },
+      {
+       "ts": 1798347720,
+       "end": 1798347737,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 19
+      },
+      {
+       "ts": 1798346870,
+       "end": 1798347002,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 2,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 54
+      },
+      {
+       "ts": 1798346320,
+       "end": 1798346429,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 47
+      },
+      {
+       "ts": 1798345770,
+       "end": 1798345856,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 40
+      },
+      {
+       "ts": 1798345220,
+       "end": 1798345283,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [],
+       "paused": 0,
+       "already": false,
+       "nothing": "no background app was behind it",
+       "late_before": null,
+       "late_after": null,
+       "front": "editor.exe",
+       "slowed": 0
+      },
+      {
+       "ts": 1798344670,
+       "end": 1798344710,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 26
+      }
+     ]
+    },
+    "foreground": "game.exe"
+   },
+   "procs": {
+    "ts": 1798349820,
+    "secs": 8.0,
+    "total_pct": 90.2,
+    "cores": 16,
+    "core_pct": [
+     86.7,
+     98.0,
+     88.1,
+     90.3,
+     94.9,
+     97.8,
+     89.3,
+     90.2,
+     90.8,
+     84.4,
+     98.0,
+     84.3,
+     99.4,
+     86.4,
+     86.5,
+     97.6
+    ],
+    "core_of": [
+     0,
+     0,
+     1,
+     1,
+     2,
+     2,
+     3,
+     3,
+     4,
+     4,
+     5,
+     5,
+     6,
+     6,
+     7,
+     7
+    ],
+    "other_cores": 0,
+    "groups": [
+     {
+      "name": "game.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 9.6,
+      "ram_mb": 9100
+     },
+     {
+      "name": "editor.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0.6,
+      "ram_mb": 1130
+     },
+     {
+      "name": "browser.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 23,
+      "cores": 0.99,
+      "ram_mb": 1640
+     },
+     {
+      "name": "python.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 3,
+      "cores": 1.85,
+      "ram_mb": 2210
+     },
+     {
+      "name": "node.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 16,
+      "cores": 1.12,
+      "ram_mb": 2010
+     },
+     {
+      "name": "MsMpEng.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0.78,
+      "ram_mb": 797
+     },
+     {
+      "name": "chat.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0.32,
+      "ram_mb": 525
+     },
+     {
+      "name": "music.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 4,
+      "cores": 0.17,
+      "ram_mb": 310
+     },
+     {
+      "name": "helper0.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper1.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper2.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper3.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper4.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper5.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper6.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper7.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper8.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "svchost.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "system",
+      "count": 80,
+      "cores": 0.003,
+      "ram_mb": 600
+     }
+    ]
+   }
+  },
+  "helped": {
+   "status": {
+    "cpu_total": 77.0,
+    "game": "game.exe",
+    "gpu": 94,
+    "temp_cpu": 79,
+    "temp_gpu": 70,
+    "ram": {
+     "ts": 1798349820,
+     "used_mb": 27030,
+     "total_mb": 32372,
+     "standby_mb": 9000,
+     "free_mb": -3658,
+     "pct": 83.5
+    },
+    "choke": {
+     "on": true,
+     "active": [],
+     "now": null,
+     "for_game": [
+      "editor.exe",
+      "browser.exe",
+      "python.exe",
+      "node.exe",
+      "chat.exe"
+     ],
+     "held": 28,
+     "held_apps": 5,
+     "cpu": 21,
+     "late_ms": 1,
+     "today": {
+      "times": 32,
+      "acted": 30,
+      "nothing": 2,
+      "games": 0,
+      "secs": 900,
+      "slowed_secs": 1500,
+      "late_before": 14,
+      "late_after": 1
+     },
+     "past": [
+      {
+       "ts": 1798349120,
+       "end": 1798349183,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 2,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 33
+      },
+      {
+       "ts": 1798348420,
+       "end": 1798348460,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 26
+      },
+      {
+       "ts": 1798347720,
+       "end": 1798347737,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 19
+      },
+      {
+       "ts": 1798346870,
+       "end": 1798347002,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 2,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 54
+      },
+      {
+       "ts": 1798346320,
+       "end": 1798346429,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 47
+      },
+      {
+       "ts": 1798345770,
+       "end": 1798345856,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 40
+      },
+      {
+       "ts": 1798345220,
+       "end": 1798345283,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [],
+       "paused": 0,
+       "already": false,
+       "nothing": "no background app was behind it",
+       "late_before": null,
+       "late_after": null,
+       "front": "editor.exe",
+       "slowed": 0
+      },
+      {
+       "ts": 1798344670,
+       "end": 1798344710,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 26
+      }
+     ]
+    },
+    "hold_state": {
+     "holding": true,
+     "paused": [
+      {
+       "part": "hold",
+       "why": "game running (game.exe)",
+       "count": 3,
+       "since": 1798349520,
+       "apps": {
+        "python.exe": 3
+       }
+      }
+     ],
+     "low_priority": 0,
+     "freed": null
+    },
+    "foreground": "game.exe"
+   },
+   "procs": {
+    "ts": 1798349820,
+    "secs": 8.0,
+    "total_pct": 77.0,
+    "cores": 16,
+    "core_pct": [
+     84.0,
+     83.0,
+     85.0,
+     82.0,
+     84.0,
+     86.0,
+     83.0,
+     84.0,
+     85.0,
+     82.0,
+     83.0,
+     84.0,
+     85.0,
+     71.0,
+     55.0,
+     49.0
+    ],
+    "core_of": [
+     0,
+     0,
+     1,
+     1,
+     2,
+     2,
+     3,
+     3,
+     4,
+     4,
+     5,
+     5,
+     6,
+     6,
+     7,
+     7
+    ],
+    "other_cores": 0,
+    "groups": [
+     {
+      "name": "game.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 11.9,
+      "ram_mb": 9100
+     },
+     {
+      "name": "editor.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Below normal",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0.3,
+      "ram_mb": 1130
+     },
+     {
+      "name": "browser.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Below normal",
+      "cat": "apps",
+      "count": 23,
+      "cores": 0.37,
+      "ram_mb": 1640
+     },
+     {
+      "name": "python.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Below normal",
+      "cat": "jobs",
+      "count": 3,
+      "cores": 0.26,
+      "ram_mb": 2210
+     },
+     {
+      "name": "node.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Below normal",
+      "cat": "jobs",
+      "count": 16,
+      "cores": 0.19,
+      "ram_mb": 2010
+     },
+     {
+      "name": "MsMpEng.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Below normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0.16,
+      "ram_mb": 797
+     },
+     {
+      "name": "chat.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Below normal",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0.1,
+      "ram_mb": 525
+     },
+     {
+      "name": "music.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Below normal",
+      "cat": "apps",
+      "count": 4,
+      "cores": 0.07,
+      "ram_mb": 310
+     },
+     {
+      "name": "helper0.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper1.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper2.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper3.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper4.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper5.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper6.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper7.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper8.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "svchost.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "system",
+      "count": 80,
+      "cores": 0.003,
+      "ram_mb": 600
+     }
+    ]
+   },
+   "open": [
+    {
+     "ts": 1798349520,
+     "exe": "editor.exe",
+     "pid": 77,
+     "n": 3,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "browser.exe",
+     "pid": 77,
+     "n": 3,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "node.exe",
+     "pid": 77,
+     "n": 3,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "chat.exe",
+     "pid": 77,
+     "n": 3,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "editor.exe",
+     "pid": 77,
+     "n": 3,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "cpu_sets": [
+       268,
+       269,
+       270,
+       271
+      ]
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "browser.exe",
+     "pid": 77,
+     "n": 3,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "cpu_sets": [
+       268,
+       269,
+       270,
+       271
+      ]
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "node.exe",
+     "pid": 77,
+     "n": 3,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "cpu_sets": [
+       268,
+       269,
+       270,
+       271
+      ]
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "chat.exe",
+     "pid": 77,
+     "n": 3,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "cpu_sets": [
+       268,
+       269,
+       270,
+       271
+      ]
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "python.exe",
+     "pid": 77,
+     "n": 3,
+     "feature": "hold",
+     "reason": "game.exe runs and goes first",
+     "action": "suspend"
+    }
+   ]
+  },
+  "many": {
+   "status": {
+    "cpu_total": 44.0
+   },
+   "procs": {
+    "ts": 1798349820,
+    "secs": 8.0,
+    "total_pct": 44.0,
+    "cores": 16,
+    "core_pct": [
+     60.2,
+     30.6,
+     46.7,
+     42.8,
+     54.9,
+     28.3,
+     60.3,
+     68.8,
+     54.3,
+     65.1,
+     65.9,
+     38.0,
+     61.4,
+     60.7,
+     48.4,
+     24.4
+    ],
+    "core_of": [
+     0,
+     0,
+     1,
+     1,
+     2,
+     2,
+     3,
+     3,
+     4,
+     4,
+     5,
+     5,
+     6,
+     6,
+     7,
+     7
+    ],
+    "other_cores": 0.773,
+    "groups": [
+     {
+      "name": "editor.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0.5,
+      "ram_mb": 1130
+     },
+     {
+      "name": "browser.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 23,
+      "cores": 0.62,
+      "ram_mb": 1640
+     },
+     {
+      "name": "python.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 3,
+      "cores": 0.44,
+      "ram_mb": 2210
+     },
+     {
+      "name": "node.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 16,
+      "cores": 0.31,
+      "ram_mb": 2010
+     },
+     {
+      "name": "MsMpEng.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0.26,
+      "ram_mb": 797
+     },
+     {
+      "name": "chat.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0.16,
+      "ram_mb": 525
+     },
+     {
+      "name": "music.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 4,
+      "cores": 0.11,
+      "ram_mb": 310
+     },
+     {
+      "name": "tool0.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.3,
+      "ram_mb": 90
+     },
+     {
+      "name": "tool1.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 2,
+      "cores": 0.288,
+      "ram_mb": 91
+     },
+     {
+      "name": "tool2.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 3,
+      "cores": 0.276,
+      "ram_mb": 92
+     },
+     {
+      "name": "tool3.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 4,
+      "cores": 0.264,
+      "ram_mb": 93
+     },
+     {
+      "name": "tool4.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 5,
+      "cores": 0.252,
+      "ram_mb": 94
+     },
+     {
+      "name": "tool5.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 1,
+      "cores": 0.24,
+      "ram_mb": 95
+     },
+     {
+      "name": "tool6.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0.228,
+      "ram_mb": 96
+     },
+     {
+      "name": "tool7.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 3,
+      "cores": 0.216,
+      "ram_mb": 97
+     },
+     {
+      "name": "tool8.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 4,
+      "cores": 0.204,
+      "ram_mb": 98
+     },
+     {
+      "name": "tool9.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 5,
+      "cores": 0.192,
+      "ram_mb": 99
+     },
+     {
+      "name": "tool10.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.18,
+      "ram_mb": 100
+     },
+     {
+      "name": "tool11.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 2,
+      "cores": 0.168,
+      "ram_mb": 101
+     },
+     {
+      "name": "tool12.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 3,
+      "cores": 0.156,
+      "ram_mb": 102
+     },
+     {
+      "name": "tool13.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 4,
+      "cores": 0.144,
+      "ram_mb": 103
+     },
+     {
+      "name": "tool14.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 5,
+      "cores": 0.132,
+      "ram_mb": 104
+     },
+     {
+      "name": "tool15.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 1,
+      "cores": 0.12,
+      "ram_mb": 105
+     },
+     {
+      "name": "tool16.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 2,
+      "cores": 0.108,
+      "ram_mb": 106
+     },
+     {
+      "name": "tool17.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 3,
+      "cores": 0.096,
+      "ram_mb": 107
+     },
+     {
+      "name": "tool18.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 4,
+      "cores": 0.084,
+      "ram_mb": 108
+     },
+     {
+      "name": "tool19.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 5,
+      "cores": 0.072,
+      "ram_mb": 109
+     },
+     {
+      "name": "tool20.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.06,
+      "ram_mb": 110
+     },
+     {
+      "name": "tool21.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 2,
+      "cores": 0.048,
+      "ram_mb": 111
+     },
+     {
+      "name": "helper0.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper1.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper2.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper3.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper4.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper5.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper6.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper7.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper8.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "svchost.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "system",
+      "count": 80,
+      "cores": 0.003,
+      "ram_mb": 600
+     }
+    ]
+   },
+   "open": [
+    {
+     "ts": 1798349520,
+     "exe": "tool5.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool6.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool7.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool8.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool9.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool10.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool11.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool12.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool13.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool14.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool15.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool16.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool17.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool18.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    },
+    {
+     "ts": 1798349520,
+     "exe": "tool19.exe",
+     "pid": 77,
+     "n": 1,
+     "feature": "calm",
+     "reason": "game.exe runs and goes first",
+     "action": {
+      "restrain": "calm"
+     }
+    }
+   ]
+  },
+  "bare": {
+   "status": {
+    "choke": {
+     "on": true,
+     "active": [],
+     "now": null,
+     "for_game": [],
+     "held": 0,
+     "held_apps": 0,
+     "cpu": 21,
+     "late_ms": null,
+     "today": {
+      "times": 32,
+      "acted": 30,
+      "nothing": 2,
+      "games": 0,
+      "secs": 900,
+      "slowed_secs": 1500,
+      "late_before": 14,
+      "late_after": 1
+     },
+     "past": [
+      {
+       "ts": 1798349120,
+       "end": 1798349183,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 2,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 33
+      },
+      {
+       "ts": 1798348420,
+       "end": 1798348460,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 26
+      },
+      {
+       "ts": 1798347720,
+       "end": 1798347737,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 19
+      },
+      {
+       "ts": 1798346870,
+       "end": 1798347002,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 2,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 54
+      },
+      {
+       "ts": 1798346320,
+       "end": 1798346429,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 47
+      },
+      {
+       "ts": 1798345770,
+       "end": 1798345856,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 40
+      },
+      {
+       "ts": 1798345220,
+       "end": 1798345283,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the CPU is full (97%)",
+       "calmed": [],
+       "paused": 0,
+       "already": false,
+       "nothing": "no background app was behind it",
+       "late_before": null,
+       "late_after": null,
+       "front": "editor.exe",
+       "slowed": 0
+      },
+      {
+       "ts": 1798344670,
+       "end": 1798344710,
+       "kinds": [
+        "cpu"
+       ],
+       "words": "the disk is stuck (54 requests waiting)",
+       "calmed": [
+        "python.exe (3 processes): 31% CPU",
+        "node.exe (16 processes): 22% CPU"
+       ],
+       "paused": 0,
+       "already": false,
+       "nothing": "",
+       "late_before": 14,
+       "late_after": 1,
+       "front": "editor.exe",
+       "slowed": 26
+      }
+     ]
+    },
+    "temp_cpu": null,
+    "temp_gpu": null,
+    "ram": null,
+    "job_list": null
+   },
+   "procs": {
+    "ts": 1798349820,
+    "secs": 8.0,
+    "total_pct": 21.4,
+    "cores": 16,
+    "core_pct": [
+     24.8,
+     34.2,
+     14.8,
+     25.7,
+     33.7,
+     24.2,
+     6.2,
+     25.2,
+     13.2,
+     32.5,
+     26.2,
+     14.8,
+     33.7,
+     25.0,
+     15.9,
+     31.7
+    ],
+    "core_of": [
+     0,
+     0,
+     1,
+     1,
+     2,
+     2,
+     3,
+     3,
+     4,
+     4,
+     5,
+     5,
+     6,
+     6,
+     7,
+     7
+    ],
+    "other_cores": 0.985,
+    "groups": [
+     {
+      "name": "editor.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0.5,
+      "ram_mb": 1130
+     },
+     {
+      "name": "browser.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 23,
+      "cores": 0.62,
+      "ram_mb": 1640
+     },
+     {
+      "name": "python.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 3,
+      "cores": 0.44,
+      "ram_mb": 2210
+     },
+     {
+      "name": "node.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "jobs",
+      "count": 16,
+      "cores": 0.31,
+      "ram_mb": 2010
+     },
+     {
+      "name": "MsMpEng.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "security",
+      "count": 1,
+      "cores": 0.26,
+      "ram_mb": 797
+     },
+     {
+      "name": "chat.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 6,
+      "cores": 0.16,
+      "ram_mb": 525
+     },
+     {
+      "name": "music.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 4,
+      "cores": 0.11,
+      "ram_mb": 310
+     },
+     {
+      "name": "helper0.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper1.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper2.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper3.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper4.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper5.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper6.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper7.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "helper8.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "apps",
+      "count": 1,
+      "cores": 0.004,
+      "ram_mb": 30
+     },
+     {
+      "name": "svchost.exe",
+      "path": null,
+      "path_why": "Path unknown",
+      "priority": "Normal",
+      "cat": "system",
+      "count": 80,
+      "cores": 0.003,
+      "ram_mb": 600
+     }
+    ]
+   }
+  }
+ }
+}

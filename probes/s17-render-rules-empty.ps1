@@ -17,8 +17,10 @@ try {
   $si.UseShellExecute = $false; $si.CreateNoWindow = $true; $si.EnvironmentVariables['PACELINE_RENDER_TEXT'] = '1'
   $p = [Diagnostics.Process]::Start($si); if (-not $p.WaitForExit(300000)) { $p.Kill(); "unmeasured: render did not finish"; exit 2 }
   $empty = @(Get-ChildItem $out -Filter '*-rules-empty-*.png.txt')
-  $full = @(Get-ChildItem $out -Filter 'status-overview-dark-1040.png.txt')
-  if ($empty.Count -eq 0 -or $full.Count -eq 0) { "unmeasured: no text dumps (render exit $($p.ExitCode))"; exit 2 }
+  # What's impacted now is behind the tile "Changed now", the Your app rules tile behind "Rules and parts"
+  $full = @(Get-ChildItem $out -Filter 'status-overview-changed-dark-1040.png.txt')
+  $parts = @(Get-ChildItem $out -Filter 'status-overview-parts-dark-1040.png.txt')
+  if ($empty.Count -eq 0 -or $full.Count -eq 0 -or $parts.Count -eq 0) { "unmeasured: no text dumps (render exit $($p.ExitCode))"; exit 2 }
   $tile = {
     param($f)
     # the Your app rules tile: its name, its state word, its description, then its one-line count
@@ -30,17 +32,20 @@ try {
   foreach ($f in $empty) {
     $by = @(Select-String -Path $f.FullName -Pattern 'by Your app rules')
     Test-Row ($by.Count -eq 0) "$($f.Name): no change by Your app rules in What's impacted now ($($by.Count) found$(if ($by.Count) { ': ' + ($by[0].Line -split ' \| ', 2)[1] }))"
-    if ($f.Name -like '*overview*') {
+    if ($f.Name -like '*overview-changed*') {
+      Test-Row (@(Select-String -Path $f.FullName -Pattern "What's impacted now").Count -gt 0) "$($f.Name): the card is in the picture"
+    } elseif ($f.Name -like '*overview*') {
       $t = & $tile $f
       Test-Row ($t -eq 'No actions in the last hour') "$($f.Name): Your app rules tile says no actions (says: $t)"
       $w = & $word $f
       Test-Row ($w -eq 'No rules yet') "$($f.Name): Your app rules tile state is No rules yet, not Acting (says: $w)"
     }
   }
+  Test-Row (@($empty | Where-Object { $_.Name -like '*overview-changed*' }).Count -eq 4 -and @($empty | Where-Object { $_.Name -like '*overview-rules-empty*' }).Count -eq 4) "both cards are drawn without rules"
   $byFull = @(Select-String -Path $full[0].FullName -Pattern 'by Your app rules')
   Test-Row ($byFull.Count -gt 0) "$($full[0].Name): the filled render still shows the rule's change ($($byFull.Count) lines)"
-  $w = & $word $full[0]
-  Test-Row ($w -eq 'Acting') "$($full[0].Name): with rules the tile state is Acting (says: $w)"
+  $w = & $word $parts[0]
+  Test-Row ($w -eq 'Acting') "$($parts[0].Name): with rules the tile state is Acting (says: $w)"
 } finally {
   # the render's files can stay held a moment after it exits
   if ([IO.Path]::GetFullPath($out).StartsWith([IO.Path]::GetFullPath($work))) { foreach ($i in 1..20) { try { Remove-Item $out -Recurse -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 250 } } }

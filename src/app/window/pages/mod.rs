@@ -1,5 +1,6 @@
 //! The pages. Each is a function from what the window knows (App) to a tree of nodes; the words are the web view's.
 mod acted;
+pub mod around;
 mod busy;
 mod care;
 mod details;
@@ -7,6 +8,8 @@ mod overview;
 pub mod plugins;
 pub mod rules;
 mod settings;
+pub use around::{close as close_sheet, drag_end, drag_to, key as orbit_key, LOAD as LOAD_SHEET};
+pub use details::ROOMS;
 pub use settings::read_limits;
 
 use super::fmt::*;
@@ -17,21 +20,22 @@ use serde_json::Value;
 
 /// The whole page: the header, the tabs, what is wrong, and the page in front.
 pub fn page(a: &App) -> Node {
-    let mut v = vec![header(a), tabs(a)];
-    v.extend(banners(a));
+    let mut v = nav(a);
+    v.extend(banners(a).into_iter().map(|n| if a.page == OVERVIEW { n.top(SP2) } else { n }));
     if !a.l.say.is_empty() && a.page != OVERVIEW {
         v.push(text(a.l.say.clone(), SM, C::T1).live().bot(SP3));
     }
+    let used = if a.page == OVERVIEW { SP2 + v.iter_mut().map(|n| n.lay(&a.g, 0.0, 0.0, (a.w - 2.0 * SP4).min(PAGE_MAX))).sum::<f32>() } else { 0.0 };
     v.push(match a.page {
         RULES => rules::page(a),
         GAMES => rules::games_page(a),
         PLUGINS => plugins::page(a),
         SETTINGS => settings::page(a),
-        OVERVIEW => overview::page(a),
+        OVERVIEW => around::page(a, used),
         DETAILS => details::page(a),
         _ => acted::page(a),
     });
-    row(0.0, vec![col(vec![]).star(), col(v).max(PAGE_MAX).w((a.w - 2.0 * SP4).min(PAGE_MAX)), col(vec![]).star()]).pad(SP4, SP4, SP4, SP4)
+    row(0.0, vec![col(vec![]).star(), col(v).max(PAGE_MAX).w((a.w - 2.0 * SP4).min(PAGE_MAX)), col(vec![]).star()]).pad(SP4, SP2, SP4, SP4)
 }
 
 /// The connection in a word, with its colour, and how old the data is.
@@ -42,55 +46,28 @@ fn connection(a: &App) -> (C, String, String) {
         return (C::Ctrl, if d.up { "Turning off" } else { "Off" }.into(), age);
     }
     if d.up {
-        return if d.st()["modes"].is_object() { (C::Acc, "Running".into(), age) } else { (C::Warn, "Starting".into(), age) };
+        return if d.st()["modes"].is_object() { (C::Acc, "Live".into(), age) } else { (C::Warn, "Starting".into(), age) };
     }
     if d.tried { (C::Bad, "Not reachable".into(), age) } else { (C::Warn, "Connecting".into(), String::new()) }
 }
 
-/// How long the Overview's header shows what a click did.
+/// How long the Overview shows what a click did.
 const SAID: std::time::Duration = std::time::Duration::from_secs(20);
-/// The Overview's header counts what needs the owner, where it has the room.
-fn says_acts(a: &App) -> bool {
-    a.page == OVERVIEW && a.w >= 760.0
-}
-fn header(a: &App) -> Node {
+/// The pages at the left, how fresh the data is and the switch at the right; under each other where that is too much for one line.
+fn nav(a: &App) -> Vec<Node> {
     let (role, word, age) = connection(a);
-    let mark = draw(24.0, |c, r, _| {
-        c.round(r, 5.2, C::Acc);
-        let p = |x: f32, y: f32| (r.x + x * 1.5, r.y + y * 1.5);
-        c.poly(&[p(2.6, 10.2), p(5.6, 10.2), p(8.0, 3.6), p(10.4, 10.2), p(13.4, 10.2)], C::OnAcc, 3.0);
-    })
-    .w(24.0)
-    .mid();
-    // the cards that say it stand under the busy card
-    let acts = if says_acts(a) { overview::actions(a).len() } else { 0 };
-    let mut tail = vec![text(age, SM, C::T3).one().mid()];
-    if says_acts(a) && a.l.said.is_some_and(|t| t.elapsed() < SAID) {
-        // what a click did, for a while beside the switch: its card is far below. The header's height holds
-        // two lines; longer words show their start, and all of them in the status card and the tooltip
-        let room = (a.w - 2.0 * SP4).min(PAGE_MAX) - 430.0;
-        let words = text(a.l.say.clone(), SM, C::T1).live().star().mid();
-        tail = vec![if measure(&a.g, &a.l.say, SM, false).0 > 1.7 * room { words.one().tip(&a.l.say) } else { words }];
-    } else if acts > 0 {
-        tail.push(text(format!("{} your action", if acts == 1 { "1 thing needs".into() } else { format!("{acts} things need") }), SM, C::Warn).strong().one().mid());
-    }
-    let mut left = vec![mark, text("Paceline", LG, C::T1).strong().one().mid(), row(SP2, vec![dot(role, 8.0).mid(), text(word, SM, C::T2).one().live().mid()]).mid().m(SP1, 0.0, 0.0, 0.0)];
-    left.extend(tail);
-    let left = row(SP3, left).min(42.0);
+    let state = row(SP2, vec![dot(role, 8.0).from(role).mid(), text(if age.is_empty() { word } else { format!("{word}, {age}") }, SM, C::T2).one().live().mid()]);
     let busy = a.busy("switch");
     let on = a.d.on;
     let word = if busy { if on { "Turning on" } else { "Turning off" } } else if on { "Paceline on" } else { "Paceline off" };
     let sw = ctl(Look::Switch, "on-off", "Paceline on or off", move |a| set_paceline(a, !on)).on(on).off(busy).tip("Off undoes every change Paceline made and stops it acting. The app stays in the tray and keeps showing status.");
-    let right = row(SP3, vec![text(word, MD, C::T1).strong().one().mid(), sw]).pad(SP4, 2.0, SP3, 2.0).bg(C::S1).line(C::Line).rad(20.0).hug();
-    if a.w < 600.0 {
-        return colg(SP3, vec![left, right]).bot(SP4);
-    }
-    row(SP4, vec![left.star().mid(), right.mid()]).bot(SP4)
-}
-
-fn tabs(a: &App) -> Node {
+    let right = row(SP3, vec![text(word, MD, C::T1).strong().one().mid(), sw]);
     let t = PAGES.iter().enumerate().map(|(i, n)| ctl(Look::Tab, &format!("tab-{i}"), n, move |a| a.show_page(i)).on(a.page == i).tip(format!("{n} (Ctrl+{})", i + 1))).collect();
-    col(vec![wrap(0.0, 0.0, t)]).under(true).bot(SP4)
+    let tabs = wrap(SP1, 0.0, t);
+    if a.w >= 960.0 {
+        return vec![row(SP4, vec![tabs.star().mid(), state.mid(), right.mid()]).bot(if a.page == OVERVIEW { 0.0 } else { SP3 })];
+    }
+    vec![row(SP4, vec![state.star().mid(), right.mid()]), tabs.bot(SP3)]
 }
 
 fn banner(role: C, words: String, button: Option<Node>) -> Node {
@@ -124,8 +101,8 @@ fn banners(a: &App) -> Vec<Node> {
         };
         v.push(banner(C::Bad, words, start.then(|| start_button(a, "banner-start", "Start Paceline"))));
     }
-    // a banner would push the chart down; the header and a card say it there
-    let stuck = if says_acts(a) { vec![] } else { overview::stuck(d.st()) };
+    // (the Overview says it on a tile, "Needs you")
+    let stuck = if a.page == OVERVIEW { vec![] } else { overview::stuck(d.st()) };
     if !stuck.is_empty() {
         v.push(banner(C::Warn, stuck.into_iter().map(|(t, w)| format!("{t}. {w}")).collect::<Vec<_>>().join(" "), None));
     }

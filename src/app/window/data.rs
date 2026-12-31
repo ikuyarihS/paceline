@@ -1,7 +1,7 @@
 //! What the window shows, read off its thread: the engine's status, the bus, the update files, the store on disk, and
 //! paceline.exe's lists. While the window is minimised nothing is read.
 use super::history::{self, Overview, Step, Store};
-use super::procs;
+use super::{orbit, procs};
 use crate::{base::*, engine, rules, switch, updates};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -32,6 +32,12 @@ pub struct Data {
     pub upd: updates::Info,
     pub ov: Arc<Overview>,
     pub load: Arc<Load>,
+    /// the last hour in steps of 20 s, the last 24 hours, and the times the PC was full in them
+    pub hour: Arc<Vec<Step>>,
+    pub day: [orbit::Hour; 24],
+    pub full: Arc<Vec<paceline::pressure::Episode>>,
+    /// each logical processor's load in percent, read every look; empty = the slower reading in `procs`
+    pub cores: Vec<f32>,
     pub procs: Arc<procs::Usage>,
     pub rules: Option<Value>,
     pub games: Option<Value>,
@@ -44,7 +50,7 @@ pub struct Data {
 }
 impl Default for Data {
     fn default() -> Data {
-        Data { reply: Value::Null, up: false, ever: false, last_ok: None, tried: false, other: None, engine_runs: false, on: true, boot: None, bus: None, upd: updates::Info::from(&Value::Null, &Value::Null, "", 0.0), ov: Default::default(), load: Default::default(), procs: Default::default(), rules: None, games: None, memory: None, dismissed: vec![], dir: data_dir(), now: None }
+        Data { reply: Value::Null, up: false, ever: false, last_ok: None, tried: false, other: None, engine_runs: false, on: true, boot: None, bus: None, upd: updates::Info::from(&Value::Null, &Value::Null, "", 0.0), ov: Default::default(), load: Default::default(), hour: Default::default(), day: Default::default(), full: Default::default(), cores: vec![], procs: Default::default(), rules: None, games: None, memory: None, dismissed: vec![], dir: data_dir(), now: None }
     }
 }
 impl Data {
@@ -82,6 +88,8 @@ pub fn load(store: &mut Store, dir: &std::path::Path, range: usize, now: f64, re
 static VISIBLE: AtomicBool = AtomicBool::new(true);
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 static RANGE: AtomicUsize = AtomicUsize::new(1);
+/// The load over a range is on show (it reads days of samples).
+static LOAD: AtomicBool = AtomicBool::new(false);
 static FORCE: AtomicBool = AtomicBool::new(false);
 static WAKE: Mutex<Option<Sender<()>>> = Mutex::new(None);
 fn wake() {
@@ -93,6 +101,11 @@ fn wake() {
 pub fn look_now(page: usize) {
     PAGE.store(page, SeqCst);
     wake();
+}
+pub fn show_load(yes: bool) {
+    if !LOAD.swap(yes, SeqCst) && yes {
+        wake();
+    }
 }
 pub fn set_range(r: usize) {
     RANGE.store(r, SeqCst);
@@ -139,6 +152,7 @@ fn reader(rx: Receiver<()>) {
     let mut first = true;
     // the processes, every 8 s: rows that change places all the time cannot be read
     let mut seen: (Option<Instant>, Arc<procs::Usage>) = Default::default();
+    let mut cores = Vec::new();
     loop {
         let t = Instant::now();
         while rx.try_recv().is_ok() {}
@@ -169,7 +183,11 @@ fn reader(rx: Receiver<()>) {
         if stamp != ov.0 || ov.1.elapsed().as_secs() >= 60 {
             ov = (stamp, Instant::now(), Arc::new(store.overview(&data_dir(), now)));
         }
-        let (o, l, p) = (ov.2.clone(), (page == super::OVERVIEW).then(|| Arc::new(load(&mut store, &data_dir(), RANGE.load(SeqCst), now, &reply))), (page == super::OVERVIEW).then(|| {
+        let over = page == super::OVERVIEW;
+        let l = (over && LOAD.load(SeqCst)).then(|| Arc::new(load(&mut store, &data_dir(), RANGE.load(SeqCst), now, &reply)));
+        let day = over.then(|| (Arc::new(store.range(&data_dir(), now - 3600.0, now, 20, &reply["status"]["steps"])), store.hours(&data_dir(), now), store.episodes(&data_dir(), now)));
+        let core = if over || page == super::DETAILS { procs::cores_now(&mut cores) } else { vec![] };
+        let (o, p) = (ov.2.clone(), (over || page == super::DETAILS).then(|| {
             if seen.0.is_none_or(|t| t.elapsed().as_secs() >= 8) {
                 seen = (Some(Instant::now()), Arc::new(procs.look()));
             }
@@ -180,6 +198,12 @@ fn reader(rx: Receiver<()>) {
             (a.d.upd, a.d.bus, a.d.memory, a.d.dismissed, a.d.ov) = (upd, bus, memory, dis, o);
             if let Some(l) = l.filter(|l| l.range == a.l.range) {
                 a.d.load = l;
+            }
+            if let Some((h, d, f)) = day {
+                (a.d.hour, a.d.day, a.d.full) = (h, d, f);
+            }
+            if !core.is_empty() {
+                a.d.cores = core;
             }
             if let Some(p) = p {
                 a.d.procs = p;

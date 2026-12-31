@@ -1,4 +1,4 @@
-//! Details: the health checks, what Paceline itself costs, its decisions as pictures (each opens what it stands for in the
+//! Details: the health checks, the cores as rooms that fill with their load, what Paceline itself costs, its decisions as pictures (each opens what it stands for in the
 //! Decisions log, acted.rs), each part, right now, and what it could not undo.
 use super::super::acted::{moment, open, part_of, range_for, Deed};
 use super::super::charts::*;
@@ -42,6 +42,7 @@ pub fn page(a: &App) -> Node {
     // no engine data: every panel says the same one thing
     let none = if modes.is_object() { None } else if a.d.up { Some("Waiting for the first sample.") } else if a.d.on { Some("No data while Paceline is not running.") } else { Some("No data while Paceline is off.") };
     let mut v = vec![lead(a, st, none)];
+    v.extend(rooms(a));
     v.push(match none {
         Some(m) => card("What Paceline itself costs", vec![text(m, SM, C::T2)]),
         None => cost(a, st),
@@ -83,6 +84,94 @@ fn lead(a: &App, st: &Value, none: Option<&str>) -> Node {
         });
     }
     card("", v)
+}
+
+/// Each core as a room that fills with its load. While Paceline keeps slowed programs on cores of their own, the others are
+/// one big room, and the small ones say who is in them.
+pub const ROOMS: &str = "rooms";
+struct Room {
+    title: String,
+    free: bool,
+    /// its logical processors
+    cpus: Vec<usize>,
+}
+fn cores_words(c: &[usize]) -> String {
+    match c {
+        [one] => format!("Core {}", one + 1),
+        [a, .., b] if b - a + 1 == c.len() => format!("Cores {} to {}", a + 1, b + 1),
+        l => format!("Cores {}", l.iter().map(|x| (x + 1).to_string()).collect::<Vec<_>>().join(", ")),
+    }
+}
+fn rooms(a: &App) -> Option<Node> {
+    let now: Vec<f32> = if a.d.cores.is_empty() { a.d.procs.core_pct.iter().map(|x| *x as f32).collect() } else { a.d.cores.clone() };
+    let n = now.len();
+    if n == 0 {
+        return None;
+    }
+    let of = |i: usize| a.d.procs.core_of.get(i).copied().unwrap_or(i as u8);
+    let mut cores: Vec<(u8, Vec<usize>)> = Vec::new();
+    for i in 0..n {
+        match cores.iter_mut().find(|c| c.0 == of(i)) {
+            Some(c) => c.1.push(i),
+            None => cores.push((of(i), vec![i])),
+        }
+    }
+    let (kept, who) = around::kept(a, n);
+    let theirs = |c: &Vec<usize>| c.iter().any(|i| kept.get(*i) == Some(&true));
+    let split = !kept.is_empty() && cores.iter().any(|c| !theirs(&c.1));
+    let mut list: Vec<Room> = Vec::new();
+    if split {
+        let free: Vec<usize> = (0..cores.len()).filter(|i| !theirs(&cores[*i].1)).collect();
+        let st = status(a);
+        let front = if s(&st["game"]).is_empty() { s(&st["foreground"]) } else { s(&st["game"]) };
+        list.push(Room { title: format!("{}, kept free for {}", cores_words(&free), if front.is_empty() { "what you use".into() } else { super::super::orbit::short_name(front) }), free: true, cpus: free.iter().flat_map(|i| cores[*i].1.clone()).collect() });
+    }
+    for (i, c) in cores.iter().enumerate().filter(|c| !split || theirs(&c.1 .1)) {
+        list.push(Room { title: cores_words(&[i]), free: false, cpus: c.1.clone() });
+    }
+    let mean = |v: &[f32], c: &[usize]| c.iter().filter_map(|i| v.get(*i)).sum::<f32>() / c.len().max(1) as f32;
+    let words = list.iter().map(|r| format!("{} {:.0}%", r.title, mean(&now, &r.cpus))).collect::<Vec<_>>().join(", ");
+    let wide = a.inner();
+    let small = list.len() - split as usize;
+    let per = ((wide + 8.0) / (104.0 + 8.0)) as usize;
+    let (levels, live) = (a.levels.clone(), a.d.cores.is_empty());
+    let shown = now.clone();
+    // the big room stands beside the small ones, over them in a narrow window
+    let beside = split && wide >= 560.0;
+    let cols = if beside { (per * 2 / 5).max(1) } else { per.max(1) }.min(small.max(1));
+    let rows = small.div_ceil(cols);
+    // its name and number stand over it, so its level never runs through them
+    let (one, top) = (92.0f32, 22.0f32);
+    let h = if beside { (rows as f32 * (one + 8.0) - 8.0).max(one) } else { rows as f32 * (one + 8.0) - 8.0 + if split { one + 8.0 } else { 0.0 } };
+    let pic = draw(h, move |c, r, _| {
+        let l = levels.borrow();
+        let v: &[f32] = if live || l.len() != shown.len() { &shown } else { &l };
+        let left = if beside { r.w * 0.58 } else { 0.0 };
+        for (i, room) in list.iter().enumerate() {
+            let b = if split && i == 0 {
+                if beside { R::new(r.x, r.y, left - 8.0, r.h) } else { R::new(r.x, r.y, r.w, one) }
+            } else {
+                let k = i - split as usize;
+                let (x0, y0, w) = if beside { (r.x + left, r.y, r.w - left) } else { (r.x, r.y + if split { one + 8.0 } else { 0.0 }, r.w) };
+                let cw = (w - 8.0 * (cols as f32 - 1.0)) / cols as f32;
+                R::new(x0 + (k % cols) as f32 * (cw + 8.0), y0 + (k / cols) as f32 * (one + 8.0), cw, one)
+            };
+            let p = mean(v, &room.cpus);
+            let num = format!("{p:.0}%");
+            let s = measure(c.g, &num, SM, true);
+            c.text(&num, b.right() - 2.0 - s.0, b.y, SM, C::T1, true);
+            let f = Font { size: SM, role: C::T1, strong: true, wrap: false, al: Al::Left, tab: false };
+            c.layout(&c.g.lay(&[Run { text: room.title.clone(), strong: false, role: None }], &f, b.w - 12.0 - s.0), b.x + 2.0, b.y, C::T1);
+            let b = R::new(b.x, b.y + top, b.w, b.h - top);
+            c.round(b, 6.0, C::S2);
+            let y = b.bottom() - b.h * (p / 100.0).clamp(0.0, 1.0);
+            let role = if room.free { C::Acc } else { C::Pc };
+            c.clip(R::new(b.x, y, b.w, b.bottom() - y), || c.round_a(b, 6.0, role, 0.4));
+            c.fill(R::new(b.x, y.min(b.bottom() - 2.0), b.w, 2.0), role);
+        }
+    }).id(ROOMS).name(format!("The load of each core: {words}"));
+    let sub = if split { format!("Slowed programs stay on the cores of their own: {}.", who.join(", ")) } else { "Each room is a core and fills with its load. Slowed programs get rooms of their own when a game needs the others.".into() };
+    Some(card("Your cores", vec![text(sub, SM, C::T2).m(0.0, -SP2, 0.0, SP3), pic]))
 }
 
 fn series(h: &Value, k: &str) -> Vec<(f64, f64)> {

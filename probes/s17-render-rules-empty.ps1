@@ -17,7 +17,7 @@ try {
   $si.UseShellExecute = $false; $si.CreateNoWindow = $true; $si.EnvironmentVariables['PACELINE_RENDER_TEXT'] = '1'
   $p = [Diagnostics.Process]::Start($si); if (-not $p.WaitForExit(300000)) { $p.Kill(); "unmeasured: render did not finish"; exit 2 }
   $empty = @(Get-ChildItem $out -Filter '*-rules-empty-*.png.txt')
-  # What's impacted now is behind the tile "Changed now", the Your app rules tile behind "Rules and parts"
+  # What's impacted now is behind the tile "Programs", the Your app rules tile behind "Rules and parts"
   $full = @(Get-ChildItem $out -Filter 'status-overview-changed-dark-1040.png.txt')
   $parts = @(Get-ChildItem $out -Filter 'status-overview-parts-dark-1040.png.txt')
   if ($empty.Count -eq 0 -or $full.Count -eq 0 -or $parts.Count -eq 0) { "unmeasured: no text dumps (render exit $($p.ExitCode))"; exit 2 }

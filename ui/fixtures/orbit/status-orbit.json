@@ -283,8 +283,10 @@
  },
  "history": [],
  "recent": [],
+ "disk": 12,
  "states": {
   "full": {
+   "disk": 97,
    "status": {
     "cpu_total": 90.2,
     "game": "game.exe",
@@ -539,6 +541,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4000],
       "cores": 9.6,
       "ram_mb": 9100
      },
@@ -549,6 +552,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 6,
+      "pids": [4004, 4008, 4012, 4016, 4020, 4024],
       "cores": 0.6,
       "ram_mb": 1130
      },
@@ -559,6 +563,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 23,
+      "pids": [4028, 4032, 4036, 4040, 4044, 4048, 4052, 4056, 4060, 4064, 4068, 4072, 4076, 4080, 4084, 4088, 4092, 4096, 4100, 4104, 4108, 4112, 4116],
       "cores": 0.99,
       "ram_mb": 1640
      },
@@ -569,6 +574,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 3,
+      "pids": [4120, 4124, 4128],
       "cores": 1.85,
       "ram_mb": 2210
      },
@@ -579,6 +585,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 16,
+      "pids": [4132, 4136, 4140, 4144, 4148, 4152, 4156, 4160, 4164, 4168, 4172, 4176, 4180, 4184, 4188, 4192],
       "cores": 1.12,
       "ram_mb": 2010
      },
@@ -589,6 +596,7 @@
       "priority": "Normal",
       "cat": "security",
       "count": 1,
+      "pids": [4196],
       "cores": 0.78,
       "ram_mb": 797
      },
@@ -599,6 +607,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 6,
+      "pids": [4200, 4204, 4208, 4212, 4216, 4220],
       "cores": 0.32,
       "ram_mb": 525
      },
@@ -609,6 +618,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 4,
+      "pids": [4224, 4228, 4232, 4236],
       "cores": 0.17,
       "ram_mb": 310
      },
@@ -619,6 +629,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4240],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -629,6 +640,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4244],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -639,6 +651,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4248],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -649,6 +662,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4252],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -659,6 +673,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4256],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -669,6 +684,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4260],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -679,6 +695,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4264],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -689,6 +706,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4268],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -699,6 +717,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4272],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -709,6 +728,7 @@
       "priority": "Normal",
       "cat": "system",
       "count": 80,
+      "pids": [4276, 4280, 4284, 4288, 4292, 4296, 4300, 4304, 4308, 4312, 4316, 4320, 4324, 4328, 4332, 4336, 4340, 4344, 4348, 4352, 4356, 4360, 4364, 4368, 4372, 4376, 4380, 4384, 4388, 4392, 4396, 4400, 4404, 4408, 4412, 4416, 4420, 4424, 4428, 4432, 4436, 4440, 4444, 4448, 4452, 4456, 4460, 4464, 4468, 4472, 4476, 4480, 4484, 4488, 4492, 4496, 4500, 4504, 4508, 4512, 4516, 4520, 4524, 4528, 4532, 4536, 4540, 4544, 4548, 4552, 4556, 4560, 4564, 4568, 4572, 4576, 4580, 4584, 4588, 4592],
       "cores": 0.003,
       "ram_mb": 600
      }
@@ -716,6 +736,7 @@
    }
   },
   "helped": {
+   "disk": 41,
    "status": {
     "cpu_total": 77.0,
     "game": "game.exe",
@@ -975,6 +996,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4596],
       "cores": 11.9,
       "ram_mb": 9100
      },
@@ -985,6 +1007,7 @@
       "priority": "Below normal",
       "cat": "apps",
       "count": 6,
+      "pids": [4600, 4604, 4608, 4612, 4616, 4620],
       "cores": 0.3,
       "ram_mb": 1130
      },
@@ -995,6 +1018,7 @@
       "priority": "Below normal",
       "cat": "apps",
       "count": 23,
+      "pids": [4624, 4628, 4632, 4636, 4640, 4644, 4648, 4652, 4656, 4660, 4664, 4668, 4672, 4676, 4680, 4684, 4688, 4692, 4696, 4700, 4704, 4708, 4712],
       "cores": 0.37,
       "ram_mb": 1640
      },
@@ -1005,6 +1029,7 @@
       "priority": "Below normal",
       "cat": "jobs",
       "count": 3,
+      "pids": [4716, 4720, 4724],
       "cores": 0.26,
       "ram_mb": 2210
      },
@@ -1015,6 +1040,7 @@
       "priority": "Below normal",
       "cat": "jobs",
       "count": 16,
+      "pids": [4728, 4732, 4736, 4740, 4744, 4748, 4752, 4756, 4760, 4764, 4768, 4772, 4776, 4780, 4784, 4788],
       "cores": 0.19,
       "ram_mb": 2010
      },
@@ -1025,6 +1051,7 @@
       "priority": "Below normal",
       "cat": "security",
       "count": 1,
+      "pids": [4792],
       "cores": 0.16,
       "ram_mb": 797
      },
@@ -1035,6 +1062,7 @@
       "priority": "Below normal",
       "cat": "apps",
       "count": 6,
+      "pids": [4796, 4800, 4804, 4808, 4812, 4816],
       "cores": 0.1,
       "ram_mb": 525
      },
@@ -1045,6 +1073,7 @@
       "priority": "Below normal",
       "cat": "apps",
       "count": 4,
+      "pids": [4820, 4824, 4828, 4832],
       "cores": 0.07,
       "ram_mb": 310
      },
@@ -1055,6 +1084,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4836],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1065,6 +1095,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4840],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1075,6 +1106,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4844],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1085,6 +1117,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4848],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1095,6 +1128,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4852],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1105,6 +1139,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4856],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1115,6 +1150,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4860],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1125,6 +1161,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4864],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1135,6 +1172,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [4868],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1145,6 +1183,7 @@
       "priority": "Normal",
       "cat": "system",
       "count": 80,
+      "pids": [4872, 4876, 4880, 4884, 4888, 4892, 4896, 4900, 4904, 4908, 4912, 4916, 4920, 4924, 4928, 4932, 4936, 4940, 4944, 4948, 4952, 4956, 4960, 4964, 4968, 4972, 4976, 4980, 4984, 4988, 4992, 4996, 5000, 5004, 5008, 5012, 5016, 5020, 5024, 5028, 5032, 5036, 5040, 5044, 5048, 5052, 5056, 5060, 5064, 5068, 5072, 5076, 5080, 5084, 5088, 5092, 5096, 5100, 5104, 5108, 5112, 5116, 5120, 5124, 5128, 5132, 5136, 5140, 5144, 5148, 5152, 5156, 5160, 5164, 5168, 5172, 5176, 5180, 5184, 5188],
       "cores": 0.003,
       "ram_mb": 600
      }
@@ -1271,6 +1310,7 @@
    ]
   },
   "many": {
+   "disk": 8,
    "status": {
     "cpu_total": 44.0
    },
@@ -1324,6 +1364,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 6,
+      "pids": [5192, 5196, 5200, 5204, 5208, 5212],
       "cores": 0.5,
       "ram_mb": 1130
      },
@@ -1334,6 +1375,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 23,
+      "pids": [5216, 5220, 5224, 5228, 5232, 5236, 5240, 5244, 5248, 5252, 5256, 5260, 5264, 5268, 5272, 5276, 5280, 5284, 5288, 5292, 5296, 5300, 5304],
       "cores": 0.62,
       "ram_mb": 1640
      },
@@ -1344,6 +1386,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 3,
+      "pids": [5308, 5312, 5316],
       "cores": 0.44,
       "ram_mb": 2210
      },
@@ -1354,6 +1397,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 16,
+      "pids": [5320, 5324, 5328, 5332, 5336, 5340, 5344, 5348, 5352, 5356, 5360, 5364, 5368, 5372, 5376, 5380],
       "cores": 0.31,
       "ram_mb": 2010
      },
@@ -1364,6 +1408,7 @@
       "priority": "Normal",
       "cat": "security",
       "count": 1,
+      "pids": [5384],
       "cores": 0.26,
       "ram_mb": 797
      },
@@ -1374,6 +1419,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 6,
+      "pids": [5388, 5392, 5396, 5400, 5404, 5408],
       "cores": 0.16,
       "ram_mb": 525
      },
@@ -1384,6 +1430,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 4,
+      "pids": [5412, 5416, 5420, 5424],
       "cores": 0.11,
       "ram_mb": 310
      },
@@ -1394,6 +1441,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5428],
       "cores": 0.3,
       "ram_mb": 90
      },
@@ -1404,6 +1452,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 2,
+      "pids": [5432, 5436],
       "cores": 0.288,
       "ram_mb": 91
      },
@@ -1414,6 +1463,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 3,
+      "pids": [5440, 5444, 5448],
       "cores": 0.276,
       "ram_mb": 92
      },
@@ -1424,6 +1474,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 4,
+      "pids": [5452, 5456, 5460, 5464],
       "cores": 0.264,
       "ram_mb": 93
      },
@@ -1434,6 +1485,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 5,
+      "pids": [5468, 5472, 5476, 5480, 5484],
       "cores": 0.252,
       "ram_mb": 94
      },
@@ -1444,6 +1496,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 1,
+      "pids": [5488],
       "cores": 0.24,
       "ram_mb": 95
      },
@@ -1454,6 +1507,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 2,
+      "pids": [5492, 5496],
       "cores": 0.228,
       "ram_mb": 96
      },
@@ -1464,6 +1518,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 3,
+      "pids": [5500, 5504, 5508],
       "cores": 0.216,
       "ram_mb": 97
      },
@@ -1474,6 +1529,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 4,
+      "pids": [5512, 5516, 5520, 5524],
       "cores": 0.204,
       "ram_mb": 98
      },
@@ -1484,6 +1540,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 5,
+      "pids": [5528, 5532, 5536, 5540, 5544],
       "cores": 0.192,
       "ram_mb": 99
      },
@@ -1494,6 +1551,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5548],
       "cores": 0.18,
       "ram_mb": 100
      },
@@ -1504,6 +1562,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 2,
+      "pids": [5552, 5556],
       "cores": 0.168,
       "ram_mb": 101
      },
@@ -1514,6 +1573,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 3,
+      "pids": [5560, 5564, 5568],
       "cores": 0.156,
       "ram_mb": 102
      },
@@ -1524,6 +1584,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 4,
+      "pids": [5572, 5576, 5580, 5584],
       "cores": 0.144,
       "ram_mb": 103
      },
@@ -1534,6 +1595,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 5,
+      "pids": [5588, 5592, 5596, 5600, 5604],
       "cores": 0.132,
       "ram_mb": 104
      },
@@ -1544,6 +1606,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 1,
+      "pids": [5608],
       "cores": 0.12,
       "ram_mb": 105
      },
@@ -1554,6 +1617,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 2,
+      "pids": [5612, 5616],
       "cores": 0.108,
       "ram_mb": 106
      },
@@ -1564,6 +1628,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 3,
+      "pids": [5620, 5624, 5628],
       "cores": 0.096,
       "ram_mb": 107
      },
@@ -1574,6 +1639,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 4,
+      "pids": [5632, 5636, 5640, 5644],
       "cores": 0.084,
       "ram_mb": 108
      },
@@ -1584,6 +1650,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 5,
+      "pids": [5648, 5652, 5656, 5660, 5664],
       "cores": 0.072,
       "ram_mb": 109
      },
@@ -1594,6 +1661,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5668],
       "cores": 0.06,
       "ram_mb": 110
      },
@@ -1604,6 +1672,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 2,
+      "pids": [5672, 5676],
       "cores": 0.048,
       "ram_mb": 111
      },
@@ -1614,6 +1683,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5680],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1624,6 +1694,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5684],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1634,6 +1705,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5688],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1644,6 +1716,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5692],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1654,6 +1727,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5696],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1664,6 +1738,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5700],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1674,6 +1749,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5704],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1684,6 +1760,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5708],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1694,6 +1771,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [5712],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -1704,6 +1782,7 @@
       "priority": "Normal",
       "cat": "system",
       "count": 80,
+      "pids": [5716, 5720, 5724, 5728, 5732, 5736, 5740, 5744, 5748, 5752, 5756, 5760, 5764, 5768, 5772, 5776, 5780, 5784, 5788, 5792, 5796, 5800, 5804, 5808, 5812, 5816, 5820, 5824, 5828, 5832, 5836, 5840, 5844, 5848, 5852, 5856, 5860, 5864, 5868, 5872, 5876, 5880, 5884, 5888, 5892, 5896, 5900, 5904, 5908, 5912, 5916, 5920, 5924, 5928, 5932, 5936, 5940, 5944, 5948, 5952, 5956, 5960, 5964, 5968, 5972, 5976, 5980, 5984, 5988, 5992, 5996, 6000, 6004, 6008, 6012, 6016, 6020, 6024, 6028, 6032],
       "cores": 0.003,
       "ram_mb": 600
      }
@@ -2105,6 +2184,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 6,
+      "pids": [6036, 6040, 6044, 6048, 6052, 6056],
       "cores": 0.5,
       "ram_mb": 1130
      },
@@ -2115,6 +2195,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 23,
+      "pids": [6060, 6064, 6068, 6072, 6076, 6080, 6084, 6088, 6092, 6096, 6100, 6104, 6108, 6112, 6116, 6120, 6124, 6128, 6132, 6136, 6140, 6144, 6148],
       "cores": 0.62,
       "ram_mb": 1640
      },
@@ -2125,6 +2206,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 3,
+      "pids": [6152, 6156, 6160],
       "cores": 0.44,
       "ram_mb": 2210
      },
@@ -2135,6 +2217,7 @@
       "priority": "Normal",
       "cat": "jobs",
       "count": 16,
+      "pids": [6164, 6168, 6172, 6176, 6180, 6184, 6188, 6192, 6196, 6200, 6204, 6208, 6212, 6216, 6220, 6224],
       "cores": 0.31,
       "ram_mb": 2010
      },
@@ -2145,6 +2228,7 @@
       "priority": "Normal",
       "cat": "security",
       "count": 1,
+      "pids": [6228],
       "cores": 0.26,
       "ram_mb": 797
      },
@@ -2155,6 +2239,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 6,
+      "pids": [6232, 6236, 6240, 6244, 6248, 6252],
       "cores": 0.16,
       "ram_mb": 525
      },
@@ -2165,6 +2250,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 4,
+      "pids": [6256, 6260, 6264, 6268],
       "cores": 0.11,
       "ram_mb": 310
      },
@@ -2175,6 +2261,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [6272],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -2185,6 +2272,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [6276],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -2195,6 +2283,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [6280],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -2205,6 +2294,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [6284],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -2215,6 +2305,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [6288],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -2225,6 +2316,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [6292],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -2235,6 +2327,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [6296],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -2245,6 +2338,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [6300],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -2255,6 +2349,7 @@
       "priority": "Normal",
       "cat": "apps",
       "count": 1,
+      "pids": [6304],
       "cores": 0.004,
       "ram_mb": 30
      },
@@ -2265,6 +2360,7 @@
       "priority": "Normal",
       "cat": "system",
       "count": 80,
+      "pids": [6308, 6312, 6316, 6320, 6324, 6328, 6332, 6336, 6340, 6344, 6348, 6352, 6356, 6360, 6364, 6368, 6372, 6376, 6380, 6384, 6388, 6392, 6396, 6400, 6404, 6408, 6412, 6416, 6420, 6424, 6428, 6432, 6436, 6440, 6444, 6448, 6452, 6456, 6460, 6464, 6468, 6472, 6476, 6480, 6484, 6488, 6492, 6496, 6500, 6504, 6508, 6512, 6516, 6520, 6524, 6528, 6532, 6536, 6540, 6544, 6548, 6552, 6556, 6560, 6564, 6568, 6572, 6576, 6580, 6584, 6588, 6592, 6596, 6600, 6604, 6608, 6612, 6616, 6620, 6624],
       "cores": 0.003,
       "ram_mb": 600
      }

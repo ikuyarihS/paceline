@@ -399,29 +399,17 @@ pub fn plan(a: &App, exe: &str, ring: usize) -> Result<Plan, String> {
     }
     // what no rule ends: a pause, and the low priority of a background job (src/engine.rs `never_jobs`, `keeps`)
     if around::ring_now(a, exe) == PAUSED {
-        return Err(format!("{name} is paused now, and a rule does not end a pause. It runs again by itself once there is room."));
+        return Err(no_pause(exe));
     }
-    if ring == NORMAL && super::overview::open_now(a).iter().any(|r| &*r.feature == paceline::jobs::LOW && r.exe.eq_ignore_ascii_case(exe)) {
+    // (a rule for it would even take it out of the lowest priority)
+    if super::overview::open_now(a).iter().any(|r| &*r.feature == paceline::jobs::LOW && r.exe.eq_ignore_ascii_case(exe)) {
         return Err(format!("{name} is one of your background jobs: they run at low priority, and a rule here does not change that."));
     }
     let own = rule_of(a, exe);
     let old = own.map(|r| s(&r["priority"]).to_string()).unwrap_or_default();
     let back_to = if old.is_empty() { "none" } else { &old };
-    // Undo gives the rule its old note too, with the day in it
-    let as_noted = |mut w: Vec<String>| {
-        w.extend(own.map(|r| s(&r["note"])).filter(|n| !n.is_empty()).into_iter().flat_map(|n| ["--note".to_string(), n.to_string()]));
-        w
-    };
-    let row = |r: Option<&Value>, prio: Option<&str>, never: bool| {
-        let mut r = r.cloned().unwrap_or_else(|| serde_json::json!({"name": exe, "from": "app", "added": null, "last_applied": null, "running": true, "cpu_set": null}));
-        r["priority"] = prio.map_or(Value::Null, |p| p.into());
-        r["never_slowed"] = never.into();
-        r["kind"] = "custom".into();
-        // (paceline.exe writes a new one, and the list that follows has it)
-        r.as_object_mut().map(|o| o.remove("note"));
-        r["gets"] = serde_json::json!(prio.map(|p| format!("{} priority", cap(&p.replace('_', " ")))).into_iter().chain(never.then(|| "never slowed".to_string())).collect::<Vec<_>>());
-        r
-    };
+    let as_noted = |w: Vec<String>| with_note(own, w);
+    let row = |r: Option<&Value>, prio: Option<&str>, never: bool| as_rule(exe, r, prio, never);
     if ring != NORMAL {
         if let Some(w) = spared(a, exe, &name) {
             return Err(w);
@@ -461,17 +449,76 @@ pub fn plan(a: &App, exe: &str, ring: usize) -> Result<Plan, String> {
     if around::ring_now(a, exe) == NORMAL {
         return Err(format!("{name} runs normally already."));
     }
+    spare(exe, &name, own)
+}
+/// Undo gives the rule its old note too, with the day in it.
+fn with_note(own: Option<&Value>, mut w: Vec<String>) -> Vec<String> {
+    w.extend(own.map(|r| s(&r["note"])).filter(|n| !n.is_empty()).into_iter().flat_map(|n| ["--note".to_string(), n.to_string()]));
+    w
+}
+/// The rule as it will be: `r` with this priority, slowed never or not.
+fn as_rule(exe: &str, r: Option<&Value>, prio: Option<&str>, never: bool) -> Value {
+    let mut r = r.cloned().unwrap_or_else(|| serde_json::json!({"name": exe, "from": "app", "added": null, "last_applied": null, "running": true, "cpu_set": null}));
+    r["priority"] = prio.map_or(Value::Null, |p| p.into());
+    r["never_slowed"] = never.into();
+    r["kind"] = "custom".into();
+    // (paceline.exe writes a new one, and the list that follows has it)
+    r.as_object_mut().map(|o| o.remove("note"));
+    let rest: Vec<String> = names(&r["gets"]).into_iter().filter(|g| g.contains("disk priority") || !g.ends_with(" priority") && g != "never slowed" && g != "no rule changes it").collect();
+    r["gets"] = serde_json::json!(prio.map(|p| format!("{} priority", cap(&p.replace('_', " ")))).into_iter().chain(rest).chain(never.then(|| "never slowed".to_string())).collect::<Vec<_>>());
+    r
+}
+/// Paceline does nothing to it by itself any more.
+fn spare(exe: &str, name: &str, own: Option<&Value>) -> Result<Plan, String> {
+    let v = |w: &[&str]| w.iter().map(|x| x.to_string()).collect::<Vec<String>>();
     if own.is_some_and(|r| r["kind"] == "never" || yes(&r["never_slowed"])) {
         return Err(format!("{name} has a rule for that already. Paceline lets it go in a moment."));
     }
-    let (cmds, undo, now) = if own.is_some() {
-        (vec![v(&["rules", "edit", exe, "--never-slowed", "yes"])], vec![as_noted(v(&["rules", "edit", exe, "--never-slowed", "no"]))], row(own, Some(old.as_str()).filter(|p| !p.is_empty()), true))
+    let (cmds, undo, now) = if let Some(r) = own {
+        (vec![v(&["rules", "edit", exe, "--never-slowed", "yes"])], vec![with_note(own, v(&["rules", "edit", exe, "--never-slowed", "no"]))], as_rule(exe, own, Some(s(&r["priority"])).filter(|p| !p.is_empty()), true))
     } else {
-        let mut r = row(None, None, true);
+        let mut r = as_rule(exe, None, None, true);
         r["kind"] = "never".into();
         (vec![v(&["rules", "never", exe])], vec![v(&["rules", "remove", exe])], r)
     };
     Ok(Plan { will: format!("{name} will never be slowed by Paceline from now on."), done: format!("{name} is never slowed from now on"), cmds, undo, now: Some(now) })
+}
+/// "Never slow" of a last action: a new rule, or why there is none to offer. Only for what Paceline does by itself and such a rule
+/// ends as a whole. (With a rule of yours for it, for its name or a pattern, the new one would change what yours does.)
+pub fn never_slow(a: &App, exe: &str) -> Result<Plan, String> {
+    if let Some(r) = acts_on(a, exe).filter(|r| rests(a).is_none() && r["kind"] != "never" && !yes(&r["never_slowed"])) {
+        return Err(format!("Your rule for {} counts here. Your rules can change it.", s(&r["name"])));
+    }
+    let p = plan(a, exe, super::super::orbit::NORMAL)?;
+    if acts_on(a, exe).is_some() {
+        return spare(exe, &super::super::orbit::short_name(exe), acts_on(a, exe));
+    }
+    if super::overview::open_now(a).iter().any(|r| r.exe.eq_ignore_ascii_case(exe) && !matches!(&*r.feature, "calm" | "restraint")) {
+        return Err("Paceline did more than slow it, and takes all of it back by itself.".into());
+    }
+    Ok(p)
+}
+/// Who takes back a change that is in place and that "Never slow" does not end.
+pub fn stays(a: &App, exe: &str, kind: super::super::blocks::Kind, feature: &str) -> String {
+    if let Some((why, _)) = rests(a) {
+        return why.into();
+    }
+    match feature {
+        _ if kind == super::super::blocks::Kind::Paused => no_pause(exe),
+        "rules" => "Your rule does this. Your rules can change it.".into(),
+        "recording" => "It goes first while a recording runs. Paceline takes this back when the recording ends.".into(),
+        "calm" | "restraint" => "It is in place now. Paceline takes it back by itself once there is room.".into(),
+        _ => "Paceline does this for the game you play, and takes it back when the game closes.".into(),
+    }
+}
+fn no_pause(exe: &str) -> String {
+    format!("{} is paused now, and a rule does not end a pause. It runs again by itself once there is room.", super::super::orbit::short_name(exe))
+}
+/// A rule of yours gives it a low disk priority: which one.
+pub fn low_disk(a: &App, exe: &str) -> Option<String> {
+    let r = acts_on(a, exe).filter(|r| r["kind"] != "never")?;
+    let what = names(&r["gets"]).into_iter().find(|g| g.contains("low disk priority"))?;
+    Some(format!("Your rule for {} sets a {what}.", s(&r["name"])))
 }
 /// All of them, one after the other. One that fails takes back what went before it, so no half of a change stays.
 fn run_all(run: fn(&[&str]) -> rules::Reply, cmds: &[Vec<String>], undo: &[Vec<String>]) -> Result<(), String> {
@@ -507,6 +554,9 @@ pub fn move_to(a: &mut App, exe: &str, ring: usize) {
         Ok(p) => p,
         Err(w) => return say(a, w),
     };
+    carry_out(a, exe, p);
+}
+pub fn carry_out(a: &mut App, exe: &str, p: Plan) {
     if a.busy("rules") {
         return say(a, "The change before this one is still being saved.");
     }
@@ -518,7 +568,7 @@ pub fn move_to(a: &mut App, exe: &str, ring: usize) {
             put_rule(a, &exe, p.now.clone());
             a.l.sel.clear();
             a.l.said = None;
-            a.l.back = Some(Back { exe, title: p.done, sub: if p.now.is_some() { "It is in Your rules now." } else { "Its rule is gone from Your rules." }.into(), cmds: p.undo, was, now: p.now });
+            a.l.back = Some(Back { exe, title: p.done, sub: if p.now.as_ref().is_some_and(|r| yes(&r["never_slowed"])) { "It is in Your rules now. You can take it back there." } else if p.now.is_some() { "It is in Your rules now." } else { "Its rule is gone from Your rules." }.into(), cmds: p.undo, was, now: p.now });
             data::lists_now();
         }
         Err(e) => say(a, format!("Not saved: {e}")),
@@ -528,7 +578,8 @@ pub fn move_to(a: &mut App, exe: &str, ring: usize) {
 pub fn take_back(a: &mut App) {
     let Some(b) = a.l.back.take() else { return };
     let name = super::super::orbit::short_name(&b.exe);
-    let same = |x: Option<&Value>, y: Option<&Value>| x.map(|r| (s(&r["priority"]), yes(&r["never_slowed"]))) == y.map(|r| (s(&r["priority"]), yes(&r["never_slowed"])));
+    let set = |r: Option<&Value>| r.map(|r| (s(&r["priority"]).to_string(), s(&r["cpu_set"]).to_string(), yes(&r["never_slowed"])));
+    let same = |x: Option<&Value>, y: Option<&Value>| set(x) == set(y);
     if !same(rule_of(a, &b.exe), b.now.as_ref()) {
         return say(a, format!("The rule for {name} was changed since, so it stays. Your rules shows it."));
     }

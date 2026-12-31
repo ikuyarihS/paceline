@@ -24,8 +24,9 @@ pub struct Group {
     pub locked: usize,
     pub cores: f64,
     pub ram_mb: f64,
-    /// its processes now (never saved)
+    /// its processes now, and the cores each of them uses (never saved; a fixture can name them, all alike)
     pub pids: Vec<u32>,
+    pub each: Vec<f32>,
 }
 /// Windows' answer about a program with more rights (`why_words`).
 const MORE_RIGHTS: &str = "the program runs as administrator or as another user";
@@ -55,7 +56,7 @@ impl Usage {
             "groups": self.groups.iter().map(|g| json!({"name": g.name, "path": g.path, "path_why": g.path_why, "priority": g.priority, "cat": g.cat, "count": g.count, "locked": g.locked, "cores": r(g.cores, 1000.0), "ram_mb": r(g.ram_mb, 10.0)})).collect::<Vec<_>>()})
     }
     pub fn from_json(o: &Value) -> Usage {
-        let groups = super::fmt::list(&o["groups"]).iter().map(|g| Group { name: s(&g["name"]).into(), path: g["path"].as_str().map(String::from), path_why: s(&g["path_why"]).into(), priority: s(&g["priority"]).into(), cat: super::fmt::or(&g["cat"], "apps").into(), count: f(&g["count"]) as usize, locked: f(&g["locked"]) as usize, cores: f(&g["cores"]), ram_mb: f(&g["ram_mb"]), pids: vec![] }).collect();
+        let groups = super::fmt::list(&o["groups"]).iter().map(|g| Group { name: s(&g["name"]).into(), path: g["path"].as_str().map(String::from), path_why: s(&g["path_why"]).into(), priority: s(&g["priority"]).into(), cat: super::fmt::or(&g["cat"], "apps").into(), count: f(&g["count"]) as usize, locked: f(&g["locked"]) as usize, cores: f(&g["cores"]), ram_mb: f(&g["ram_mb"]), pids: super::fmt::list(&g["pids"]).iter().map(|p| f(p) as u32).collect(), each: super::fmt::list(&g["pids"]).iter().map(|_| (f(&g["cores"]) / f(&g["count"]).max(1.0)) as f32).collect() }).collect();
         Usage { ts: f(&o["ts"]), secs: f(&o["secs"]), total_pct: f(&o["total_pct"]), cores: f(&o["cores"]) as usize, core_pct: super::fmt::list(&o["core_pct"]).iter().map(f).collect(), core_of: super::fmt::list(&o["core_of"]).iter().map(|v| f(v) as u8).collect(), groups, other_cores: f(&o["other_cores"]) }
     }
 }
@@ -389,7 +390,7 @@ impl Sampler {
                     pr.push(w);
                 }
             }
-            groups.push(Group { cat: category(&name, path.as_deref()).into(), path_why, priority: if pr.len() == 1 { pr[0].into() } else { format!("Mixed: {}", pr.join(", ")) }, count: v.len(), locked: v.iter().filter(|x| self.locked(x.0, &name)).count(), cores: v.iter().map(|x| x.1).sum::<f64>() * scale, ram_mb: v.iter().map(|x| b.procs[&x.0].ram_mb).sum(), pids: v.iter().map(|x| x.0 .0).collect(), name, path });
+            groups.push(Group { cat: category(&name, path.as_deref()).into(), path_why, priority: if pr.len() == 1 { pr[0].into() } else { format!("Mixed: {}", pr.join(", ")) }, count: v.len(), locked: v.iter().filter(|x| self.locked(x.0, &name)).count(), cores: v.iter().map(|x| x.1).sum::<f64>() * scale, ram_mb: v.iter().map(|x| b.procs[&x.0].ram_mb).sum(), pids: v.iter().map(|x| x.0 .0).collect(), each: v.iter().map(|x| (x.1 * scale) as f32).collect(), name, path });
         }
         groups.sort_by(|x, y| y.cores.total_cmp(&x.cores).then(y.ram_mb.total_cmp(&x.ram_mb)));
         self.prev = Some(b);

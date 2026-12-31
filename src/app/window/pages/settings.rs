@@ -27,7 +27,20 @@ pub fn page(a: &App) -> Node {
         crate::hub::tell(crate::hub::WM_EXIT);
     }).top(SP3));
     v.push(text("Exit undoes every change Paceline made, stops its engine and closes this app. Closing the window keeps Paceline running in the tray.", SM, C::T2).top(SP2));
-    colg(SP4, vec![card("Settings", v), limits_card(), updates_card(a)])
+    colg(SP4, vec![card("Settings", v), ring_card(a), limits_card(), updates_card(a)])
+}
+
+/// What stands around the orbit on the Overview. A press acts and is saved at once.
+fn ring_card(a: &App) -> Node {
+    let one = |x: &(ring::Ring, &str, &str, &str)| {
+        let r = x.0;
+        ctl(Look::Pill, &format!("ring-{}", x.1), x.2, move |a| a.set_ring(r)).on(a.l.ring == r).name(format!("Around the orbit: {}. {}", x.2, x.3))
+    };
+    card("Around the orbit", vec![
+        text("What the Overview shows around your programs. Only the one you choose is read and drawn.", SM, C::T2).m(0.0, -SP2, 0.0, SP3),
+        wrap(SP2, SP2, ring::ALL.iter().map(one).collect()),
+        text(a.l.ring.says(), SM, C::T1).live().top(SP3),
+    ])
 }
 
 /// Where a number changes its colour: two limits each for load, temperatures and memory. A press acts and is saved at once.

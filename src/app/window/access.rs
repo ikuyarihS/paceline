@@ -7,7 +7,8 @@ use accesskit_windows::Adapter;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
 const ROOT: NodeId = NodeId(1);
-pub struct Access(Adapter);
+/// The adapter, and whether something listens.
+pub struct Access(Adapter, bool);
 /// The answer to WM_GETOBJECT; working it out can call the window again, so it is done when nothing is held.
 pub struct Answer(Box<dyn FnOnce() -> LRESULT>);
 impl Answer {
@@ -134,12 +135,18 @@ pub fn tree(a: &App) -> TreeUpdate {
 
 impl Access {
     pub fn new(h: isize) -> Access {
-        Access(Adapter::new(HWND(h as _), false, Hands))
+        Access(Adapter::new(HWND(h as _), false, Hands), false)
     }
     pub fn update(&mut self, a: &App) {
-        if let Some(e) = self.0.update_if_active(|| tree(a)) {
+        let e = self.0.update_if_active(|| tree(a));
+        self.1 = e.is_some();
+        if let Some(e) = e {
             e.raise();
         }
+    }
+    /// Somebody listens: what moves is told to them again and again.
+    pub fn listens(&self) -> bool {
+        self.1
     }
     pub fn window_focus(&mut self, on: bool) {
         if let Some(e) = self.0.update_window_focus_state(on) {

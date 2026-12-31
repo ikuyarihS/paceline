@@ -30,8 +30,11 @@ pub const TWO_COL_MIN: f32 = 760.0;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[rustfmt::skip]
 pub enum C { Bg, S1, S2, S3, Line, Ctrl, T1, T2, T3, Acc, OnAcc, Watch, Warn, Bad, Pc, Calm, Cool, Gpu, Gpu2, CatSystem, CatSecurity, CatJobs, CatGames,
-    /// the orbit: a program, a slowed one, the middle while the PC is full, and while Paceline helps; a mixed colour
-    Disc, DiscAcc, HeartWarn, HeartAcc, Rgb(u32) }
+    /// a core the pressed program may run on, and quiet areas; the middle while the PC is full, and while Paceline helps; a mixed colour
+    Disc, DiscAcc, HeartWarn, HeartAcc,
+    /// the state of a program, on the orbit and in the tile "Programs": normal, slowed or held back, and what is written on
+    /// them; paused, what is written on it, and the thin line around it
+    Run, Slow, OnRun, Held, OnHeld, Edge, Rgb(u32) }
 impl C {
     #[rustfmt::skip]
     pub fn rgb(self, dark: bool) -> u32 {
@@ -43,7 +46,8 @@ impl C {
             // calm as words, and the lines of the graphics card and of a second one
             C::Cool => (0x3c5468, 0xd3dee8), C::Gpu => (0xa33a93, 0xe39bd6), C::Gpu2 => (0x6a45c2, 0xb397ff),
             C::CatSystem => (0x5886cd, 0x4287c6), C::CatSecurity => (0xb3781b, 0xd29559), C::CatJobs => (0x6e3015, 0xb05424), C::CatGames => (0x572b83, 0xbebde8),
-            C::Disc => (0xd3dbe2, 0x39434c), C::DiscAcc => (0xb9d8f1, 0x1b3f5b), C::HeartWarn => (0xf7dfb0, 0x4a3312), C::HeartAcc => (0xcfe5f7, 0x1b3447), C::Rgb(v) => (v, v),
+            C::Disc => (0xd3dbe2, 0x39434c), C::DiscAcc => (0xb9d8f1, 0x1b3f5b), C::HeartWarn => (0xf7dfb0, 0x4a3312), C::HeartAcc => (0xcfe5f7, 0x1b3447),
+            C::Run => (0x5490c4, 0x3c78ac), C::Slow => (0x76828b, 0x5e6973), C::OnRun => (0x13181c, 0xffffff), C::Held => (0x39434c, 0x1d2226), C::OnHeld => (0xffffff, 0xffffff), C::Edge => (0x5f6a74, 0x7f8c97), C::Rgb(v) => (v, v),
         };
         if dark { d } else { l }
     }
@@ -300,6 +304,11 @@ impl<'a> Canvas<'a> {
         let i = R::new(r.x + w / 2.0, r.y + w / 2.0, r.w - w, r.h - w);
         unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: i.f(), radiusX: rad, radiusY: rad }, self.b(c, 1.0), w, None) };
     }
+    /// The same, see-through by `a`.
+    pub fn frame_a(&self, r: R, rad: f32, c: C, w: f32, a: f32) {
+        let i = R::new(r.x + w / 2.0, r.y + w / 2.0, (r.w - w).max(0.0), (r.h - w).max(0.0));
+        unsafe { self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: i.f(), radiusX: rad, radiusY: rad }, self.b(c, a), w, None) };
+    }
     fn dash(&self, d: &[f32]) -> Option<ID2D1StrokeStyle> {
         let p = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_FLAT, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: if d.is_empty() { D2D1_DASH_STYLE_SOLID } else { D2D1_DASH_STYLE_CUSTOM }, dashOffset: 0.0 };
         unsafe { self.g.d2.CreateStrokeStyle(&p, if d.is_empty() { None } else { Some(d) }).ok() }
@@ -369,7 +378,10 @@ impl<'a> Canvas<'a> {
         self.g.lay(&[Run { text: s.into(), strong: false, role: None }], &f, f32::INFINITY)
     }
     pub fn layout(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: C) {
-        unsafe { self.rt.DrawTextLayout(D2D_POINT_2F { x, y }, l, self.b(c, 1.0), D2D1_DRAW_TEXT_OPTIONS_NONE) };
+        self.layout_a(l, x, y, c, 1.0);
+    }
+    pub fn layout_a(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: C, a: f32) {
+        unsafe { self.rt.DrawTextLayout(D2D_POINT_2F { x, y }, l, self.b(c, a), D2D1_DRAW_TEXT_OPTIONS_NONE) };
     }
 }
 /// The width and height of one line of text (for charts that plan before they draw).
@@ -989,7 +1001,7 @@ impl Node {
             }
             _ => {}
         }
-        if shows && self.tag != "orb" {
+        if shows && self.tag != "orb" && self.tag != "key" {
             out.push((self.r, if matches!(self.k, K::Draw { .. }) && self.same == 0 { None } else { Some(h.finish()) }));
         }
         self.kids.iter().for_each(|k| k.looks(out));
@@ -1000,7 +1012,7 @@ impl Node {
     }
     pub fn paint(&self, c: &Canvas, view: R, now: &Now) {
         // (what moves is laid over the page: src/app/window/orbit.rs)
-        if self.tag == "orb" || !self.r.meets(&view.grown(6.0)) && self.r.h > 0.0 {
+        if self.tag == "orb" || self.tag == "key" || !self.r.meets(&view.grown(6.0)) && self.r.h > 0.0 {
             return;
         }
         let r = self.r;

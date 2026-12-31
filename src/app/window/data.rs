@@ -39,6 +39,8 @@ pub struct Data {
     /// each logical processor's load in percent, read every look; empty = the slower reading in `procs`
     pub cores: Vec<f32>,
     pub procs: Arc<procs::Usage>,
+    /// how much of the time the busiest disk works, in percent; None: not read, or Windows does not say
+    pub disk: Option<f64>,
     pub rules: Option<Value>,
     pub games: Option<Value>,
     pub memory: Option<Value>,
@@ -50,7 +52,7 @@ pub struct Data {
 }
 impl Default for Data {
     fn default() -> Data {
-        Data { reply: Value::Null, up: false, ever: false, last_ok: None, tried: false, other: None, engine_runs: false, on: true, boot: None, bus: None, upd: updates::Info::from(&Value::Null, &Value::Null, "", 0.0), ov: Default::default(), load: Default::default(), hour: Default::default(), day: Default::default(), full: Default::default(), cores: vec![], procs: Default::default(), rules: None, games: None, memory: None, dismissed: vec![], dir: data_dir(), now: None }
+        Data { reply: Value::Null, up: false, ever: false, last_ok: None, tried: false, other: None, engine_runs: false, on: true, boot: None, bus: None, upd: updates::Info::from(&Value::Null, &Value::Null, "", 0.0), ov: Default::default(), load: Default::default(), hour: Default::default(), day: Default::default(), full: Default::default(), cores: vec![], procs: Default::default(), disk: None, rules: None, games: None, memory: None, dismissed: vec![], dir: data_dir(), now: None }
     }
 }
 impl Data {
@@ -153,6 +155,7 @@ fn reader(rx: Receiver<()>) {
     // the processes, every 8 s: rows that change places all the time cannot be read
     let mut seen: (Option<Instant>, Arc<procs::Usage>) = Default::default();
     let mut cores = Vec::new();
+    let mut disk = Disk::default();
     loop {
         let t = Instant::now();
         while rx.try_recv().is_ok() {}
@@ -187,6 +190,7 @@ fn reader(rx: Receiver<()>) {
         let l = (over && LOAD.load(SeqCst)).then(|| Arc::new(load(&mut store, &data_dir(), RANGE.load(SeqCst), now, &reply)));
         let day = over.then(|| (Arc::new(store.range(&data_dir(), now - 3600.0, now, 20, &reply["status"]["steps"])), store.hours(&data_dir(), now), store.episodes(&data_dir(), now)));
         let core = if over || page == super::DETAILS { procs::cores_now(&mut cores) } else { vec![] };
+        let busy = if over && super::ring::shown().needs_disk() { disk.read() } else { disk.rest() };
         let (o, p) = (ov.2.clone(), (over || page == super::DETAILS).then(|| {
             if seen.0.is_none_or(|t| t.elapsed().as_secs() >= 8) {
                 seen = (Some(Instant::now()), Arc::new(procs.look()));
@@ -205,6 +209,7 @@ fn reader(rx: Receiver<()>) {
             if !core.is_empty() {
                 a.d.cores = core;
             }
+            a.d.disk = busy;
             if let Some(p) = p {
                 a.d.procs = p;
             }
@@ -222,6 +227,29 @@ fn reader(rx: Receiver<()>) {
             }
         }
     }
+}
+/// How busy the disks are: Windows' own counter of the time each of them has nothing to do.
+#[derive(Default)]
+struct Disk(Option<(paceline::collectors::live::Gpu, Instant)>);
+impl Disk {
+    /// The busiest disk since the last look. None at the first one, and after a pause: that would be another time's average.
+    fn read(&mut self) -> Option<f64> {
+        let Some((c, at)) = &mut self.0 else {
+            self.0 = Some((paceline::collectors::live::Gpu::with_path("\\PhysicalDisk(*)\\% Idle Time"), Instant::now()));
+            return None;
+        };
+        let l = c.sample();
+        let gap = std::mem::replace(at, Instant::now()).elapsed();
+        if gap > REFRESH * 5 { None } else { busiest(&l) }
+    }
+    fn rest(&mut self) -> Option<f64> {
+        self.0 = None;
+        None
+    }
+}
+/// (each disk and the part of the time it was idle, "_Total" among them) -> how busy the busiest one was.
+fn busiest(l: &[(String, f64)]) -> Option<f64> {
+    l.iter().filter(|x| x.0 != "_Total" && x.1.is_finite()).map(|x| 100.0 - x.1.clamp(0.0, 100.0)).reduce(f64::max)
 }
 fn put(a: &mut super::App, reply: Option<Value>, last_ok: Option<Instant>, other: Option<String>, runs: bool, on: bool) {
     let d = &mut a.d;
@@ -250,5 +278,23 @@ fn lists() {
             });
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The number is the busiest disk's, measured between two looks; without a counter there is none.
+    #[test]
+    fn the_disk_is_measured_or_has_no_number() {
+        let of = |v: &[(&str, f64)]| busiest(&v.iter().map(|x| (x.0.to_string(), x.1)).collect::<Vec<_>>());
+        assert_eq!(of(&[("0 C:", 97.0), ("1 D:", 12.0), ("_Total", 54.0)]), Some(88.0));
+        // (Windows gives a little over 100 at times)
+        assert_eq!((of(&[("0 C:", 104.0)]), of(&[("_Total", 3.0)]), of(&[])), (Some(0.0), None, None));
+        let mut d = Disk::default();
+        assert!(d.read().is_none(), "one look says nothing yet");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(d.read().is_none_or(|v| (0.0..=100.0).contains(&v)));
+        assert!(d.rest().is_none() && d.0.is_none(), "nothing is read while no gauge shows it");
     }
 }

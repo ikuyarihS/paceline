@@ -1,8 +1,10 @@
 //! The Overview: the orbit (src/app/window/orbit.rs) with what it says beside it, and eight tiles. A tile opens what the page
 //! listed before (overview.rs, busy.rs, care.rs, rules.rs) in its place; Back returns. Pressing a program shows what can be
-//! done with it, pulling it to another ring sets its rule (rules.rs `plan`), pressing an hour shows what is on record of it.
-use super::super::history::{helps, hour_span, past, Past};
-use super::super::orbit::{self, glyph_of, short_name, Glyph, Hour, Model, Mood, Prog, Scene, NORMAL, PAUSED, SLOWED};
+//! done with it, and pulling it to another ring sets its rule (rules.rs `plan`). The last 24 hours are behind the tile "Last hour".
+use super::super::blocks::{self, Kind};
+use super::super::history::helps;
+use super::super::ring::{Act, Dial, Outer, Ring};
+use super::super::orbit::{self, glyph_of, short_name, Glyph, Hour, Model, Mood, Prog, NORMAL, PAUSED, SLOWED};
 use super::super::procs::Group;
 use super::*;
 use crate::base::{f, s};
@@ -30,6 +32,12 @@ pub const SHEETS: [(&str, &str); 8] = [
 /// The orbit and the column beside it stand under each other below this width.
 const BESIDE: f32 = 860.0;
 const SIDE: f32 = 336.0;
+/// The picture of the wide tile, in heights of the others' pictures. Below this width of the window all tiles stand under each
+/// other.
+const WIDE: f32 = 2.7;
+const ONE_COL: f32 = 480.0;
+/// The height of the control under the orbit.
+const PICK: f32 = 38.0;
 
 pub fn page(a: &App, used: f32) -> Node {
     match a.l.sheet {
@@ -92,11 +100,12 @@ fn sheet(a: &App, i: usize) -> Node {
 
 // ---------- what the readings say ----------
 
-/// The programs Paceline (or a rule of yours) slowed or paused: how many processes of each.
+/// The programs Paceline (or a rule of yours) slowed or paused: how many processes of each. (What counts is `kind_of`'s to say,
+/// here and in the tile "Programs": one program never has two states on the page.)
 fn held(a: &App) -> BTreeMap<String, (usize, usize)> {
     let mut m: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for r in overview::open_now(a) {
-        let (slow, still) = if *r.action == "suspend" { (0, 1) } else if r.action.get("restrain").is_some() || matches!(s(&r.action["priority"]), "idle" | "below_normal") { (1, 0) } else { continue };
+        let (slow, still) = match kind_of(&r.feature, &r.action) { Some(Kind::Paused) => (0, 1), Some(Kind::Slowed) => (1, 0), _ => continue };
         let e = m.entry(r.who.to_string()).or_default();
         *e = (e.0 + slow * r.n as usize, e.1 + still * r.n as usize);
     }
@@ -149,9 +158,7 @@ fn help_now(st: &Value) -> u64 {
 }
 fn mood(a: &App) -> Mood {
     let st = status(a);
-    if a.l.hour.is_some() {
-        Mood::Past
-    } else if !a.d.on {
+    if !a.d.on {
         Mood::Off
     } else if !st["modes"].is_object() {
         Mood::Down
@@ -171,14 +178,59 @@ fn load_now(a: &App) -> Option<f64> {
     num(&status(a)["cpu_total"]).or((a.d.procs.cores > 0).then_some(a.d.procs.total_pct))
 }
 
+/// What stands around the orbit: only what was chosen is worked out.
+fn outer(a: &App) -> Outer {
+    let st = status(a);
+    let (busy, full) = (charts::LOAD.get().1, charts::RAM.get().1);
+    let disk = a.d.disk;
+    match a.l.ring {
+        Ring::Nothing => Outer { ring: Ring::Nothing, ..Default::default() },
+        Ring::Gauges => Outer { ring: Ring::Gauges, dials: vec![Dial::percent("Graphics", num(&st["gpu"]), busy), Dial::heat("Graphics heat", num(&st["temp_gpu"])), Dial::heat("CPU heat", num(&st["temp_cpu"])), Dial::percent("Disk", disk, busy)], ..Default::default() },
+        Ring::Fullest => {
+            let l = [("CPU", load_now(a), busy), ("Memory", num(&st["ram"]["pct"]), full), ("Graphics", num(&st["gpu"]), busy), ("Disk", disk, busy)];
+            // the one that is on show stays until another one is clearly fuller: two alike ones do not take turns
+            let was = a.scene.borrow().fullest();
+            let most = l.iter().filter_map(|x| Some((x.1? + if was.as_deref().is_some_and(|w| w.starts_with(x.0)) { 5.0 } else { 0.0 }, x))).max_by(|x, y| x.0.total_cmp(&y.0));
+            let mut d = most.map_or(Dial::percent("Nothing is read now", None, 0), |(_, x)| Dial::percent(x.0, x.1, x.2));
+            if d.value.is_some() {
+                // (a disk is never full of work in these words: they would say that it has no room left)
+                d.name += if d.name == "Disk" { " is busiest" } else if d.value >= Some(0.9) { " is full" } else { " is fullest" };
+            }
+            Outer { ring: Ring::Fullest, dials: vec![d], ..Default::default() }
+        }
+        Ring::Actions => Outer { ring: Ring::Actions, acts: acts(a), ..Default::default() },
+    }
+}
+/// The last things Paceline did to programs, the newest first: what it did to many processes at once is one of them.
+fn acts(a: &App) -> Vec<Act> {
+    let now = a.time();
+    let mut rows: Vec<_> = a.d.ov.rows.iter().filter(|r| r.pid != 0 && matches!(&*r.kind, "live" | "undo") && kind_of(&r.feature, &r.action).is_some()).collect();
+    rows.sort_by(|x, y| y.ts.total_cmp(&x.ts).then(y.id.cmp(&x.id)));
+    let mut v: Vec<Act> = Vec::new();
+    for r in rows {
+        let back = &*r.kind == "undo";
+        let kind = if back { Kind::Left } else { kind_of(&r.feature, &r.action).unwrap_or_default() };
+        let what = kind.word();
+        // (the same thing done to its other processes within a minute)
+        if v.iter().any(|x| x.exe == *r.who && x.what == what && (x.ts - r.ts).abs() < 60.0) {
+            continue;
+        }
+        if v.len() == super::super::ring::ACTS {
+            break;
+        }
+        let gone = (now - r.ts).max(0.0);
+        let when = if gone < 60.0 { "now".into() } else if gone < 3600.0 { format!("{:.0} min", (gone / 60.0).floor()) } else { format!("{:.0} h", (gone / 3600.0).floor()) };
+        let why = if back { format!("Its change was taken back: {}", plain_why(&r.feature, &r.reason)) } else { format!("{}: {}", cap(&did(&r.action)), plain_why(&r.feature, &r.reason)) };
+        v.push(Act { exe: r.who.to_string(), ts: r.ts, name: short_name(&r.exe), what: what.into(), when, kind, why });
+    }
+    v
+}
+
 /// What the orbit shows, for an orbit in the box `r`.
 pub fn model(a: &App, r: R) -> Model {
-    let (st, now, p) = (status(a), a.time(), &a.d.procs);
+    let (st, p) = (status(a), &a.d.procs);
     let mood = mood(a);
-    let mut m = Model { mood, hours: a.d.day, now_h: local(now).h as usize % 24, hour: a.l.hour, chosen: a.l.sel.clone(), ..Default::default() };
-    if let Some(h) = a.l.hour {
-        return past_model(a, m, h, orbit::room(r));
-    }
+    let mut m = Model { mood, chosen: a.l.sel.clone(), ..Default::default() };
     let games = busy::game_names(a);
     let who = front(st);
     (m.who, m.glyph) = match mood {
@@ -187,6 +239,7 @@ pub fn model(a: &App, r: R) -> Model {
         _ if who.is_empty() => ("Desktop".into(), Glyph::Window),
         _ => (short_name(who), glyph_of(who, if s(&st["game"]).is_empty() { busy::kind_of_name(a, who) } else { "games" })),
     };
+    m.outer = outer(a);
     m.late = num(&st["choke"]["late_ms"]);
     (m.big, m.under) = match m.late {
         Some(v) => (ms(v), "to answer".into()),
@@ -231,40 +284,6 @@ pub fn model(a: &App, r: R) -> Model {
     }
     m
 }
-/// An hour that is over, from its record alone.
-fn past_model(a: &App, mut m: Model, h: usize, room: usize) -> Model {
-    m.who = format!("{h}:00 to {}:00", (h + 1) % 24);
-    m.glyph = Glyph::Clock;
-    let Some(p) = a.l.past.as_ref().filter(|p| p.hour == h) else {
-        (m.big, m.under) = ("...".into(), "reading".into());
-        return m;
-    };
-    m.late = p.late;
-    (m.big, m.under) = match p.late {
-        Some(v) => (ms(v), "to answer then".into()),
-        None if p.n == 0 => ("-".into(), "no record".into()),
-        None => ("-".into(), "not measured then".into()),
-    };
-    let slowed = |e: &str| p.calmed.iter().any(|c| c.eq_ignore_ascii_case(e));
-    let mut l: Vec<(String, f64)> = p.top.clone();
-    l.extend(p.calmed.iter().filter(|c| !p.top.iter().any(|t| t.0.eq_ignore_ascii_case(c))).map(|c| (c.clone(), 0.0)));
-    // each ring's small ones are one dot, as in the picture of now
-    let rest = |l: &[(String, f64)], on: bool| l.iter().filter(|x| slowed(&x.0) == on).count();
-    let mut k = l.len().min(room);
-    while k > 0 && k + [false, true].iter().filter(|o| rest(&l[k..], **o) > 0).count() > room {
-        k -= 1;
-    }
-    m.progs = l[..k].iter().map(|(e, v)| Prog { key: e.to_lowercase(), name: short_name(e), glyph: glyph_of(e, busy::kind_of_name(a, e)), ring: if slowed(e) { SLOWED } else { NORMAL }, share: (v / 100.0) as f32, more: 0 }).collect();
-    for on in [false, true] {
-        let n = rest(&l[k..], on);
-        if n > 0 {
-            let share = l[k..].iter().filter(|x| slowed(&x.0) == on).map(|x| x.1).sum::<f64>() / 100.0;
-            m.progs.push(Prog { key: format!("more-{}", on as usize), name: if n == 1 { "small one" } else { "small ones" }.into(), ring: if on { SLOWED } else { NORMAL }, share: share as f32, more: n, ..Default::default() });
-        }
-    }
-    m
-}
-
 /// The state in one or two words, and one line about it.
 pub fn words(a: &App, m: &Model) -> (String, String) {
     let st = status(a);
@@ -274,25 +293,14 @@ pub fn words(a: &App, m: &Model) -> (String, String) {
         match n.len() {
             0 => String::new(),
             1 | 2 => n.join(" and "),
-            _ => format!("{}, {} and {}", n[0], n[1], count(n.len() - 2, "more")).replace("mores", "more"),
+            // (no number: the page has one count of the slowed ones, `slow_or_still`)
+            _ => format!("{}, {} and others", n[0], n[1]),
         }
     };
     match m.mood {
         Mood::Off => two("Paceline is off", if a.d.up { "It undoes its changes now." } else { "Nothing on your PC is changed." }.into()),
         Mood::Down if a.d.tried && !a.d.up => two("Not running", "Nothing on your PC is watched or changed.".into()),
         Mood::Down => two("Starting", "The first readings come in a few seconds.".into()),
-        Mood::Past => {
-            let h = m.hour.unwrap_or(0);
-            let (from, _) = hour_span(h, a.time());
-            let day = if local(from).day == local(a.time()).day { "Today" } else { "Yesterday" };
-            let sub = match a.l.past.as_ref().filter(|p| p.hour == h) {
-                None => "Reading what is on record.".to_string(),
-                Some(p) if p.n == 0 && p.full == 0 => "Nothing is on record: Paceline was off or the PC asleep.".into(),
-                Some(p) if p.full == 0 => "The PC was never full.".into(),
-                Some(p) => format!("Full {}, Paceline helped {}.", times(p.full), if p.helped == p.full { "each time".into() } else { times(p.helped) }),
-            };
-            (format!("{day}, {h}:00"), sub)
-        }
         Mood::Full => {
             let c = full_now(st).unwrap_or(&Value::Null);
             let slowed: Vec<String> = names(&c["calmed"]).iter().map(|x| paceline::pressure::app_name(x).to_string()).collect();
@@ -300,31 +308,38 @@ pub fn words(a: &App, m: &Model) -> (String, String) {
             two("Full", format!("{}.{did}", cap(s(&c["words"]))))
         }
         Mood::Helped => {
-            let (slow, still) = (m.progs.iter().filter(|p| p.ring == SLOWED).map(|p| p.more.max(1)).sum::<usize>(), m.progs.iter().filter(|p| p.ring == PAUSED).map(|p| p.more.max(1)).sum::<usize>());
-            let what = match (slow, still) {
-                (0, 0) => "Some programs wait.".into(),
-                (n, 0) => format!("{} slowed.", count2(n, "program runs", "programs run")),
-                (0, n) => format!("{} paused.", count2(n, "program is", "programs are")),
-                (n, k) => format!("{} slowed, {k} paused.", count2(n, "program runs", "programs run")),
-            };
+            let what = slow_or_still(a).map_or("Some programs wait.".into(), |w| w + ".");
             two("Paceline made room", format!("{} goes first. {what}", m.who))
         }
         Mood::Calm => {
             let load = load_now(a);
             let busy = load.is_some_and(|v| charts::load_ink(v) == C::Bad);
-            let slow = m.progs.iter().filter(|p| p.ring != NORMAL).map(|p| p.more.max(1)).sum::<usize>();
-            let n = m.progs.iter().filter(|p| p.ring == NORMAL && p.more == 0).count() + m.progs.iter().filter(|p| p.ring == NORMAL).map(|p| p.more).sum::<usize>();
+            // (the numbers of the tile Programs, the program in the middle among them)
+            let of = crowd(a).of.map(|l| l.len());
+            let (slowed, paused) = (of[Kind::Slowed as usize], of[Kind::Paused as usize]);
+            let n = of.iter().sum::<usize>() - slowed - paused;
+            let rest: String = [(slowed, "slowed"), (paused, "paused")].iter().filter(|x| x.0 > 0).map(|x| format!(", {} {}", x.0, x.1)).collect();
             // (without an answer time nothing is said about waiting, and without a load not that it is calm)
             let wait = match m.late {
                 Some(v) if v >= 15.0 => Some(format!("Programs wait {} for their turn.", ms(v))),
                 Some(_) => Some("Nothing waits.".into()),
                 None => None,
             };
-            let run = (n > 0).then(|| format!("{} as they like{}.", count2(n, "program runs", "programs run"), if slow > 0 { format!(", {slow} slowed") } else { String::new() }));
+            let run = (n > 0).then(|| format!("{} as they like{rest}.", count2(n, "program runs", "programs run")));
             let said: Vec<String> = wait.into_iter().chain(run).collect();
             two(if load.is_none() { "No reading" } else if busy { "Busy" } else { "Calm" }, if said.is_empty() { "How long programs wait is not read now.".into() } else { said.join(" ") })
         }
     }
+}
+/// "2 programs run slowed, 1 paused": the numbers of the tile Programs, wherever the page counts them. None: there is none.
+fn slow_or_still(a: &App) -> Option<String> {
+    let of = crowd(a).of;
+    Some(match (of[Kind::Slowed as usize].len(), of[Kind::Paused as usize].len()) {
+        (0, 0) => return None,
+        (n, 0) => format!("{} slowed", count2(n, "program runs", "programs run")),
+        (0, n) => format!("{} paused", count2(n, "program is", "programs are")),
+        (n, k) => format!("{} slowed, {k} paused", count2(n, "program runs", "programs run")),
+    })
 }
 /// The time the day's numbers stand for: hours without a record say nothing.
 fn on_record(day: &[Hour; 24]) -> String {
@@ -348,33 +363,52 @@ fn orbit_page(a: &App, used: f32) -> Node {
     let wide = (a.w - 2.0 * SP4).min(PAGE_MAX);
     let beside = a.w >= BESIDE;
     // all of it is in sight in a window of the usual size
-    let h = if beside { (a.shown_h() - used - SP4).max(560.0) } else { (wide + 12.0).min(520.0) };
+    let all = if beside { (a.shown_h() - used - SP4).max(560.0) } else { (wide + 12.0).min(520.0) };
     let w = if beside { wide - SIDE - SP4 } else { wide };
+    // the choice of what is around it stands under it, where that takes no room from it
+    let pick = beside && all - PICK >= w;
+    let h = if pick { all - PICK } else { all };
     let m = model(a, R::new(0.0, 0.0, w, h));
     let (big, small) = words(a, &m);
     let scene = a.scene.clone();
-    let mut kids = vec![spot(orbit::DAY, "The last 24 hours, one mark for each. Press one to see what is on record of it, the arrow keys go on from it".into(), |a| day_pressed(a)), spot(orbit::HEART, format!("In use: {}, {} {}. Show what uses the PC", m.who, m.big, m.under), |a| open(a, LOAD))];
+    let mut kids = vec![spot(orbit::HEART, format!("In use: {}, {} {}. Show what uses the PC", m.who, m.big, m.under), |a| open(a, LOAD))];
     for p in &m.progs {
         let state = orbit::RINGS[p.ring].1.to_lowercase();
         let key = p.key.clone();
         if p.more > 0 {
-            kids.push(spot(&format!("orb-{key}"), format!("{} more, {state}, {} of the CPU together. Show what uses the PC", p.more, share(p.share)), |a| open(a, LOAD)));
+            kids.push(spot(&format!("orb-{key}"), format!("{} more, {state}, {} of the CPU together. Show what uses the PC", p.more, share(p.share)), |a| open(a, LOAD)).tip(format!("{} more programs, {state}, {} of the CPU", p.more, share(p.share))));
         } else {
-            kids.push(spot(&format!("orb-{key}"), format!("{}, {state}, {} of the CPU. Show what can be done", p.name, share(p.share)), move |a| choose(a, &key)));
+            kids.push(spot(&format!("orb-{key}"), format!("{}, {state}, {} of the CPU. Show what can be done", p.name, share(p.share)), move |a| choose(a, &key)).tip(format!("{}, {state}, {} of the CPU", p.name, share(p.share))));
         }
     }
-    let same = number_of((format!("{:?}{:?}{}{:?}", m.mood, m.hours, m.now_h, m.hour), m.progs.iter().map(|p| p.ring).collect::<Vec<_>>()));
+    for (i, x) in m.outer.acts.iter().take(super::super::ring::Geo::of(R::new(0.0, 0.0, w, h), Ring::Actions).acts().len()).enumerate() {
+        let y = x.clone();
+        kids.push(spot(&format!("orb-{}{i}", orbit::ACT), format!("{} {}, {}. Show why", x.name, x.what, if x.when == "now" { "just now".into() } else { format!("{} ago", x.when) }), move |a| {
+            a.l.sel.clear();
+            a.l.act = if a.l.act.as_ref().is_some_and(|z| z.exe == y.exe && z.ts == y.ts) { None } else { Some(y.clone()) };
+        }));
+    }
+    let same = number_of((format!("{:?}", m.mood), m.progs.iter().map(|p| p.ring).collect::<Vec<_>>()));
     a.scene.borrow_mut().next = Some(m.clone());
-    let mut stage = draw(h, move |c, r, _| scene.borrow().page(c, r)).id("").tag("stage").from(same).name(format!("{big}. {small} The program in use is in the middle, the others on the rings Normal, Slowed and Paused around it"));
+    let mut stage = draw(h, move |c, _, _| scene.borrow().page(c)).id("").tag("stage").from(same).name(format!("{big}. {small} The program in use is in the middle, the others on the rings Normal, Slowed and Paused around it"));
     stage.kids = kids;
     let stage = stage.id(STAGE);
     // the pictures in the tiles take the room the words leave
     let pic = 44.0f32;
     let mut side = beside_it(a, &m, &big, &small, pic, beside);
     if beside {
-        let over = side.lay(&a.g, 0.0, 0.0, SIDE) - h;
-        side = beside_it(a, &m, &big, &small, (pic - over / 4.0).floor().clamp(24.0, 60.0), beside);
-        return row(SP4, vec![stage.star(), side.w(SIDE)]);
+        let over = side.lay(&a.g, 0.0, 0.0, SIDE) - all;
+        side = beside_it(a, &m, &big, &small, (pic - over / (3.0 + WIDE)).floor().clamp(24.0, 60.0), beside);
+        let left = if pick {
+            let b = ctl(Look::Combo, "orbit-ring", a.l.ring.name(), |a| {
+                let now = super::super::ring::ALL.iter().position(|x| x.0 == a.l.ring).unwrap_or(0);
+                a.choose("orbit-ring", super::super::ring::ALL.iter().map(|x| x.2.to_string()).collect(), now, |a, i| a.set_ring(super::super::ring::ALL[i].0));
+            }).name(format!("Around the orbit: {}. Choose what is there", a.l.ring.name()));
+            col(vec![stage, row(0.0, vec![col(vec![]).star(), b.hug(), col(vec![]).star()]).top(2.0)])
+        } else {
+            stage
+        };
+        return row(SP4, vec![left.star(), side.w(SIDE)]);
     }
     colg(SP3, vec![stage, side])
 }
@@ -387,22 +421,20 @@ fn spot(id: &str, name: String, act: impl Fn(&mut App) + 'static) -> Node {
     draw(0.0, |_, _, _| {}).id(id).name(name).tag("orb").click(act)
 }
 fn beside_it(a: &App, m: &Model, big: &str, small: &str, pic: f32, beside: bool) -> Node {
-    let mut v = vec![text(big, 30.0, C::T1).strong().head(1).live(), text(small, MD, C::T2).top(SP1), numbers(a, m).m(0.0, SP5, 0.0, SP4)];
+    let mut v = vec![text(big, 30.0, C::T1).strong().head(1).live(), text(small, MD, C::T2).top(SP1), numbers(a).m(0.0, SP5, 0.0, SP4)];
     v.extend(event(a, m).map(|n| n.bot(SP3)));
-    v.push(tiles(if beside { 150.0 } else { 140.0 }, SP2, (0..SHEETS.len()).map(|i| tile(a, i, pic)).collect()));
+    let least = if a.w < ONE_COL { 4000.0 } else if beside { 150.0 } else { 140.0 };
+    let two = |l: [usize; 2]| tiles(least, SP2, l.map(|i| tile(a, i, pic)).into());
+    v.push(colg(SP2, vec![two([LOAD, MEMORY]), programs(a, (pic * WIDE).round()), two([FULL, NEEDS]), two([PARTS, EXPLORER])]));
     col(v).pad(0.0, if beside { SP2 } else { 0.0 }, 0.0, 0.0)
 }
-/// CPU, graphics card and memory, of now or of the hour that is looked at. A missing one says so.
-fn numbers(a: &App, m: &Model) -> Node {
+/// CPU, graphics card and memory. A missing one says so.
+fn numbers(a: &App) -> Node {
     let st = status(a);
-    let past = a.l.past.as_ref().filter(|p| m.mood == Mood::Past && Some(p.hour) == m.hour);
     let pct = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0}%"));
     let temp = |k: &str, w: &str| num(&st[k]).map_or(w.to_string(), |t| format!("{w}, {}", if charts::temp_role(t) == C::Cool { format!("{t:.0} °C") } else { ink(charts::temp_role(t), format!("{t:.0} °C")) }));
     let one = |big: String, small: String| col(vec![text(big, LG, C::T1).strong().one().tab(), text(small, SM, C::T2).one()]).star();
-    let v = match (m.mood, past) {
-        (Mood::Past, p) => vec![one(pct(p.filter(|p| p.n > 0).map(|p| p.cpu)), "CPU on average".into()), one(pct(p.and_then(|p| p.gpu)), "GPU".into()), one(p.and_then(|p| p.ram_mb).map_or("-".into(), gb0), "Memory".into())],
-        _ => vec![one(pct(load_now(a)), temp("temp_cpu", "CPU")), one(pct(num(&st["gpu"])), temp("temp_gpu", "GPU")), one(num(&st["ram"]["used_mb"]).map_or("-".into(), gb0), "Memory".into())],
-    };
+    let v = vec![one(pct(load_now(a)), temp("temp_cpu", "CPU")), one(pct(num(&st["gpu"])), temp("temp_gpu", "GPU")), one(num(&st["ram"]["used_mb"]).map_or("-".into(), gb0), "Memory".into())];
     row(SP3, v)
 }
 fn gb0(mb: f64) -> String {
@@ -425,13 +457,13 @@ fn box_with(hot: bool, icon: Glyph, title: String, sub: String, more: Vec<Node>)
     col(v).bg(if hot { C::HeartAcc } else { C::S1 }).rad(8.0).pad(SP3, SP3, SP3, SP3)
 }
 fn event(a: &App, m: &Model) -> Option<Node> {
-    if let Some(h) = m.hour {
-        return Some(past_card(a, h));
-    }
     if !a.l.sel.is_empty() {
         if let Some(n) = program_card(a, m) {
             return Some(n);
         }
+    }
+    if let Some(x) = a.l.act.as_ref().filter(|_| a.l.ring == Ring::Actions && a.l.back.is_none()) {
+        return Some(act_card(a, x));
     }
     let said = a.l.said.is_some_and(|t| t.elapsed() < SAID) && !a.l.say.is_empty();
     if let Some(b) = &a.l.back {
@@ -455,18 +487,20 @@ fn event(a: &App, m: &Model) -> Option<Node> {
         one.then(|| primary("orb-felt", "Undo", felt_worse).name("Felt worse: undo the last change").off(a.busy("felt")).wide().top(SP3)).into_iter().collect::<Vec<_>>()
     };
     if let Some(c) = helped {
-        // (the programs by name: "slowed" counts their processes)
-        let n = names(&c["calmed"]).len();
-        let paused = f(&c["paused"]) as usize;
-        let did = [(n > 0).then(|| format!("Slowed {}", count(n, "program"))), (paused > 0).then(|| if n > 0 { format!("paused {}", count(paused, "job")) } else { format!("Paused {}", count(paused, "job")) })].into_iter().flatten().collect::<Vec<_>>().join(", ");
-        let did = if did.is_empty() { "Slowed what filled the PC".into() } else { did };
+        let slow = crowd(a).of[Kind::Slowed as usize].len();
+        let slow = if list(&c["calmed"]).is_empty() { 0 } else { slow };
+        let jobs = f(&c["paused"]) as usize;
+        let did = match (slow, jobs) {
+            (0, 0) => "Slowed what filled the PC".into(),
+            (0, k) => format!("Paused {}", count(k, "job")),
+            (n, 0) => format!("{} slowed", count2(n, "program runs", "programs run")),
+            (n, k) => format!("{} slowed, {} paused", count2(n, "program runs", "programs run"), count(k, "job")),
+        };
         return Some(box_with(true, Glyph::Window, did, waited(c).unwrap_or(format!("Since {}, {}", hm(ts(c)), dur((a.time() - ts(c)).max(0.0)))), undo()));
     }
     if m.mood == Mood::Helped {
-        let (slow, still) = held(a).values().fold((0, 0), |x, v| if v.1 >= v.0 { (x.0, x.1 + 1) } else { (x.0 + 1, x.1) });
-        let did = [(slow > 0).then(|| format!("Slowed {}", count(slow, "program"))), (still > 0).then(|| if slow > 0 { format!("paused {still}") } else { format!("Paused {}", count(still, "program")) })].into_iter().flatten().collect::<Vec<_>>().join(", ");
-        let back = if s(&st["game"]).is_empty() && list(&st["games"]).is_empty() { "They go on by themselves when there is room again." } else { "All of it goes back when the game closes." };
-        return Some(box_with(true, Glyph::Window, if did.is_empty() { "Made room".into() } else { did }, back.into(), undo()));
+        let back = if s(&st["game"]).is_empty() && list(&st["games"]).is_empty() { "What Paceline slowed or paused goes on by itself when there is room again." } else { "What Paceline changed goes back when the game closes." };
+        return Some(box_with(true, Glyph::Window, slow_or_still(a).unwrap_or("Made room".into()), back.into(), undo()));
     }
     // the last help on record
     let last = a.d.full.iter().rev().find(|e| helps(e) && full.is_none_or(|c| ts(c) as u64 != e.ts));
@@ -488,33 +522,46 @@ fn waited(e: &Value) -> Option<String> {
     Some(if ms(b) == ms(x) { format!("Answer time stayed at {}", ms(x)) } else { format!("Answer time went from {} to {}", ms(b), ms(x)) })
 }
 
-fn past_card(a: &App, h: usize) -> Node {
-    let (from, to) = hour_span(h, a.time());
-    let p = a.l.past.as_ref().filter(|p| p.hour == h);
-    let (title, sub) = match p {
-        None => ("Reading".to_string(), String::new()),
-        Some(p) if p.n == 0 && p.full == 0 => ("No record".into(), "Nothing is shown that was not stored.".into()),
-        Some(p) => did_then(p),
+/// An action that was pressed: what was done and why, and whether it is still in place. Nothing is undone here: the one button
+/// writes a rule and says so, and is there only while Paceline itself slows the program and such a rule ends all of it.
+fn act_card(a: &App, x: &Act) -> Node {
+    let mut b = Vec::new();
+    // this very action: what was done within its minute (`acts`), not what came after it
+    let here: Vec<_> = overview::open_now(a).into_iter().filter(|r| *r.who == x.exe && kind_of(&r.feature, &r.action) == Some(x.kind) && r.ts <= x.ts && x.ts - r.ts < 60.0).collect();
+    let own = |r: &&std::sync::Arc<super::super::history::JRow>| !matches!(&*r.feature, "calm" | "restraint");
+    let why = match here.iter().find(own).or(here.first()) {
+        None if x.kind == Kind::Left => String::new(),
+        None => "It is over: nothing of it is in place now.".into(),
+        Some(r) if x.kind != Kind::Slowed || own(&r) => rules::stays(a, &x.exe, x.kind, &r.feature),
+        Some(_) => match rules::never_slow(a, &x.exe) {
+            Err(e) => e,
+            Ok(_) => {
+                let e = x.exe.clone();
+                b.push(primary("orb-act-never", &format!("Never slow {}", x.name), move |a| {
+                    a.l.act = None;
+                    // (asked again: a rule can have come since)
+                    match rules::never_slow(a, &e) {
+                        Ok(p) => rules::carry_out(a, &e, p),
+                        Err(w) => say(a, w),
+                    }
+                }).off(a.busy("rules")).name(format!("Never slow {}", x.name)));
+                String::new()
+            }
+        },
     };
-    let mut b = vec![primary("orb-now", "Now", |a| show_hour(a, None)).name("Back to now")];
-    if p.is_some_and(|p| p.n > 0 || p.full > 0) {
-        b.push(secondary("orb-acts", "Every action", move |a| {
-            let now = a.time();
-            a.l.hour = None;
-            super::super::acted::open(a, super::super::acted::range_for(from, now), Some((from, to.min(now))), None, None);
-        }).name("Every action of this hour, in the Decisions log"));
-    }
-    box_with(false, Glyph::Clock, title, sub, vec![wrap(SP2, SP2, b).top(SP3)])
+    let k = x.exe.clone();
+    b.push(secondary("orb-act-more", "History", move |a| {
+        a.l.act = None;
+        a.l.open.insert(format!("proc:{k}"));
+        open(a, LOAD);
+        a.build();
+        a.focus(&format!("row-proc:{k}"));
+    }).name(format!("What Paceline did to {}", x.name)));
+    b.push(secondary("orb-act-close", "Close", |a| a.l.act = None));
+    let mut v: Vec<Node> = (!why.is_empty()).then(|| text(why, SM, C::T1).top(SP2)).into_iter().collect();
+    v.push(wrap(SP2, SP2, b).top(SP3));
+    box_with(false, Glyph::Clock, format!("{} {}", x.name, match x.kind { Kind::Left => "was put back to normal", Kind::Changed => "was changed", Kind::Raised => "got a higher priority", Kind::Moved => "was moved to other cores", Kind::Slowed => "was slowed", Kind::Paused => "was paused" }), format!("{}, {}. {}", hm(x.ts), ago(x.ts, a.time()), x.why), v)
 }
-fn did_then(p: &Past) -> (String, String) {
-    let did: Vec<String> = [(!p.calmed.is_empty()).then(|| format!("slowed {}", count(p.calmed.len(), "program"))), (p.paused > 0).then(|| if p.pauses > 1 { format!("paused up to {} at a time", count(p.paused, "job")) } else { format!("paused {}", count(p.paused, "job")) })].into_iter().flatten().collect();
-    let title = if !did.is_empty() { cap(&did.join(", ")) } else if p.full > 0 { "Paceline did not help".into() } else { "Paceline did not have to help".into() };
-    let who = p.top.first().map_or(String::new(), |t| format!("{} took the most, {} of the CPU on average.", short_name(&t.0), share((t.1 / 100.0) as f32)));
-    let wait = p.wait.map_or(String::new(), |(b, x)| if ms(b) == ms(x) { format!(" Answer time stayed at {}.", ms(x)) } else { format!(" Answer time went from {} to {}.", ms(b), ms(x)) });
-    let who = if who.is_empty() && p.n > 0 { "Who took the load was not stored.".to_string() } else { who };
-    (title, format!("{who}{wait}").trim().to_string())
-}
-
 /// A program that was pressed: what it is, how it runs, and what can be done with it.
 fn program_card(a: &App, m: &Model) -> Option<Node> {
     let g = a.d.procs.groups.iter().find(|g| g.name.eq_ignore_ascii_case(&a.l.sel))?;
@@ -551,8 +598,13 @@ fn program_card(a: &App, m: &Model) -> Option<Node> {
         a.build();
         a.focus(&format!("row-proc:{k}"));
     }).name(format!("What Paceline did to {}", short_name(&g.name))));
+    let disk = rules::low_disk(a, &g.name);
+    if disk.is_some() {
+        b.push(secondary("orb-rules", "Open Your rules", |a| a.show_page(RULES)));
+    }
     b.push(secondary("orb-close", "Close", |a| a.l.sel.clear()));
     let mut v = Vec::new();
+    v.extend(disk.map(|w| text(w, SM, C::T1).top(SP2)));
     v.extend(why.map(|w| text(w, SM, C::T1).top(SP2)));
     v.push(wrap(SP2, SP2, b).top(SP3));
     // (one that is protected has no actions, and the line above says why)
@@ -562,66 +614,36 @@ fn program_card(a: &App, m: &Model) -> Option<Node> {
     Some(box_with(false, glyph_of(&g.name, &g.cat), short_name(&g.name), sub, v))
 }
 
-// ---------- pressing, pulling, looking back ----------
+// ---------- pressing and pulling ----------
 
 fn choose(a: &mut App, key: &str) {
-    // (what is on record of an hour is no program of now)
-    if a.l.hour.is_some() {
-        return;
-    }
     a.l.sel = if a.l.sel == key { String::new() } else { key.to_string() };
 }
-/// An hour of the ring, or None = now.
-pub fn show_hour(a: &mut App, h: Option<usize>) {
-    a.l.sel.clear();
-    a.l.hour = h;
-    let Some(h) = h else {
-        a.l.past = None;
-        return;
-    };
-    if a.l.past.as_ref().is_some_and(|p| p.hour == h) {
-        return;
-    }
-    a.l.past = None;
-    let (dir, now) = (a.d.dir.clone(), a.time());
-    if a.headless {
-        a.l.past = Some(past(&dir, h, now));
-        return;
-    }
-    a.act(&format!("hour-{h}"), move || past(&dir, h, now), |a, p| {
-        // (another hour can be on show by now)
-        if a.l.hour == Some(p.hour) {
-            a.l.past = Some(p);
-        }
-    });
-}
-/// The day was pressed: with the mouse the hour under it, with the keyboard the last one the PC was full in.
-fn day_pressed(a: &mut App) {
-    let r = a.scene.borrow().r;
-    let at = a.now.mouse.filter(|_| a.now.focus != orbit::DAY).and_then(|(x, y)| Scene::hour_at(r, x, y));
-    let now = local(a.time()).h as usize;
-    let h = at.unwrap_or_else(|| (0..24).map(|i| (now + 24 - i) % 24).find(|h| a.d.day[*h].full > 0).unwrap_or(now));
-    show_hour(a, if a.l.hour == Some(h) { None } else { Some(h) });
-}
-/// Keys of the orbit: Escape goes one step back, the arrows go through the hours.
+/// Keys of the orbit: Escape goes one step back, the arrows go through the blocks of "Programs".
 pub fn key(a: &mut App, k: u16) -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LEFT, VK_RIGHT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RIGHT};
     match k {
+        VK_LEFT | VK_RIGHT | VK_HOME | VK_END if a.on_blocks().is_some() => {
+            let from = a.l.block.clone().filter(|_| k == VK_LEFT || k == VK_RIGHT);
+            let by = if k == VK_LEFT || k == VK_END { -1 } else { 1 };
+            let to = a.blocks.borrow().beside(a.on_blocks() == Some(true), from.as_deref(), by);
+            a.point_block(to);
+            true
+        }
+        VK_ESCAPE if a.l.block.is_some() && a.scene.borrow().drag.is_none() => {
+            a.point_block(None);
+            true
+        }
         VK_ESCAPE if a.scene.borrow().drag.is_some() => {
             a.now.down.clear();
             drag_end(a, false)
         }
-        VK_ESCAPE if a.l.hour.is_some() => {
-            show_hour(a, None);
+        VK_ESCAPE if a.l.act.is_some() => {
+            a.l.act = None;
             true
         }
         VK_ESCAPE if !a.l.sel.is_empty() => {
             a.l.sel.clear();
-            true
-        }
-        VK_LEFT | VK_RIGHT if a.now.focus == orbit::DAY => {
-            let h = a.l.hour.unwrap_or(local(a.time()).h as usize);
-            show_hour(a, Some((h + if k == VK_RIGHT { 1 } else { 23 }) % 24));
             true
         }
         _ => false,
@@ -632,7 +654,7 @@ pub fn drag_to(a: &mut App, x: f32, y: f32) -> bool {
     let held = a.scene.borrow().drag.is_some();
     let Some(key) = a.now.down.strip_prefix("orb-").map(String::from) else { return false };
     let id = format!("orb-{key}");
-    if a.l.hour.is_some() || id == orbit::HEART || id == orbit::DAY || key.starts_with("more-") || !a.scene.borrow().shows(&key) {
+    if id == orbit::HEART || key.starts_with("more-") || !a.scene.borrow().shows(&key) {
         return false;
     }
     if !held && a.from().is_none_or(|f| (f.0 - x).hypot(f.1 - y) < 6.0) {
@@ -691,18 +713,8 @@ fn tile(a: &App, i: usize, h: f32) -> Node {
     let st = status(a);
     let day = a.d.day;
     let (full, helped) = day.iter().fold((0, 0), |x, h| (x.0 + h.full as usize, x.1 + h.helped as usize));
-    let changed = {
-        let mut who: std::collections::BTreeSet<String> = held(a).into_keys().collect();
-        who.extend(overview::open_now(a).iter().map(|r| r.who.to_string()));
-        who.len()
-    };
     let known = day.iter().any(|h| h.seen);
     let hours = on_record(&day);
-    let jobs = &st["job_list"];
-    let listed = alive(a) && jobs.is_object();
-    let (n, still) = list(&jobs["jobs"]).iter().fold((f(&jobs["more"]) as usize + list(&jobs["servers"]).len(), 0), |x, j| (x.0 + f(&j["n"]) as usize, x.1 + f(&j["paused"]) as usize));
-    let slow = num(&st["hold_state"]["low_priority"]);
-    let low = slow.unwrap_or(0.0) as usize;
     let acts = overview::actions(a).len();
     let goals = a.d.rules.as_ref().map(|d| list(&d["goals"]).iter().map(|g| yes(&g["on"])).collect::<Vec<_>>());
     let ram = &st["ram"];
@@ -711,8 +723,6 @@ fn tile(a: &App, i: usize, h: f32) -> Node {
         LOAD => ("Last hour".into(), load_now(a).map_or(none.into(), |v| format!("CPU {v:.0}%"))),
         MEMORY => ("Memory".into(), num(&ram["used_mb"]).zip(num(&ram["total_mb"])).map_or(none.into(), |(u, t)| format!("{:.1} of {:.0} GB", u / 1024.0, t / 1024.0))),
         FULL => (if full > 0 { format!("Full {}", times(full)) } else if known { "Never full".into() } else { "When it was full".into() }, if full > 0 { format!("helped {}", times(helped)) } else if known { hours } else { "no record yet".into() }),
-        JOBS => (if n > 0 { count(n, "job") } else if listed { "No jobs".into() } else { "Jobs".into() }, if !listed { none.into() } else if still > 0 { format!("{still} paused") } else if n == 0 { "none runs now".into() } else if low > 0 { "run at low priority".into() } else if slow.is_none() { "run now".into() } else { "none slowed".into() }),
-        CHANGED => ("Changed now".into(), if a.d.ov.unread && changed == 0 { "reading".into() } else if changed == 0 { "nothing changed".into() } else { count(changed, "program") }),
         NEEDS => ("Needs you".into(), if acts == 0 && a.d.on && !a.d.tried { none.into() } else if acts == 0 { "nothing right now".into() } else { ink(C::Warn, count(acts, "thing")) }),
         PARTS => ("Rules and parts".into(), goals.as_ref().map_or("not read yet".into(), |g| format!("{} on", count(g.iter().filter(|x| **x).count(), "goal")))),
         _ => ("Restart Explorer".into(), if a.busy("explorer") { "restarting" } else { "if it is slow" }.into()),
@@ -721,23 +731,6 @@ fn tile(a: &App, i: usize, h: f32) -> Node {
         LOAD => last_hour(a, h),
         MEMORY => memory(a, h),
         FULL => columns(day, local(a.time()).h as usize % 24, h),
-        JOBS => draw(h, move |c, r, _| {
-            let q = ((r.w / 11.0) as usize).max(1);
-            for k in 0..n {
-                let (x, y) = (r.x + 5.0 + (k % q) as f32 * 11.0, r.y + 6.0 + (k / q) as f32 * 11.0);
-                if y > r.bottom() - 4.0 {
-                    break;
-                }
-                if k < still { c.circle(x, y, 2.9, C::Acc, 1.4, &[]) } else { c.dot(x, y, 3.4, if k < still + low.min(n) { C::Acc } else { C::Ctrl }) }
-            }
-            if n == 0 {
-                c.fill(R::new(r.x, r.y + r.h / 2.0, r.w, 1.0), C::Line);
-            }
-        }).from((n, still, low)),
-        CHANGED => draw(h, move |c, r, _| (0..7).for_each(|k| {
-            let (x, y) = (r.x + 7.0 + k as f32 * (r.w - 14.0) / 6.0, r.y + r.h / 2.0);
-            if k < changed { c.dot(x, y, 5.5, C::Acc) } else { c.circle(x, y, 5.0, C::Ctrl, 1.5, &[]) }
-        })).from(changed),
         NEEDS => draw(h, move |c, r, _| {
             let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             if acts == 0 {
@@ -773,6 +766,181 @@ fn tile(a: &App, i: usize, h: f32) -> Node {
         }).from(0),
     };
     col(vec![pic, text(title.clone(), MD, C::T1).strong().one().top(SP1), text(sub.clone(), XS, C::T2).one()]).bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, SP2).id(format!("tile-{i}")).name(format!("{title}, {}. Open {}", plain(sub), SHEETS[i].0)).click(move |a| open(a, i))
+}
+/// What was done to a process, or None: it runs as it would without Paceline. A job's low priority is how it always runs, and
+/// one that was taken out of it runs normally. A low disk priority alone slows nobody: the program has the CPU as before.
+fn kind_of(feature: &str, action: &Value) -> Option<Kind> {
+    if let Some(t) = action.as_str() {
+        return (t == "suspend").then_some(Kind::Paused);
+    }
+    if feature == paceline::jobs::LOW || action.get("power_plan").is_some() {
+        return None;
+    }
+    let low = |v: &Value| matches!(s(v), "idle" | "below_normal" | "low" | "very_low");
+    let high = |v: &Value| matches!(s(v), "above_normal" | "high");
+    Some(if action.get("restrain").is_some() || low(&action["priority"]) {
+        Kind::Slowed
+    } else if !list(&action["cpu_sets"]).is_empty() {
+        Kind::Moved
+    } else if high(&action["priority"]) || high(&action["io_priority"]) {
+        Kind::Raised
+    } else {
+        Kind::Changed
+    })
+}
+/// Every program that runs, its processes, and what was done to them: the tile "Programs". With it the names of those in each
+/// state, and the jobs by name.
+struct Crowd {
+    look: blocks::Look,
+    of: [Vec<String>; 6],
+    jobs: Vec<(String, usize)>,
+    more_jobs: usize,
+}
+fn crowd(a: &App) -> Crowd {
+    let (st, p) = (status(a), &a.d.procs);
+    let l = &st["job_list"];
+    let mut jobs: Vec<(String, usize)> = Vec::new();
+    if alive(a) {
+        for (e, n) in list(&l["jobs"]).iter().map(|j| (s(&j["exe"]).to_lowercase(), f(&j["n"]) as usize)).chain(list(&l["servers"]).iter().map(|j| (s(&j["exe"]).to_lowercase(), 1))) {
+            match jobs.iter_mut().find(|x| x.0 == e) {
+                Some(x) => x.1 += n,
+                None => jobs.push((e, n)),
+            }
+        }
+    }
+    let low = f(&st["hold_state"]["low_priority"]) > 0.0;
+    let (open, held) = (overview::open_now(a), held(a));
+    let mut still: BTreeMap<String, usize> = BTreeMap::new();
+    for (k, n) in overview::paused_groups(st).iter().flat_map(|g| g["apps"].as_object().into_iter().flatten()) {
+        *still.entry(k.to_lowercase()).or_default() += f(n) as usize;
+    }
+    let all = p.cores.max(1) as f32;
+    let mut c = Crowd { look: blocks::Look { ts: p.ts, secs: p.secs, progs: vec![] }, of: Default::default(), jobs: vec![], more_jobs: f(&l["more"]) as usize };
+    for g in &p.groups {
+        let key = g.name.to_lowercase();
+        let n = g.count.max(1);
+        let known = g.pids.len() == n && g.each.len() == n;
+        let mut b: Vec<blocks::Block> = (0..n).map(|i| {
+            let (id, load) = if known { (g.pids[i], g.each[i]) } else { (i as u32, g.cores as f32 / n as f32) };
+            blocks::Block { key: format!("{key}/{id}"), load: load / all, kind: Kind::Left }
+        }).collect();
+        let mut done: Vec<String> = Vec::new();
+        let mut new: Vec<(Kind, usize)> = Vec::new();
+        for r in open.iter().filter(|r| *r.who == key) {
+            let Some(k) = kind_of(&r.feature, &r.action) else { continue };
+            if known && g.pids.contains(&r.pid) {
+                b.iter_mut().filter(|x| x.key.ends_with(&format!("/{}", r.pid))).for_each(|x| x.kind = x.kind.max(k));
+            } else {
+                new.push((k, r.n as usize));
+            }
+            let why = plain_why(&r.feature, &r.reason);
+            let w = if why.is_empty() { cap(&did(&r.action)) } else { format!("{}: {why}", cap(&did(&r.action))) };
+            if !done.contains(&w) && done.len() < 3 {
+                done.push(w);
+            }
+        }
+        // (a saved PC does not say which of them it was: then as many of them as there were. One that has just started is not in
+        // the list yet, and one that ended has its row a moment longer: it is one of them until the list is read again, and only
+        // where no other one shows that state)
+        for (k, n) in new {
+            if !known || b.iter().all(|x| x.kind < k) {
+                b.iter_mut().filter(|x| x.kind < k).take(n).for_each(|x| x.kind = k);
+            }
+        }
+        let has = b.iter().filter(|x| x.kind == Kind::Paused).count();
+        let more = still.get(&key).copied().unwrap_or(0).saturating_sub(has);
+        if more > 0 {
+            b.iter_mut().rev().filter(|x| x.kind != Kind::Paused).take(more).for_each(|x| x.kind = Kind::Paused);
+            if done.is_empty() {
+                done.push("Paused".into());
+            }
+        }
+        let name = short_name(&g.name);
+        let job = jobs.iter().find(|x| x.0 == key);
+        // all of it is in the state it has on the orbit
+        let ring = ring_in(a, &held, &key);
+        if ring == SLOWED && rules::slows(a, &key) && b.iter().all(|x| x.kind < Kind::Slowed) {
+            // (your rule holds, and the row of it is not read yet)
+            b.iter_mut().for_each(|x| x.kind = Kind::Slowed);
+            done.push("Slowed: your rule".into());
+        }
+        let state = match ring { PAUSED => Kind::Paused, SLOWED => Kind::Slowed, _ => b.iter().map(|x| x.kind).filter(|k| *k < Kind::Slowed).max().unwrap_or_default() };
+        c.of[state as usize].push(name.clone());
+        c.jobs.extend(job.map(|j| (name.clone(), j.1)));
+        let note = match job {
+            Some(j) if j.1 < n => format!("{} of the {n} are background jobs{}", j.1, if low { ", at low priority as always" } else { "" }),
+            Some(_) => format!("A background job{}", if low { ", at low priority as always" } else { "" }),
+            None => String::new(),
+        };
+        c.look.progs.push(blocks::Prog { key, name, job: job.is_some(), done, note, state: Some(state), blocks: b });
+    }
+    c
+}
+/// Some names, and how many more there are.
+fn few(l: &[String], n: usize) -> String {
+    if l.len() <= n { l.join(", ") } else { format!("{} and {} more", l[..n].join(", "), l.len() - n) }
+}
+/// One tile over both columns: all programs that run, as big as what they use, in the colour of their state. A press
+/// on a job opens the jobs, on any other one what is changed; the keyboard and a screen reader have a control for each.
+fn programs(a: &App, h: f32) -> Node {
+    let st = status(a);
+    let c = crowd(a);
+    let all = c.look.progs.len();
+    let [_, changed, raised, moved, slowed, paused] = &c.of;
+    let low = f(&st["hold_state"]["low_priority"]) as usize;
+    let jobs = c.jobs.iter().map(|j| j.1).sum::<usize>() + c.more_jobs;
+    // the line under it is the key of its colours: each number has its place, so none ever moves another one
+    let counts = [(Kind::Left, all - slowed.len() - paused.len(), "normal"), (Kind::Slowed, slowed.len(), "slowed"), (Kind::Paused, paused.len(), "paused")];
+    let digits = all.to_string().len().max(3);
+    let (line, whole) = if all == 0 {
+        let t = if a.d.on && !a.d.tried { "no reading yet" } else { "no reading now" };
+        (text(t, XS, C::T2).one(), t.to_string())
+    } else {
+        let one = |(k, n, w): &(Kind, usize, &str)| {
+            let (fill, _, edge) = blocks::colours(*k);
+            let t = format!("{n} {w}");
+            let room = measure(&a.g, &format!("{} {w}", "0".repeat(digits)), XS, false).0.ceil() + 1.0;
+            let mark = draw(9.0, move |c, r, _| {
+                c.round(r, 2.0, fill);
+                if let Some(e) = edge {
+                    c.frame(r, 2.0, e, 1.25);
+                }
+            }).w(9.0).from(*k);
+            row(SP1, vec![mark.mid(), text(t, XS, C::T2).one().tab().mid()]).w(9.0 + SP1 + room)
+        };
+        (row(SP2, counts.iter().map(one).collect()), counts.iter().map(|x| format!("{} {}", x.1, x.2)).collect::<Vec<_>>().join(", "))
+    };
+    let some = c.look.progs.iter().any(|p| p.job);
+    let said = a.l.block.as_ref().map(|k| a.blocks.borrow().words(k)).filter(|w| !w.is_empty()).map_or(String::new(), |w| format!("{}. ", w.join(". ")));
+    let mine = |job: bool| a.on_blocks().filter(|j| *j == job).map_or("", |_| &said);
+    let list_: String = [(slowed, "Slowed"), (paused, "Paused"), (moved, "Moved to other cores"), (raised, "Raised to a higher priority"), (changed, "Changed")].iter().filter(|x| !x.0.is_empty()).map(|x| format!(" {}: {}.", x.1, few(x.0, 40))).collect();
+    let names = c.jobs.iter().map(|j| if j.1 > 1 { format!("{} {}", j.0, j.1) } else { j.0.clone() }).collect::<Vec<_>>().join(", ");
+    let blocks_ = a.blocks.clone();
+    let scene = a.scene.clone();
+    let spot = |i: usize, name: String| draw(0.0, |_, _, _| {}).id(format!("tile-{i}")).name(name).tag("key").click(move |a| open(a, i));
+    let mut pic = draw(h, move |c, _, _| {
+        if !scene.borrow().glides() {
+            blocks_.borrow().paint(c, scene.borrow().now());
+        }
+    }).from(1).id(super::super::BLOCKS);
+    pic.kids.push(spot(CHANGED, format!("{}Programs, {whole}.{list_} Open {}", mine(false), SHEETS[CHANGED].0)));
+    if some {
+        pic.kids.push(spot(JOBS, format!("{}Background jobs, {}: {names}{}. Open {}", mine(true), count(jobs, "job"), if c.more_jobs > 0 { format!(" and {} more", c.more_jobs) } else { String::new() }, SHEETS[JOBS].0)));
+    }
+    a.blocks.borrow_mut().next = Some(c.look);
+    // (no job runs: what the jobs have to say is still a press away)
+    let title = text("Programs", MD, C::T1).strong().one().star().mid();
+    let right = if some {
+        text(if low > 0 { format!("{} at low priority", count(low, "job")) } else { count(jobs, "job") }, XS, C::T2).one().hug().mid()
+    } else {
+        text("Background jobs", XS, C::T2).hug().pad(SP1, SP1, SP1, SP1).id(format!("tile-{JOBS}")).name(format!("Background jobs: none runs now. Open {}", SHEETS[JOBS].0)).click(|a| open(a, JOBS)).mid()
+    };
+    let head = row(SP2, vec![title, right]).top(SP1);
+    col(vec![pic, head, line]).bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, SP2).id(super::super::PROGRAMS).click(|a| {
+        let at = a.now.mouse.and_then(|(x, y)| a.blocks.borrow().hit(x, y));
+        let job = at.is_some_and(|k| a.blocks.borrow().is_job(&k));
+        open(a, if job { JOBS } else { CHANGED });
+    }).hits(|_, _| true)
 }
 /// The CPU over the last hour, a mark where Paceline helped, a dot for now.
 fn last_hour(a: &App, h: f32) -> Node {
@@ -971,7 +1139,7 @@ mod tests {
         assert!(rules::plan(&a, "python.exe", SLOWED).unwrap_err().contains("not read yet"));
         assert!(asked(usize::MAX).is_empty());
     }
-    /// The programs Paceline slowed keep their whole name, now and in an hour that is over.
+    /// The programs Paceline slowed keep their whole name.
     #[test]
     fn a_name_with_spaces_is_one_program() {
         let mut a = app();
@@ -979,18 +1147,6 @@ mod tests {
         a.d.reply["status"]["choke"]["now"] = json!({"ts": 1, "words": "the CPU is full (90%)", "calmed": calmed});
         let m = model(&a, R::new(0.0, 0.0, 600.0, 600.0));
         assert_eq!(words(&a, &m).1, "The CPU is full (90%). Paceline slowed Docker Desktop and Tool (x86) 2.1.");
-        // from the stored hour to the ring
-        let d = paceline::util::test_dir("around-names");
-        std::fs::create_dir_all(d.join("store")).unwrap();
-        let now = a.time();
-        let (h, day) = (local(now).h as usize, paceline::util::day_string(now as u64));
-        let t = hour_span(h, now).0 as u64;
-        std::fs::write(d.join("store").join(format!("samples-{day}.jsonl")), json!({"ts": t, "total": 60, "top": [["Docker Desktop.exe", 31], ["python.exe", 20]]}).to_string() + "\n").unwrap();
-        std::fs::write(d.join("store").join(format!("chokes-{day}.jsonl")), json!({"ts": t, "end": t + 5, "kinds": ["cpu"], "words": "w", "calmed": calmed}).to_string() + "\n").unwrap();
-        (a.l.hour, a.l.past) = (Some(h), Some(past(&d, h, now)));
-        let m = model(&a, R::new(0.0, 0.0, 600.0, 600.0));
-        let got: Vec<_> = m.progs.iter().map(|p| (p.name.as_str(), p.ring, (p.share * 100.0).round())).collect();
-        assert_eq!(got, [("Docker Desktop", SLOWED, 31.0), ("Python", NORMAL, 20.0), ("Tool (x86) 2.1", SLOWED, 0.0)]);
     }
     fn lay(a: &mut App, exe: &str, more: Value) {
         let mut p = a.d.procs.to_json();
@@ -1106,30 +1262,6 @@ mod tests {
             assert!((sum as f64 - real).abs() < 1e-4, "the sizes are the real shares: {sum} {real}");
         }
     }
-    /// An hour is told from its record; none says so; Now goes back; the arrows go through the day.
-    #[test]
-    fn an_hour_of_the_ring_and_back() {
-        let mut a = app();
-        let r = a.scene.borrow().r;
-        let full = (0..24).max_by_key(|h| a.d.day[*h].full).unwrap();
-        let empty = (0..24).find(|h| !a.d.day[*h].seen).unwrap();
-        let press = |a: &mut App, h: usize| {
-            let (t, far) = ((h as f32 + 0.5) / 24.0 * std::f32::consts::TAU, r.w.min(r.h) / 2.0 - 10.0);
-            a.now.mouse = Some((r.x + r.w / 2.0 + far * t.sin(), r.y + r.h / 2.0 - far * t.cos()));
-            a.press(orbit::DAY);
-        };
-        press(&mut a, full);
-        let o = read(&a);
-        assert!(a.l.hour == Some(full) && o.contains(&format!("Full {} times", a.d.day[full].full)) && o.contains("took the most") && a.rect("orb-now").is_some(), "{o}");
-        a.press("orb-now");
-        assert!(a.l.hour.is_none() && a.l.past.is_none() && read(&a).contains("Nothing waits."));
-        press(&mut a, empty);
-        let o = read(&a);
-        assert!(o.contains("Nothing is on record") && !o.contains("0%") && !o.contains("took the most"), "{o}");
-        a.look("", orbit::DAY);
-        assert!(key(&mut a, 0x27) && a.l.hour == Some((empty + 1) % 24));
-        assert!(key(&mut a, 0x1B) && a.l.hour.is_none() && !key(&mut a, 0x1B));
-    }
     /// What the page listed before is behind the tiles, each with its way back; and the tab closes it.
     #[test]
     fn all_of_the_old_page_is_behind_the_tiles() {
@@ -1147,7 +1279,7 @@ mod tests {
     #[test]
     fn no_tile_is_cut_off_at_the_usual_size() {
         let mut a = app();
-        for state in ["", "full", "helped", "many", "bare", "pressed", "undo", "hour"] {
+        for state in ["", "full", "helped", "many", "bare", "pressed", "undo"] {
             let mut b = app();
             if let Some(o) = a.d.reply["states"][state]["status"].as_object() {
                 o.iter().for_each(|(k, v)| b.d.reply["status"][k] = v.clone());
@@ -1155,7 +1287,6 @@ mod tests {
             match state {
                 "pressed" => b.press("orb-python.exe"),
                 "undo" => rules::move_to(&mut b, "python.exe", SLOWED),
-                "hour" => show_hour(&mut b, Some(9)),
                 _ => {}
             }
             b.build();
@@ -1175,13 +1306,14 @@ mod tests {
         a.d.ov = std::sync::Arc::new(ov);
         a.build();
     }
-    /// What a rule cannot end stays where it is and says why: a pause, and the low priority of a background job.
+    /// What a rule cannot end stays where it is and says why: a pause, and the low priority of a background job, which is how it
+    /// always runs.
     #[test]
     fn what_no_rule_ends_is_refused() {
         let mut a = app();
         open_rows(&mut a, vec![json!({"ts": 1, "exe": "python.exe", "pid": 5, "feature": "hold", "action": "suspend"}), json!({"ts": 1, "exe": "node.exe", "pid": 6, "feature": "jobs", "action": {"restrain": "full"}})]);
-        assert_eq!((on_ring(&a, "python.exe"), on_ring(&a, "node.exe")), (PAUSED, SLOWED));
-        for (key, ring, why) in [("python.exe", NORMAL, "is paused now"), ("python.exe", SLOWED, "is paused now"), ("node.exe", NORMAL, "one of your background jobs")] {
+        assert_eq!((on_ring(&a, "python.exe"), on_ring(&a, "node.exe")), (PAUSED, NORMAL));
+        for (key, ring, why) in [("python.exe", NORMAL, "is paused now"), ("python.exe", SLOWED, "is paused now"), ("node.exe", SLOWED, "one of your background jobs")] {
             let (ok, words) = pull(&mut a, key, ring, true);
             assert!(!ok && words.contains(why) && a.l.say == words && a.l.back.is_none(), "{key}: {words}");
         }
@@ -1305,7 +1437,7 @@ mod tests {
         a.press("row-proc:helper0.exe");
         assert!(a.rect("row-proc:helper0.exe").is_none());
     }
-    /// A reading that is missing is no good news, and a program that was slowed five times is one program.
+    /// A reading that is missing is no good news.
     #[test]
     fn nothing_is_said_that_was_not_read_or_counted() {
         let mut a = app();
@@ -1319,10 +1451,362 @@ mod tests {
         a.build();
         let o = read(&a);
         assert!(!o.contains("Calm") && o.contains("How long programs wait is not read now."), "{o}");
-        let p = Past { n: 5, full: 5, helped: 5, calmed: vec!["python.exe".into()], paused: 2, pauses: 3, ..Default::default() };
-        assert_eq!(did_then(&p).0, "Slowed 1 program, paused up to 2 jobs at a time");
-        assert_eq!(did_then(&Past { n: 5, full: 2, ..Default::default() }).0, "Paceline did not help");
-        assert_eq!(did_then(&Past { n: 5, ..Default::default() }).0, "Paceline did not have to help");
+    }
+    /// The tile "Programs": its line counts every program once, a job's low priority is no change, a press on a job opens the
+    /// jobs and on another block what is changed, and the keyboard reaches both with the words of each block.
+    #[test]
+    fn the_programs_tile_says_and_opens_what_the_two_did() {
+        let mut a = app();
+        let n = a.d.procs.groups.len();
+        a.d.reply["status"]["hold_state"]["low_priority"] = 29.into();
+        open_rows(&mut a, vec![json!({"ts": 1, "exe": "node.exe", "pid": 6, "n": 16, "feature": "jobs", "action": {"restrain": "full"}})]);
+        let says = |a: &App, slow: usize, still: usize| {
+            let o = read(a);
+            assert!(o.contains(&format!("{} normal", n - slow - still)) && o.contains(&format!("{slow} slowed")) && o.contains(&format!("{still} paused")) && o.contains("29 jobs at low priority"), "{o}");
+        };
+        says(&a, 0, 0);
+        let places = |a: &App| {
+            let mut v = vec![];
+            a.root.walk(&mut |n| {
+                if n.words().ends_with(" normal") || n.words().ends_with(" slowed") || n.words().ends_with(" paused") {
+                    v.push(n.r.x);
+                }
+                true
+            });
+            v
+        };
+        let was = places(&a);
+        open_rows(&mut a, vec![json!({"ts": 1, "exe": "chat.exe", "pid": 5, "feature": "calm", "reason": "game.exe runs and goes first", "action": {"restrain": "calm"}}), json!({"ts": 1, "exe": "browser.exe", "pid": 5, "feature": "restraint", "action": {"cpu_sets": [256, 257]}})]);
+        says(&a, 1, 0);
+        assert!(a.blocks.borrow().boxes().iter().any(|b| b.0.starts_with("browser.exe") && b.2 == Kind::Moved), "moved is normal, with an edge");
+        open_rows(&mut a, vec![json!({"ts": 1, "exe": "python.exe", "pid": 5, "feature": "hold", "reason": "game running (game.exe)", "action": "suspend"})]);
+        says(&a, 0, 1);
+        assert!(was.len() == 3 && was == places(&a), "no number moves another one");
+        // (what is pointed at, pressed and read out is what is seen: the change is over first)
+        let over = a.scene.borrow().now() + 2.0;
+        a.scene.borrow_mut().fixed = Some(over);
+        a.sync();
+        let key = |a: &App, exe: &str| a.blocks.borrow().boxes().iter().find(|b| b.0.starts_with(&format!("{exe}/")) || b.0 == exe).unwrap().0.clone();
+        let words = a.blocks.borrow().words(&key(&a, "python.exe")).join(" | ");
+        assert!(words.contains("of the CPU over the last minute") && words.contains("Paused: a game was running"), "{words}");
+        for (exe, sheet) in [("node.exe", JOBS), ("chat.exe", CHANGED)] {
+            let r = a.blocks.borrow().place(&key(&a, exe)).unwrap();
+            a.now.mouse = Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
+            a.press(super::super::super::PROGRAMS);
+            assert_eq!(a.l.sheet, Some(sheet), "{exe}");
+            a.press("sheet-close");
+        }
+        // the keyboard: a control for each, the arrows go through its blocks
+        for (id, job) in [("tile-3", true), ("tile-4", false)] {
+            assert!(a.stops().iter().any(|s| s == id));
+            a.look("", id);
+            assert!(key_(&mut a, 0x27) && key_(&mut a, 0x27));
+            let k = a.l.block.clone().unwrap();
+            assert_eq!(a.blocks.borrow().is_job(&k), job, "{k}");
+            a.build();
+            let mut name = String::new();
+            a.root.walk(&mut |n| {
+                if n.id == id {
+                    name = n.name.clone();
+                }
+                true
+            });
+            assert!(name.contains("over the last minute") && name.contains("Open "), "{name}");
+            assert!(key_(&mut a, 0x1B) && a.l.block.is_none());
+        }
+    }
+    fn key_(a: &mut App, k: u16) -> bool {
+        key(a, k)
+    }
+    /// Each choice around the orbit works out its own and nothing of the others, and says what it does not know.
+    #[test]
+    fn only_the_chosen_ring_is_worked_out() {
+        let mut a = app();
+        a.d.disk = Some(97.0);
+        let of = |a: &mut App, r: Ring| {
+            a.set_ring(r);
+            a.build();
+            outer(a)
+        };
+        let g = of(&mut a, Ring::Gauges);
+        assert_eq!(g.dials.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Graphics", "Graphics heat", "CPU heat", "Disk"]);
+        assert!(g.acts.is_empty() && g.dials[3].role == C::Warn && g.dials[3].said == "97%" && g.dials[2].role == C::Warn && g.dials[1].role == C::Cool);
+        // one heat has one colour, on the ring and in the numbers
+        for (t, role) in [(59.5, C::Warn), (61.0, C::Warn), (74.5, C::Warn), (79.0, C::Bad), (48.0, C::Cool)] {
+            a.d.reply["status"]["temp_cpu"] = t.into();
+            a.build();
+            assert_eq!((outer(&a).dials[2].role, charts::temp_role(t)), (role, role), "{t}");
+            assert!(read(&a).contains(&format!("CPU, {t:.0} °C")), "{t}");
+        }
+        let f_ = of(&mut a, Ring::Fullest);
+        assert!(f_.acts.is_empty() && f_.dials.len() == 1 && f_.dials[0].name == "Disk is busiest");
+        // an alike one does not take its place, a clearly fuller one does
+        a.d.disk = Some(80.0);
+        a.d.reply["status"]["cpu_total"] = 83.0.into();
+        a.build();
+        assert_eq!(outer(&a).dials[0].name, "Disk is busiest");
+        a.d.reply["status"]["cpu_total"] = 88.0.into();
+        a.build();
+        assert_eq!(outer(&a).dials[0].name, "CPU is fullest");
+        assert_eq!(of(&mut a, Ring::Nothing), Outer { ring: Ring::Nothing, ..Default::default() });
+        // no reading is no zero
+        a.d.disk = None;
+        a.d.reply["status"]["temp_gpu"] = Value::Null;
+        let g = of(&mut a, Ring::Gauges);
+        assert!(g.dials[1].value.is_none() && g.dials[1].said == "no reading" && g.dials[3].said == "no reading" && g.dials[0].value.is_some());
+    }
+    /// The last actions: at most eight, the newest first, one for all processes of a program; a press opens it, and
+    /// "Never slow" is there while it is in place.
+    #[test]
+    fn the_last_actions_are_read_and_opened() {
+        let mut a = app();
+        let now = a.time();
+        let row = |id: i64, ago: f64, exe: &str, kind: &str, action: Value| std::sync::Arc::new(super::super::super::history::JRow { id, ts: now - ago, pid: 100 + id as u32, n: 1, what: std::sync::Arc::new(super::super::super::history::What { kind: kind.into(), feature: "calm".into(), exe: exe.into(), reason: "game.exe runs and goes first".into(), action: std::sync::Arc::new(action), by_handle: false, who: exe.to_lowercase().into() }) });
+        let slow = || json!({"restrain": "calm"});
+        let mut ov = (*a.d.ov).clone();
+        ov.rows = (0..12).map(|i| row(i, 4000.0 - 60.0 * i as f64, &format!("old{i}.exe"), "live", slow())).collect();
+        ov.rows.extend([row(20, 200.0, "Chat.exe", "live", slow()), row(21, 199.0, "Chat.exe", "live", slow()), row(22, 90.0, "node.exe", "live", json!("suspend")), row(23, 20.0, "node.exe", "undo", json!("suspend"))]);
+        ov.open = vec![super::super::super::history::open_row(&json!({"ts": now - 200.0, "exe": "Chat.exe", "pid": 5, "feature": "calm", "action": slow()}))];
+        a.d.ov = std::sync::Arc::new(ov);
+        a.set_ring(Ring::Actions);
+        a.build();
+        let l = outer(&a).acts;
+        let said: Vec<String> = l.iter().map(|x| format!("{} {} {}", x.name, x.what, x.when)).collect();
+        assert_eq!(said[..4], ["Node normal now", "Node paused 1 min", "Chat slowed 3 min", "old11 slowed 55 min"].map(|s| s.replace("old11", "Old11")));
+        assert_eq!(l.len(), 8);
+        // every one of them is a control with its words, where it is drawn
+        let r = a.rect("orb-act:2").unwrap();
+        assert!(r.w > 90.0 && a.stops().iter().filter(|s| s.starts_with("orb-act:")).count() == 8);
+        a.press("orb-act:2");
+        let o = read(&a);
+        assert!(o.contains("Chat was slowed") && o.contains("game.exe runs and goes first") && a.rect("orb-act-never").is_some(), "{o}");
+        asked(usize::MAX);
+        a.press("orb-act-never");
+        assert_eq!(asked(usize::MAX), ["never chat.exe"]);
+        assert!(a.rect("orb-undo").is_some() && a.l.act.is_none());
+        a.press("orb-undo");
+        a.press("orb-act:0");
+        assert!(read(&a).contains("Node was put back to normal") && a.rect("orb-act-never").is_none());
+        assert!(key(&mut a, 0x1B) && a.l.act.is_none());
+    }
+    /// Other cores and a higher priority are told apart, on the ring, in its card and in the tile; the card says who takes it back,
+    /// and changes no rule.
+    #[test]
+    fn a_change_that_slows_nobody_is_named_and_left() {
+        let cores = || json!({"cpu_sets": [256, 257, 258]});
+        for (feature, action, title, said, why) in [
+            ("rules", cores(), "was moved to other cores", "Moved to other cores: Browser", "Your rule does this."),
+            ("rules", json!({"priority": "high"}), "got a higher priority", "Raised to a higher priority: Browser", "Your rule does this."),
+            ("rules", json!({"priority": "normal"}), "was changed", "Changed: Browser", "Your rule does this."),
+            ("restraint", cores(), "was moved to other cores", "Moved to other cores: Browser", "Paceline takes it back by itself"),
+            ("recording", json!({"priority": "above_normal"}), "got a higher priority", "Raised to a higher priority: Browser", "when the recording ends"),
+            ("learner", json!({"priority": "above_normal"}), "got a higher priority", "Raised to a higher priority: Browser", "when the game closes"),
+        ] {
+            let mut a = app();
+            journal(&mut a, &[(200.0, "browser.exe", "live", feature, action)], &[0]);
+            let name = |a: &App, id: &str| {
+                let mut t = String::new();
+                a.root.walk(&mut |n| {
+                    if n.id == id {
+                        t = n.name.clone();
+                    }
+                    true
+                });
+                t
+            };
+            assert!(name(&a, "tile-4").contains(said) && name(&a, "orb-browser.exe").contains("normal"), "{}", name(&a, "tile-4"));
+            let o = only_says(&mut a, 0);
+            assert!(o.contains(&format!("Browser {title}")) && o.contains(why) && !o.contains("It is over"), "{o}");
+            // it is not in place any more
+            open_rows(&mut a, vec![]);
+            assert!(only_says(&mut a, 0).contains("nothing of it is in place now"));
+        }
+    }
+    /// One state on the whole page: the orbit's ring and the tile's colour and count, also when a program's processes are in
+    /// several, and when your rule slows it before there is a row of that.
+    #[test]
+    fn a_program_has_one_state_on_the_page() {
+        let row = |feature: &str, action: Value, n: u32| json!({"ts": 1, "exe": "node.exe", "pid": 6, "n": n, "feature": feature, "reason": "x", "action": action});
+        let calm = || json!({"restrain": "calm"});
+        for (rows, ring, kind) in [
+            (vec![row("jobs", json!({"restrain": "full"}), 16)], NORMAL, Kind::Left),
+            (vec![row("jobs", json!({"priority": "normal"}), 1)], NORMAL, Kind::Left),
+            (vec![row("jobs", json!({"restrain": "full"}), 16), row("calm", calm(), 16)], SLOWED, Kind::Slowed),
+            (vec![row("rules", json!({"io_priority": "low"}), 16)], NORMAL, Kind::Changed),
+            (vec![row("calm", calm(), 5), row("hold", json!("suspend"), 2)], SLOWED, Kind::Slowed),
+            (vec![row("calm", calm(), 2), row("hold", json!("suspend"), 5)], PAUSED, Kind::Paused),
+            (vec![row("rules", json!({"cpu_sets": [256]}), 16), row("rules", json!({"priority": "high"}), 16)], NORMAL, Kind::Moved),
+        ] {
+            let mut a = app();
+            let what = format!("{rows:?}");
+            open_rows(&mut a, rows);
+            let c = crowd(&a);
+            let p = c.look.progs.iter().find(|p| p.key == "node.exe").unwrap();
+            assert_eq!((on_ring(&a, "node.exe"), p.state, c.of[kind as usize].contains(&p.name)), (ring, Some(kind), true), "{what}");
+        }
+        let mut a = app();
+        rules::move_to(&mut a, "python.exe", SLOWED);
+        a.build();
+        let c = crowd(&a);
+        let p = c.look.progs.iter().find(|p| p.key == "python.exe").unwrap();
+        assert!(on_ring(&a, "python.exe") == SLOWED && p.state == Some(Kind::Slowed) && p.blocks.iter().all(|b| b.kind == Kind::Slowed) && p.done == ["Slowed: your rule"]);
+    }
+    /// The journal as it was written, (seconds ago, program, kind, feature, action) with the newest last; the ones in `open` are
+    /// in place now. The page has the last actions around the orbit.
+    fn journal(a: &mut App, rows: &[(f64, &str, &str, &str, Value)], open: &[usize]) {
+        let now = a.time();
+        let l: Vec<_> = rows.iter().enumerate().map(|(i, (ago, exe, kind, feature, action))| std::sync::Arc::new(super::super::super::history::JRow { id: i as i64, ts: now - ago, pid: 90 + i as u32, n: 1, what: std::sync::Arc::new(super::super::super::history::What { kind: (*kind).into(), feature: (*feature).into(), exe: (*exe).into(), reason: "the CPU is full".into(), action: std::sync::Arc::new(action.clone()), by_handle: false, who: exe.to_lowercase().into() }) })).collect();
+        let mut ov = (*a.d.ov).clone();
+        ov.open = open.iter().map(|i| l[*i].clone()).collect();
+        ov.rows = l;
+        a.d.ov = std::sync::Arc::new(ov);
+        a.set_ring(Ring::Actions);
+        a.build();
+    }
+    fn add_rule(a: &mut App, r: Value) {
+        a.d.rules.as_mut().unwrap()["rules"].as_array_mut().unwrap().push(r);
+        a.build();
+    }
+    /// The words of the pressed action; it has nothing to press but History and Close, and nothing is asked of paceline.exe.
+    fn only_says(a: &mut App, i: usize) -> String {
+        a.press(&format!("orb-act:{i}"));
+        let mut l = vec![];
+        a.root.walk(&mut |n| {
+            if n.id.starts_with("orb-act-") {
+                l.push(n.id.clone());
+            }
+            true
+        });
+        assert_eq!(l, ["orb-act-more", "orb-act-close"], "{}", read(a));
+        assert!(asked(usize::MAX).is_empty());
+        let o = read(a);
+        a.press("orb-act-close");
+        o
+    }
+    /// Slowed, put back, slowed again: the card of the taking back says what it was, and offers nothing.
+    #[test]
+    fn the_card_of_a_take_back_offers_nothing() {
+        let mut a = app();
+        let calm = || json!({"restrain": "calm"});
+        journal(&mut a, &[(300.0, "Chat.exe", "live", "calm", calm()), (150.0, "Chat.exe", "undo", "calm", calm()), (20.0, "Chat.exe", "live", "calm", calm())], &[2]);
+        let o = only_says(&mut a, 1);
+        assert!(o.contains("Chat was put back to normal") && !o.contains("It is over"), "{o}");
+        assert!(only_says(&mut a, 2).contains("It is over: nothing of it is in place now."), "the first one was put back");
+    }
+    /// An action that is over stays over when a rule of the user slows the program now, and that rule is never touched from here.
+    #[test]
+    fn an_action_that_is_over_leaves_the_users_rule_alone() {
+        let mut a = app();
+        add_rule(&mut a, json!({"name": "chat.exe", "kind": "custom", "from": "app", "gets": ["Below normal priority"], "priority": "below_normal", "cpu_set": null, "never_slowed": false}));
+        let calm = || json!({"restrain": "calm"});
+        journal(&mut a, &[(7200.0, "Chat.exe", "live", "calm", calm()), (7000.0, "Chat.exe", "undo", "calm", calm()), (100.0, "Chat.exe", "live", "rules", json!({"priority": "below_normal"}))], &[2]);
+        assert_eq!(on_ring(&a, "chat.exe"), SLOWED);
+        assert!(only_says(&mut a, 2).contains("It is over: nothing of it is in place now."));
+        assert!(only_says(&mut a, 0).contains("Your rule does this. Your rules can change it."));
+        // Paceline slows one that has a rule of yours, its own or for a pattern: a new rule would change what yours does
+        for name in ["chat.exe", "ch*.exe"] {
+            let mut a = app();
+            add_rule(&mut a, json!({"name": name, "kind": "custom", "from": "imported", "gets": ["High priority"], "priority": "high", "cpu_set": null, "never_slowed": false}));
+            journal(&mut a, &[(20.0, "Chat.exe", "live", "restraint", calm())], &[0]);
+            assert!(only_says(&mut a, 0).contains(&format!("Your rule for {name} counts here. Your rules can change it.")));
+        }
+    }
+    /// A rule that lowers only the disk priority slows nobody: it is named for what it is, and the program's card leads to it.
+    #[test]
+    fn a_low_disk_priority_is_no_slowing_and_its_rule_can_be_reached() {
+        for (name, prio) in [("chat.exe", Value::Null), ("chat.exe", "high".into()), ("ch*.exe", Value::Null)] {
+            let mut a = app();
+            add_rule(&mut a, json!({"name": name, "kind": "custom", "from": "imported", "gets": ["low disk priority"], "priority": prio, "cpu_set": null, "never_slowed": false}));
+            journal(&mut a, &[(200.0, "Chat.exe", "live", "rules", json!({"io_priority": "low"}))], &[0]);
+            let c = crowd(&a);
+            assert!(on_ring(&a, "chat.exe") == NORMAL && c.of[Kind::Slowed as usize].is_empty() && c.of[Kind::Changed as usize] == ["Chat"], "{name}");
+            let o = only_says(&mut a, 0);
+            assert!(o.contains("Chat was changed") && o.contains("Set to low disk priority") && !o.contains("Chat was slowed"), "{o}");
+            a.press("orb-chat.exe");
+            let o = read(&a);
+            assert!(o.contains("Normal. ") && o.to_lowercase().contains("low disk priority"), "{o}");
+            a.press("orb-rules");
+            assert_eq!(a.page, RULES);
+        }
+        // never slowed as well: the rule keeps its other part, in words too
+        let mut a = app();
+        add_rule(&mut a, json!({"name": "chat.exe", "kind": "custom", "from": "imported", "gets": ["low disk priority"], "priority": null, "cpu_set": null, "never_slowed": false}));
+        open_rows(&mut a, vec![json!({"ts": 1, "exe": "Chat.exe", "pid": 5, "feature": "calm", "action": {"restrain": "calm"}})]);
+        rules::move_to(&mut a, "chat.exe", NORMAL);
+        a.build();
+        a.press("orb-chat.exe");
+        assert!(read(&a).contains("Low disk priority, never slowed.") && a.rect("orb-rules").is_some(), "{}", read(&a));
+    }
+    /// What Paceline itself slows now: the one button says that a rule is written, and the page says where it is.
+    #[test]
+    fn a_slowed_program_is_never_slowed_again_only_by_a_button_that_says_so() {
+        let mut a = app();
+        journal(&mut a, &[(100.0, "Chat.exe", "live", "calm", json!({"restrain": "calm"})), (99.0, "Chat.exe", "live", "calm", json!({"cpu_sets": [256, 257]}))], &[0, 1]);
+        a.press("orb-act:1");
+        let mut l = vec![];
+        a.root.walk(&mut |n| {
+            if n.id == "orb-act-never" {
+                l.push((n.name.clone(), n.words()));
+            }
+            true
+        });
+        assert!(l.len() == 1 && l[0].0 == "Never slow Chat" && l[0].1.contains("Never slow Chat") && !read(&a).contains("Undo"), "{l:?}");
+        a.press("orb-act-never");
+        assert_eq!(asked(usize::MAX), ["never chat.exe"]);
+        let o = read(&a);
+        assert!(o.contains("Chat is never slowed from now on") && o.contains("It is in Your rules now. You can take it back there."), "{o}");
+        a.press("orb-undo");
+        assert_eq!(asked(usize::MAX), ["remove chat.exe"]);
+        // moved to other cores only, paused, slowed for a part no rule ends, a background job: no such button
+        for (rows, why) in [
+            (vec![("calm", json!({"cpu_sets": [256, 257]}))], "Paceline takes it back by itself"),
+            (vec![("hold", json!("suspend"))], "a rule does not end a pause"),
+            (vec![("learner", json!({"priority": "below_normal"}))], "when the game closes"),
+            (vec![("learner", json!({"priority": "normal"})), ("calm", json!({"restrain": "calm"}))], "more than slow it"),
+            (vec![("jobs", json!({"restrain": "full"})), ("calm", json!({"restrain": "calm"}))], "one of your background jobs"),
+        ] {
+            let mut a = app();
+            let n = rows.len();
+            journal(&mut a, &rows.into_iter().map(|(f, x)| (50.0, "Chat.exe", "live", f, x)).collect::<Vec<_>>(), &(0..n).collect::<Vec<_>>());
+            let o = only_says(&mut a, 0);
+            assert!(o.contains(why), "{why}: {o}");
+        }
+    }
+    /// A process that was just slowed and is not in the list of processes yet: one is slowed, for the reason it has, and no rule is
+    /// named that nobody made.
+    #[test]
+    fn a_process_the_list_does_not_know_yet_is_one() {
+        for exe in ["python.exe", "helper0.exe"] {
+            let mut a = app();
+            let mut p = (*a.d.procs).clone();
+            let g = p.groups.iter_mut().find(|g| g.name == exe).unwrap();
+            (g.pids, g.each) = ((0..g.count as u32).map(|i| 700 + i).collect(), vec![0.1; g.count]);
+            a.d.procs = std::sync::Arc::new(p);
+            let row = |pid: u32| json!({"ts": 1, "exe": exe, "pid": pid, "feature": "calm", "reason": "the CPU is full", "action": {"restrain": "calm"}});
+            for rows in [vec![row(9999)], vec![row(9998), row(9999)], vec![row(9999), row(700)]] {
+                open_rows(&mut a, rows);
+                let c = crowd(&a);
+                let p = c.look.progs.iter().find(|p| p.key == exe).unwrap();
+                assert_eq!((p.blocks.iter().filter(|b| b.kind == Kind::Slowed).count(), p.done.as_slice()), (1, &["Slowed down a little: the CPU is full".to_string()][..]), "{exe}");
+                assert!(!rules::slows(&a, exe) && on_ring(&a, exe) == SLOWED);
+            }
+        }
+    }
+    /// However many ways lead to it (the program in the middle, a rule of yours), the page has one count of the slowed ones.
+    #[test]
+    fn the_page_has_one_count_of_slowed_programs() {
+        for full in [false, true] {
+            let mut a = app();
+            a.d.reply["status"]["choke"]["held"] = 9.into();
+            if full {
+                a.d.reply["status"]["choke"]["now"] = json!({"ts": 5, "words": "the CPU is full (90%)", "calmed": ["editor.exe (6 processes): 31% CPU", "chat.exe: 20% CPU", "gone.exe: 9% CPU", "old.exe: 9% CPU"], "paused": 0});
+            }
+            add_rule(&mut a, json!({"name": "python.exe", "kind": "custom", "from": "app", "gets": ["Below normal priority"], "priority": "below_normal", "cpu_set": null, "never_slowed": false}));
+            let row = |exe: &str| json!({"ts": 1, "exe": exe, "pid": 5, "feature": "calm", "action": {"restrain": "calm"}});
+            open_rows(&mut a, vec![row("editor.exe"), row("chat.exe"), row("ended.exe")]);
+            let o = read(&a);
+            assert!(o.contains("3 slowed") && o.contains("3 programs run slowed") && !o.contains("Slowed 4") && !o.contains("2 more") && !o.contains("2 programs") && !o.contains("4 programs"), "{o}");
+        }
     }
     /// Nothing is made up without readings.
     #[test]

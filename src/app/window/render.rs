@@ -80,6 +80,7 @@ impl Set {
             (a.d.day, a.d.full) = (self.store.hours(&self.dir, t), self.store.episodes(&self.dir, t));
         }
         a.l.sheet = if s.page == OVERVIEW { sheet_of(s.name) } else { None };
+        a.d.disk = self.reply.as_ref().and_then(|r| r["disk"].as_f64());
         a
     }
     fn shot(&mut self, s: Shot) {
@@ -213,6 +214,7 @@ pub fn all(out: &Path, fixture: Option<&str>) -> i32 {
 fn orbit_states(s: &mut Set) {
     let own = |k: &'static str| move |a: &mut App| {
         let o = a.d.reply["states"][k].clone();
+        a.d.disk = o["disk"].as_f64();
         o["status"].as_object().into_iter().flatten().for_each(|(k, v)| a.d.reply["status"][k] = v.clone());
         if o["procs"].is_object() {
             a.d.procs = Arc::new(Usage::from_json(&o["procs"]));
@@ -250,20 +252,42 @@ fn orbit_states(s: &mut Set) {
             a.paceline = |_| crate::rules::Reply { ok: true, ..Default::default() };
             rules::move_to(a, "python.exe", orbit::SLOWED);
         })),
-        ("orbit-hour", Box::new(|a| {
-            let h = a.d.day.iter().enumerate().max_by_key(|x| x.1.full).map_or(0, |x| x.0);
-            around::show_hour(a, Some(h));
+        ("orbit-ring-fullest", Box::new(|a| a.l.ring = ring::Ring::Fullest)),
+        ("orbit-ring-fullest-full", Box::new(|a| {
+            own("full")(a);
+            a.l.ring = ring::Ring::Fullest;
         })),
-        ("orbit-hour-empty", Box::new(|a| {
-            let h = a.d.day.iter().position(|h| !h.seen).unwrap_or(0);
-            around::show_hour(a, Some(h));
+        ("orbit-ring-actions", Box::new(done)),
+        ("orbit-ring-actions-none", Box::new(|a| a.l.ring = ring::Ring::Actions)),
+        ("orbit-ring-action-pressed", Box::new(|a| {
+            done(a);
+            a.build();
+            a.press("orb-act:1");
+        })),
+        ("orbit-ring-nothing", Box::new(|a| a.l.ring = ring::Ring::Nothing)),
+        ("orbit-programs-0", Box::new(|a| crowd(a, 129, 0))),
+        ("orbit-programs-14", Box::new(|a| crowd(a, 129, 14))),
+        ("orbit-programs-60", Box::new(|a| crowd(a, 129, 60))),
+        ("orbit-programs-all", Box::new(|a| crowd(a, 129, 129))),
+        ("orbit-programs-400", Box::new(|a| crowd(a, 400, 30))),
+        ("orbit-programs-3", Box::new(|a| crowd(a, 3, 1))),
+        ("orbit-programs-pointed", Box::new(|a| {
+            crowd(a, 129, 14);
+            a.build();
+            let k = a.blocks.borrow().beside(false, None, 1);
+            a.l.block = k;
+        })),
+        ("orbit-programs-keyboard", Box::new(|a| {
+            crowd(a, 129, 14);
+            a.look("", "tile-3");
         })),
         ("orbit-keyboard", Box::new(|a| a.look("tile-0", "orb-python.exe"))),
-        ("orbit-keyboard-day", Box::new(|a| a.look("on-off", orbit::DAY))),
     ];
     for (n, t) in &states {
         for (dark, w, dpi) in [(true, WIN_W, 96.0), (true, WIN_W, 120.0), (true, WIN_W, 144.0), (true, NARROW, 96.0), (true, SMALLEST, 96.0), (true, 720.0, 96.0), (true, 900.0, 96.0), (true, 1400.0, 96.0), (false, WIN_W, 96.0), (false, NARROW, 96.0)] {
             let main = matches!(*n, "orbit-calm" | "orbit-full" | "orbit-helped" | "orbit-off" | "orbit-not-running");
+            // (the tile "Programs" at its narrowest and at every scale too)
+            let main = main || *n == "orbit-programs-14" || *n == "orbit-programs-400" || n.starts_with("orbit-ring-");
             if main || w == WIN_W && dpi == 96.0 && dark || w == NARROW && dark {
                 s.shot(Shot { name: n, page: OVERVIEW, dark, w, dpi, range: 1, off: false, tweak: Some(t.as_ref()) });
             }
@@ -275,6 +299,29 @@ fn orbit_states(s: &mut Set) {
             s.shot(Shot { name: n, page: DETAILS, dark, w, dpi, range: 1, off: false, tweak: t });
         }
     }
+}
+/// The last things Paceline did, around the orbit.
+fn done(a: &mut App) {
+    a.l.ring = ring::Ring::Actions;
+    let now = a.time();
+    let l = [("Browser.exe", "undo", 20.0), ("Python.exe", "live", 100.0), ("Antimalware service.exe", "live", 400.0), ("Music.exe", "undo", 900.0), ("Node.exe", "live", 1500.0), ("Chat.exe", "undo", 2100.0), ("Editor.exe", "live", 3500.0), ("Sync.exe", "live", 9000.0), ("Mail.exe", "live", 20_000.0)];
+    let mut ov = (*a.d.ov).clone();
+    ov.rows = l.iter().enumerate().map(|(i, (e, k, ago))| Arc::new(super::history::JRow { id: 100 - i as i64, ts: now - ago, pid: 9, n: 1, what: Arc::new(super::history::What { kind: (*k).into(), feature: "calm".into(), exe: (*e).into(), reason: "game.exe runs and goes first".into(), action: Arc::new(if i % 4 == 2 { json!("suspend") } else if i == 6 { json!({"cpu_sets": [256, 257]}) } else { json!({"restrain": "calm"}) }), by_handle: false, who: e.to_lowercase().into() }) })).collect();
+    ov.open = vec![super::history::open_row(&json!({"ts": now - 100.0, "exe": "python.exe", "pid": 9, "feature": "calm", "reason": "game.exe runs and goes first", "action": {"restrain": "calm"}}))];
+    a.d.ov = Arc::new(ov);
+}
+/// So many programs at once, some of them with many processes, and so many of them changed.
+fn crowd(a: &mut App, n: usize, changed: usize) {
+    let names = ["browser.exe", "node.exe", "editor.exe", "cargo.exe", "chat.exe", "python.exe", "music.exe", "msmpeng.exe", "mail.exe", "sync.exe"];
+    let groups: Vec<Value> = (0..n).map(|i| json!({"name": if i < 10 { names[i].to_string() } else { format!("app{i}.exe") }, "path": null, "path_why": "", "priority": "Normal", "cat": "apps", "count": match i { 0 => 14, 1 => 31, 5 => 7, i if i % 9 == 8 => 3, _ => 1 }, "locked": 0, "cores": 2.4 / (1.0 + i as f64).powf(1.2), "ram_mb": 200})).collect();
+    let mut p = a.d.procs.to_json();
+    p["groups"] = groups.into();
+    a.d.procs = Arc::new(Usage::from_json(&p));
+    let kinds = [json!({"restrain": "calm"}), json!({"restrain": "calm"}), json!({"cpu_sets": [256, 257, 258]}), json!("suspend")];
+    let mut ov = (*a.d.ov).clone();
+    ov.open = (0..changed).map(|k| super::history::open_row(&json!({"ts": 1, "exe": a.d.procs.groups[(k * 7 + 2) % n].name, "pid": 9, "n": 1 + k % 5, "feature": if k % 4 == 3 { "hold" } else { "calm" }, "reason": "a game runs and goes first", "action": kinds[k % 4]}))).collect();
+    a.d.ov = Arc::new(ov);
+    a.d.reply["status"]["hold_state"]["low_priority"] = 53.into();
 }
 /// A program held over a ring, as with the mouse.
 fn pull(a: &mut App, key: &str, ring: usize) {

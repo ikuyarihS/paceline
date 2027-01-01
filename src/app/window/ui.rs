@@ -34,7 +34,11 @@ pub enum C { Bg, S1, S2, S3, Line, Ctrl, T1, T2, T3, Acc, OnAcc, Watch, Warn, Ba
     Disc, DiscAcc, HeartWarn, HeartAcc,
     /// the state of a program, on the orbit and in the tile "Programs": normal, slowed or held back, and what is written on
     /// them; paused, what is written on it, and the thin line around it
-    Run, Slow, OnRun, Held, OnHeld, Edge, Rgb(u32) }
+    Run, Slow, OnRun, Held, OnHeld, Edge,
+    /// the tile "Programs": what goes first with what is written on it and its edge, what is lowered with its edge, the
+    /// specks of what is normal and lowered, the water at the top and at the bottom, its surface, the sand with its edge, the
+    /// lines to the anchors, the air, and a paused program as a stone with its edge
+    First, OnFirst, FirstEdge, Low, LowEdge, DotRun, DotLow, WaterTop, WaterDeep, Wave, Sand, SandEdge, Rope, Air, Stone, StoneEdge, Rgb(u32) }
 impl C {
     #[rustfmt::skip]
     pub fn rgb(self, dark: bool) -> u32 {
@@ -47,7 +51,11 @@ impl C {
             C::Cool => (0x3c5468, 0xd3dee8), C::Gpu => (0xa33a93, 0xe39bd6), C::Gpu2 => (0x6a45c2, 0xb397ff),
             C::CatSystem => (0x5886cd, 0x4287c6), C::CatSecurity => (0xb3781b, 0xd29559), C::CatJobs => (0x6e3015, 0xb05424), C::CatGames => (0x572b83, 0xbebde8),
             C::Disc => (0xd3dbe2, 0x39434c), C::DiscAcc => (0xb9d8f1, 0x1b3f5b), C::HeartWarn => (0xf7dfb0, 0x4a3312), C::HeartAcc => (0xcfe5f7, 0x1b3447),
-            C::Run => (0x5490c4, 0x3c78ac), C::Slow => (0x76828b, 0x5e6973), C::OnRun => (0x13181c, 0xffffff), C::Held => (0x39434c, 0x1d2226), C::OnHeld => (0xffffff, 0xffffff), C::Edge => (0x5f6a74, 0x7f8c97), C::Rgb(v) => (v, v),
+            C::Run => (0x5490c4, 0x3c78ac), C::Slow => (0x76828b, 0x5e6973), C::OnRun => (0x13181c, 0xffffff), C::Held => (0x39434c, 0x1d2226), C::OnHeld => (0xffffff, 0xffffff), C::Edge => (0x5f6a74, 0x7f8c97), 
+            C::First => (0x8cc4f2, 0x5fa9e6), C::OnFirst => (0x13181c, 0x08222f), C::FirstEdge => (0x0b4f86, 0xffffff), C::Low => (0x2f5a80, 0x23435f), C::LowEdge => (0x1f3f5c, 0x5d8db5),
+            C::DotRun => (0x3a75a8, 0x5c9bd1), C::DotLow => (0x274d70, 0x5585ae), C::WaterTop => (0xd6e8f6, 0x1d3f5a), C::WaterDeep => (0xbcd4e6, 0x0f171e), C::Wave => (0x5490c4, 0x5490c4),
+            C::Sand => (0xe2dccf, 0x33383a), C::SandEdge => (0xb9ae98, 0x5a6164), C::Rope => (0x4a6a84, 0x6f94b3), C::Air => (0x3f7cb0, 0xbfe3ff),
+            C::Stone => (0x1d2226, 0x1d2226), C::StoneEdge => (0x8a959e, 0x8a959e), C::Rgb(v) => (v, v),
         };
         if dark { d } else { l }
     }
@@ -363,6 +371,48 @@ impl<'a> Canvas<'a> {
         let Some(g) = self.path(&(0..=n).map(at).collect::<Vec<_>>(), false) else { return };
         unsafe { self.rt.DrawGeometry(&g, self.b(c, 1.0), w, None) };
     }
+    /// A box whose colour goes from `from` at its top to `to` at its bottom, with round lower corners.
+    pub fn shade(&self, r: R, rad: f32, from: C, to: C, a: f32) {
+        let color = |c: C| {
+            let v = c.rgb(self.dark);
+            let k = |s: u32| (v >> s & 255) as f32 / 255.0;
+            D2D1_COLOR_F { r: k(16), g: k(8), b: k(0), a }
+        };
+        unsafe {
+            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: color(from) }, D2D1_GRADIENT_STOP { position: 1.0, color: color(to) }];
+            let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: 0.0, y: r.y }, endPoint: D2D_POINT_2F { x: 0.0, y: r.bottom() } };
+            let Ok(s) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let Ok(b) = self.rt.CreateLinearGradientBrush(&line, None, &s) else { return };
+            self.clip(r, || self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: R::new(r.x, r.y - 2.0 * rad, r.w, r.h + 2.0 * rad).f(), radiusX: rad, radiusY: rad }, &b));
+        }
+    }
+    /// Draws a picture that has its (0, 0) at `at`, turned (degrees) and sized about it, see-through by `a`. `area`: its own
+    /// box; `clip`: what is seen of the page.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put(&self, at: (f32, f32), turn: f32, size: f32, a: f32, clip: Option<R>, area: R, f: &dyn Fn(&Canvas)) {
+        unsafe {
+            let mut was = Matrix3x2::default();
+            self.rt.GetTransform(&mut was);
+            if let Some(r) = clip {
+                self.rt.PushAxisAlignedClip(&r.f(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            let (s, c) = turn.to_radians().sin_cos();
+            let m = Matrix3x2 { M11: size * c, M12: size * s, M21: -size * s, M22: size * c, M31: at.0, M32: at.1 };
+            self.rt.SetTransform(&(m * was));
+            let layer = if a < 0.996 { self.rt.CreateLayer(None).ok() } else { None };
+            if let Some(l) = &layer {
+                self.rt.PushLayer(&D2D1_LAYER_PARAMETERS { contentBounds: area.f(), geometricMask: std::mem::ManuallyDrop::new(None), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2::identity(), opacity: a, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE }, l);
+            }
+            f(self);
+            if layer.is_some() {
+                self.rt.PopLayer();
+            }
+            self.rt.SetTransform(&was);
+            if clip.is_some() {
+                self.rt.PopAxisAlignedClip();
+            }
+        }
+    }
     pub fn clip(&self, r: R, f: impl FnOnce()) {
         unsafe { self.rt.PushAxisAlignedClip(&r.f(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
         f();
@@ -383,6 +433,11 @@ impl<'a> Canvas<'a> {
     pub fn layout_a(&self, l: &IDWriteTextLayout, x: f32, y: f32, c: C, a: f32) {
         unsafe { self.rt.DrawTextLayout(D2D_POINT_2F { x, y }, l, self.b(c, a), D2D1_DRAW_TEXT_OPTIONS_NONE) };
     }
+}
+/// `v` between two bounds that are worked out. Where the most is less than the least, for lack of room or by rounding, it is
+/// the least. (`f32::clamp` ends the program then: it is only for bounds that are fixed numbers.)
+pub fn within(v: f32, least: f32, most: f32) -> f32 {
+    v.min(most).max(least)
 }
 /// The width and height of one line of text (for charts that plan before they draw).
 pub fn measure(g: &Gfx, s: &str, size: f32, strong: bool) -> (f32, f32) {

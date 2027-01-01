@@ -8,6 +8,7 @@ mod access;
 pub mod acted;
 pub mod blocks;
 mod charts;
+pub mod choice;
 pub mod data;
 pub mod fmt;
 pub mod glide;
@@ -19,6 +20,7 @@ pub mod render;
 pub mod ring;
 pub mod seen;
 pub mod ui;
+mod water;
 
 use crate::base::*;
 use data::Data;
@@ -124,6 +126,9 @@ pub struct Local {
     /// what stands around the orbit, and the action of it that was pressed
     pub ring: ring::Ring,
     pub act: Option<ring::Act>,
+    /// how the tile "Programs" shows them, and how the first page is laid out
+    pub tile: choice::Tile,
+    pub layout: choice::Page,
 }
 
 /// What must run outside the drawing thread's borrow: a menu or a dialog has a message loop of its own.
@@ -192,6 +197,18 @@ pub struct App {
     tipped: std::cell::Cell<Option<R>>,
     /// another ring came around the orbit: what was there before, until when it fades
     swap: Option<(f64, Vec<glide::Layer>)>,
+    /// the same for another look of the tile "Programs"; and for another layout of the page: all of the window as it was, for
+    /// a page moved down by so much
+    tile_swap: Option<(f64, Vec<glide::Layer>)>,
+    veil: Option<(f64, Vec<glide::Layer>, f32)>,
+    /// the size and the scale of the window the tile was laid out for
+    framed: ((i32, i32), u32),
+    /// the orbit is on the page
+    stands: bool,
+    /// the next step of the water is to be drawn by this program
+    ripple: bool,
+    /// when this program drew the last step of the water
+    rippled: f64,
     /// how full each room of the Details page is drawn (pages/details.rs `rooms`)
     pub levels: Rc<RefCell<Vec<f32>>>,
     moved: Vec<orbit::Mover>,
@@ -231,6 +248,20 @@ impl Back {
             let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
             Back { dc, bmp, was: SelectObject(dc, bmp), size: (w, h) }
         }
+    }
+    /// The same picture once more, with nothing to see through.
+    fn copy(&self) -> Back {
+        let b = Back::new(self.size.0, self.size.1);
+        let n = (self.size.0.max(1) * self.size.1.max(1)) as usize;
+        unsafe {
+            BitBlt(b.dc, 0, 0, self.size.0, self.size.1, self.dc, 0, 0, SRCCOPY);
+            GdiFlush();
+            let mut m: BITMAP = std::mem::zeroed();
+            if GetObjectW(b.bmp, std::mem::size_of::<BITMAP>() as i32, &mut m as *mut _ as _) != 0 && !m.bmBits.is_null() {
+                std::slice::from_raw_parts_mut(m.bmBits as *mut u8, n * 4).chunks_exact_mut(4).for_each(|p| p[3] = 255);
+            }
+        }
+        b
     }
     /// What is drawn in it: BGRX, the top line first.
     fn pixels(&self) -> Vec<u8> {
@@ -291,7 +322,7 @@ impl App {
         let g = Gfx::new().expect("Windows' drawing (Direct2D) did not start");
         // a window opens before its reader has read the files (data.rs)
         let ov = std::sync::Arc::new(history::Overview { unread: !headless, ..Default::default() });
-        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: SHOWN_H, scroll: 0.0, height: 0.0, page: 0, d: Data { ov, ..Default::default() }, l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, explorer: if headless { || Err("no window, no restart".into()) } else { || paceline::explorer::restart(&root(), "button") }, back: None, front: None, dirty: Area::default(), stale: Area::default(), seen: Area::default(), hidden: false, scene: Default::default(), blocks: Default::default(), stage: None, make: if headless { |_| Err("no window".into()) } else { glide::dwm }, again: 0.0, made: f64::MIN, shown: vec![], orbs: 0, down: 0.0, live: false, tile_live: false, retile: false, laid_for: 0, fresh: true, nudge: false, planned: 0.0, saving: if headless { |_| None } else { glide::saving }, steps: None, film: false, tipped: Default::default(), swap: None, levels: Default::default(), moved: vec![], laid: vec![], looks: vec![], stepped: None, from: None, drawn: (0, 0), paceline: if headless { |_| crate::rules::Reply { err: "no window, no change".into(), ..Default::default() } } else { crate::rules::run } }
+        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: SHOWN_H, scroll: 0.0, height: 0.0, page: 0, d: Data { ov, ..Default::default() }, l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, explorer: if headless { || Err("no window, no restart".into()) } else { || paceline::explorer::restart(&root(), "button") }, back: None, front: None, dirty: Area::default(), stale: Area::default(), seen: Area::default(), hidden: false, scene: Default::default(), blocks: Default::default(), stage: None, make: if headless { |_| Err("no window".into()) } else { glide::dwm }, again: 0.0, made: f64::MIN, shown: vec![], orbs: 0, down: 0.0, live: false, tile_live: false, retile: false, laid_for: 0, fresh: true, nudge: false, planned: 0.0, saving: if headless { |_| None } else { glide::saving }, steps: None, film: false, tipped: Default::default(), swap: None, tile_swap: None, veil: None, framed: ((0, 0), 0), stands: false, ripple: false, rippled: f64::MIN, levels: Default::default(), moved: vec![], laid: vec![], looks: vec![], stepped: None, from: None, drawn: (0, 0), paceline: if headless { |_| crate::rules::Reply { err: "no window, no change".into(), ..Default::default() } } else { crate::rules::run } }
     }
     /// The width of a card's content on this page.
     pub fn inner(&self) -> f32 {
@@ -359,6 +390,18 @@ impl App {
         let Some(r) = self.rect(BLOCKS) else { return };
         let (t, still) = (self.scene.borrow().now(), self.scene.borrow().still);
         let Some(l) = self.blocks.borrow_mut().next.take() else { return };
+        self.blocks.borrow_mut().k = self.dpi / 96.0;
+        // (a card came or went: the picture is as high as the room it has now)
+        let was = self.blocks.borrow().r;
+        if was.w > 0.0 && was != r && self.veil.is_none() && self.front.as_ref().is_some_and(|f| f.size == self.size) && self.framed == (self.size, self.dpi.to_bits()) {
+            self.cover();
+        }
+        self.framed = (self.size, self.dpi.to_bits());
+        // another look comes in over the one that is there
+        if self.scene.borrow().glides() && self.on_orbit() && self.veil.is_none() && l.tile != self.blocks.borrow().tile() {
+            let old = self.shown.iter().skip(self.orbs).filter(|x| x.key.starts_with("blocks ")).map(|x| x.held(t)).collect::<Vec<_>>();
+            self.tile_swap = (!old.is_empty()).then_some((t, old));
+        }
         if self.blocks.borrow_mut().take(&self.g, l, r, t, still) {
             self.film = self.blocks.borrow().runs(t);
             if !self.scene.borrow().glides() {
@@ -372,7 +415,16 @@ impl App {
     }
     /// The orbit takes what the page was built from.
     fn take_scene(&mut self) {
-        let Some(r) = self.rect(STAGE) else { return };
+        let r = self.rect(STAGE);
+        self.stands = r.is_some();
+        let Some(r) = r else {
+            // (a layout without the orbit)
+            let mut s = self.scene.borrow_mut();
+            (s.next, s.r, s.hold) = (None, R::default(), false);
+            drop(s);
+            self.fresh = true;
+            return self.place();
+        };
         self.fresh = true;
         let due = {
             let mut s = self.scene.borrow_mut();
@@ -527,6 +579,28 @@ impl App {
             (id > 0).then(|| Box::new(move |a: &mut App| pick(a, id as usize - 1)) as Box<dyn FnOnce(&mut App)>)
         }));
     }
+    /// The same for a few lists in one, each with its own choice; `pick` gets the list and the number in it.
+    pub fn choose_of(&mut self, at: &str, lists: Vec<(Vec<String>, usize)>, pick: impl Fn(&mut App, usize, usize) + 'static) {
+        let r = self.rect(at).unwrap_or_default();
+        let k = self.dpi / 96.0;
+        let (h, x, y) = (self.hwnd, (r.x * k) as i32, ((r.bottom() + 2.0 - self.scroll) * k) as i32);
+        self.later.push(Box::new(move || unsafe {
+            let m = CreatePopupMenu();
+            for (j, (items, now)) in lists.iter().enumerate() {
+                if j > 0 {
+                    AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+                }
+                for (i, t) in items.iter().enumerate() {
+                    AppendMenuW(m, MF_STRING | if i == *now { MF_CHECKED } else { 0 }, j * 100 + i + 1, ids(t).as_ptr());
+                }
+            }
+            let mut p = POINT { x, y };
+            ClientToScreen(h as HWND, &mut p);
+            let id = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, h as HWND, std::ptr::null());
+            DestroyMenu(m);
+            (id > 0).then(|| Box::new(move |a: &mut App| pick(a, (id as usize - 1) / 100, (id as usize - 1) % 100)) as Box<dyn FnOnce(&mut App)>)
+        }));
+    }
     /// The open-file dialog; `pick` gets the file.
     pub fn open_file(&mut self, title: &str, filter: &str, pick: impl Fn(&mut App, String) + 'static) {
         self.ask_file(title, filter, None, pick)
@@ -581,6 +655,7 @@ impl App {
             self.stale = self.dirty.clone();
         }
         let k = self.dpi / 96.0;
+        self.mark_tile();
         // the page itself
         let mut now = self.dirty.shared(&self.seen);
         if !now.is_empty() {
@@ -615,7 +690,7 @@ impl App {
         // what moves: where it was and where it is now
         let s = self.scene.clone();
         let mut s = s.borrow_mut();
-        let on = self.on_orbit();
+        let on = self.on_orbit() && self.stands;
         let movers = if on && !s.glides() { s.movers(&self.g, self.dpi, self.dark, self.scroll, &self.now) } else { vec![] };
         for (a, b) in [(&self.moved, &movers), (&movers, &self.moved)] {
             for m in a.iter().filter(|m| !b.contains(m)) {
@@ -716,7 +791,7 @@ impl App {
     fn block_tip(&self) -> Option<(Node, R)> {
         let b = self.blocks.borrow();
         let k = self.l.block.as_ref()?;
-        let at = b.place(k)?;
+        let at = b.rests(k)?;
         let mut n = col(b.words(k).into_iter().enumerate().map(|(i, l)| if i == 0 { text(l, XS, C::T1).strong() } else { text(l, XS, C::T1) }).collect()).pad(SP2, SP1, SP2, 6.0).bg(C::S1).line(C::Ctrl).rad(4.0);
         let w = n.nat(&self.g).min(320.0).min(self.w - 2.0 * SP2);
         let x = (at.x + at.w / 2.0 - w / 2.0).clamp(SP2, (self.w - SP2 - w).max(SP2));
@@ -755,13 +830,23 @@ impl App {
     /// needs new pictures only for the frame of the one that is pointed at, and when it is over.
     fn film(&mut self) {
         let t = self.scene.borrow().now();
-        self.blocks.borrow_mut().at = t;
+        let mine = self.on_orbit() && !self.scene.borrow().glides();
+        let step = std::mem::take(&mut self.ripple) && mine;
+        // (between two steps of its own the water stands: what is drawn of it for another reason fits to the rest)
+        if step || self.film || !mine || !self.ripples() || self.wave_in(t) <= 0.0 {
+            self.blocks.borrow_mut().at = t;
+            self.rippled = t;
+        }
+        if step {
+            self.tile_places().into_iter().for_each(|r| self.dirty.add(self.px(r.grown(1.0))));
+        }
         if !self.film {
             return;
         }
         self.film = self.on_orbit() && self.blocks.borrow().runs(t);
         if self.scene.borrow().glides() {
-            self.retile |= !self.film || self.marks_block();
+            // (in the water the marks go with the bubbles)
+            self.retile |= !self.film || self.marks_block() && !self.blocks.borrow().wet();
         } else if self.on_orbit() {
             // (it is drawn in this very step: Windows is not asked for another one)
             self.tile_places().into_iter().for_each(|r| self.dirty.add(self.px(r.grown(1.0))));
@@ -769,6 +854,11 @@ impl App {
         if !self.film {
             self.point_again();
         }
+    }
+    /// Seconds until the next step of the water, where this program draws it.
+    fn wave_in(&self, t: f64) -> f64 {
+        let gone = t - self.rippled;
+        if gone < 0.0 { 0.0 } else { (water::STEP - gone).max(0.0) }
     }
     /// The pointer or the keyboard is on the blocks.
     fn marks_block(&self) -> bool {
@@ -800,7 +890,7 @@ impl App {
         let on = self.stage.is_some();
         if self.scene.borrow().glides() != on {
             self.scene.borrow_mut().glide_on(on);
-            (self.live, self.tile_live, self.nudge, self.swap) = (false, false, false, None);
+            (self.live, self.tile_live, self.nudge, self.swap, self.tile_swap, self.veil) = (false, false, false, None, None, None);
             self.shown.clear();
             self.redraw();
         }
@@ -824,9 +914,58 @@ impl App {
             self.swap = Some((t, old));
         }
         if !self.headless {
-            ring::show(r);
-            data::look_now(self.page);
+                data::look_now(self.page);
         }
+    }
+    /// Another look of the tile "Programs": chosen, kept, and faded in over the one that is there.
+    pub fn set_tile(&mut self, x: choice::Tile) {
+        if x == self.l.tile || !self.keep(choice::Tile::KEY, x.key(), "the look of the programs") {
+            return;
+        }
+        (self.l.tile, self.l.block) = (x, None);
+    }
+    /// Another layout of the Overview. The window as it was fades out over the new one.
+    pub fn set_layout(&mut self, x: choice::Page) {
+        if x == self.l.layout || !self.keep(choice::Page::KEY, x.key(), "the layout") {
+            return;
+        }
+        (self.l.layout, self.l.block) = (x, None);
+        self.cover();
+        self.redraw();
+    }
+    /// The window as it is now stays over what comes, and fades.
+    fn cover(&mut self) {
+        if self.scene.borrow().glides() && self.on_orbit() && !self.shown.is_empty() {
+            let t = self.scene.borrow().now();
+            let mut old: Vec<glide::Layer> = self.front.as_ref().map(|f| {
+                let copy = Rc::new(f.copy());
+                let still = glide::Track::still;
+                let of = number_of(("veil", t.to_bits()));
+                let y = (self.scroll * self.dpi / 96.0).round();
+                glide::Layer { key: format!("veil {of:x}"), pic: glide::Pic { of, make: Rc::new(move |_| copy.copy()) }, mid: (0.0, 0.0), x: still(0.0), y: still(y), turn: still(0.0), size: still(1.0), a: still(1.0), cut: None, clip: None }
+            }).into_iter().collect();
+            old.extend(self.shown.iter().filter(|l| !l.key.starts_with("tip ") && !l.key.starts_with("block tip") && !l.key.starts_with("veil")).map(|l| l.held(t)));
+            old.iter_mut().for_each(|l| l.key = format!("veil {}", l.key));
+            (self.veil, self.swap, self.tile_swap) = (Some((t, old, self.scroll)), None, None);
+        }
+    }
+    /// Writes a choice into app.json. False: it could not be, and that is said.
+    fn keep(&mut self, key: &str, v: &str, what: &str) -> bool {
+        if !self.headless && !crate::base::update_app_json(|o| {
+            o[key] = v.into();
+            true
+        }) {
+            pages::say(self, format!("Could not save {what}: app.json cannot be read or written."));
+            return false;
+        }
+        true
+    }
+    /// What the pointer and the keyboard are on in the tile "Programs", and the colour under it.
+    fn mark_tile(&self) {
+        let bg = if self.now.down == PROGRAMS { C::S3 } else if self.now.hover == PROGRAMS { C::S2 } else { C::S1 };
+        let marks = water::Marks { on: self.l.block.clone(), jobs: self.on_blocks() == Some(true) };
+        let mut b = self.blocks.borrow_mut();
+        (b.bg, b.marks) = (Some(bg), marks);
     }
     /// The compositor is gone. (One that is lost as soon as it is made is not asked for all the time.)
     fn lose(&mut self, why: &str, t: f64) {
@@ -846,10 +985,11 @@ impl App {
         // the orbit and the tile are seen each for itself: the one that is covered or scrolled away waits, the other goes on.
         // (What lies over the tile can be anywhere in the window)
         let words = self.tip.is_some() || self.shown.iter().skip(self.orbs).any(|l| !l.key.starts_with("blocks "));
+        self.mark_tile();
         let (go, tile) = (open && self.stage_seen(), open && (self.tile_seen() || words));
         let scene = self.scene.clone();
         let (a, b) = (scene.borrow().r, self.blocks.borrow().r);
-        let at = number_of(([a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h, self.dpi].map(f32::to_bits), self.dark));
+        let at = number_of(([a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h, self.dpi].map(f32::to_bits), self.dark, self.stands));
         let other = std::mem::replace(&mut self.laid_for, at) != at || self.shown.is_empty();
         let mut s = scene.borrow_mut();
         let t = s.now();
@@ -857,6 +997,8 @@ impl App {
         s.k = k;
         let down = -(self.scroll * k).round();
         if !on {
+            // (what faded there is over: no timer waits for it)
+            (self.swap, self.tile_swap, self.veil) = (None, None, None);
             if self.shown.is_empty() {
                 return true;
             }
@@ -868,7 +1010,10 @@ impl App {
         } else {
             let over = go && s.left(t).is_some_and(|l| l <= 0.0);
             let orbit = if go { self.fresh || over || !self.live || self.nudge && t - self.planned > 0.1 } else { self.live || other };
-            let blocks = if tile { self.fresh || self.retile || !self.tile_live } else { self.tile_live || other };
+            // (a new plan of the water before the last one is over, and what fades is gone)
+            let gone = self.tile_swap.as_ref().is_some_and(|x| t >= x.0 + glide::SWAP) || self.veil.as_ref().is_some_and(|x| t >= x.0 + glide::SWAP);
+            let due = gone || self.blocks.borrow().due(t).is_some_and(|l| l <= 0.0);
+            let blocks = if tile { self.fresh || self.retile || due || !self.tile_live } else { gone || self.tile_live || other };
             let follow = self.nudge && go && !orbit;
             if !orbit && !blocks && !follow && down == self.down {
                 return true;
@@ -885,7 +1030,7 @@ impl App {
             let mut rest = self.shown.split_off(self.orbs.min(self.shown.len()));
             if orbit {
                 s.plan(t, go);
-                let mut l = s.layers(&self.g, self.dpi, self.dark, &self.now);
+                let mut l = if self.stands { s.layers(&self.g, self.dpi, self.dark, &self.now) } else { vec![] };
                 if let Some((from, old)) = self.swap.as_ref().filter(|x| go && t < x.0 + glide::SWAP) {
                     l = glide::over(old, l, *from);
                 } else {
@@ -897,6 +1042,8 @@ impl App {
                 s.follow(&mut self.shown);
             }
             if blocks {
+                self.tile_swap = self.tile_swap.take().filter(|x| tile && t < x.0 + glide::SWAP);
+                self.veil = self.veil.take().filter(|x| t < x.0 + glide::SWAP);
                 rest = even(self.over_blocks(t, tile));
                 self.retile = false;
             }
@@ -916,11 +1063,13 @@ impl App {
     /// The tile "Programs" as pictures: the blocks, what is over them, the words of one.
     fn over_blocks(&self, t: f64, go: bool) -> Vec<glide::Layer> {
         let b = self.blocks.borrow();
-        let bg = if self.now.down == PROGRAMS { C::S3 } else if self.now.hover == PROGRAMS { C::S2 } else { C::S1 };
-        let mut v = b.layers(self.dpi, self.dark, bg, t, go);
-        let flat = |key: String, (pic, mid): (glide::Pic, (f32, f32))| glide::Layer { key, pic, mid, x: glide::Track::still(0.0), y: glide::Track::still(0.0), turn: glide::Track::still(0.0), size: glide::Track::still(1.0), a: glide::Track::still(1.0), cut: None };
+        let mut v = b.layers(&self.g, self.dpi, self.dark, b.bg.unwrap_or(C::S1), t, go);
+        if let Some((from, old)) = &self.tile_swap {
+            v = glide::over(old, v, *from);
+        }
+        let flat = |key: String, (pic, mid): (glide::Pic, (f32, f32))| glide::Layer { key, pic, mid, x: glide::Track::still(0.0), y: glide::Track::still(0.0), turn: glide::Track::still(0.0), size: glide::Track::still(1.0), a: glide::Track::still(1.0), cut: None, clip: None };
         let (on, focus) = (self.l.block.clone(), self.on_blocks());
-        if b.r.w > 0.0 && (on.is_some() || focus.is_some()) {
+        if b.r.w > 0.0 && (on.is_some() && !b.wet() || focus.is_some()) {
             let at = on.as_ref().and_then(|k| b.place(k)).unwrap_or_default();
             let of = number_of(("mark", &on, focus, [at.x, at.y, at.w, at.h, b.r.x, b.r.y].map(f32::to_bits), self.dark, self.dpi.to_bits(), t.to_bits()));
             let me = self.blocks.clone();
@@ -938,6 +1087,11 @@ impl App {
             let r = R::new(r.x, r.y + self.scroll, r.w, r.h);
             let of = number_of(("tip", self.tip.as_ref().map(|t| t.0.clone()), [r.x, r.y, r.w, r.h].map(f32::to_bits), self.dark, self.dpi.to_bits()));
             v.push(flat(format!("tip {of:x}"), orbit::face(of, self.dpi, self.dark, r, move |c| n.paint(c, r, &Now::default()))));
+        }
+        if let Some((from, old, scroll)) = &self.veil {
+            // (it stays where it was in the window)
+            let down = ((self.scroll - scroll) * self.dpi / 96.0).round();
+            v.extend(glide::fading(old, *from, down));
         }
         v
     }
@@ -1026,6 +1180,13 @@ impl App {
         }
         let dt = self.stepped.map_or(0.0, |t| t.elapsed().as_secs_f32());
         self.see();
+        self.step(dt);
+        self.flush();
+    }
+    /// What moves goes on by `dt` seconds, where this program draws it itself.
+    fn step(&mut self, dt: f32) {
+        // (whatever else is drawn more often: the water keeps to its own steps. The timer can be a little early)
+        self.ripple = !self.hidden && self.ripples() && self.tile_seen() && self.wave_in(self.scene.borrow().now()) < 0.01;
         if !self.hidden && self.on_orbit() && self.stage_seen() {
             self.stepped = Some(Instant::now());
             let due = {
@@ -1045,14 +1206,17 @@ impl App {
                 self.dirt(r);
             }
         }
-        self.flush();
     }
     /// The rooms of the Details page are on their way to the last reading.
     fn filling(&self) -> bool {
         self.page == DETAILS && *self.levels.borrow() != self.d.cores
     }
+    /// The tile "Programs" is water that moves.
+    fn ripples(&self) -> bool {
+        self.on_orbit() && self.blocks.borrow().wet() && !self.scene.borrow().still
+    }
     fn stage_seen(&self) -> bool {
-        self.seen.meets(&self.px(self.scene.borrow().r))
+        self.stands && self.seen.meets(&self.px(self.scene.borrow().r))
     }
     fn tile_seen(&self) -> bool {
         let r = self.blocks.borrow().r;
@@ -1079,6 +1243,15 @@ impl App {
         if self.headless {
             return;
         }
+        unsafe {
+            match self.next() {
+                Some(ms) => drop(SetTimer(self.hwnd as HWND, STEP, ms, None)),
+                None => drop(KillTimer(self.hwnd as HWND, STEP)),
+            }
+        }
+    }
+    /// Milliseconds until that timer fires. None: not at all.
+    fn next(&self) -> Option<u32> {
         let ms = if self.hidden {
             // (Windows itself says when the window, the screen or the lock comes back)
             let told = unsafe { IsIconic(self.hwnd as HWND) != 0 } || seen::SCREEN_OFF.load(SeqCst) || seen::LOCKED.load(SeqCst);
@@ -1094,15 +1267,20 @@ impl App {
                     (true, true) => if self.marks_block() { 50 } else { left },
                 }
             });
+            // the water: the compositor needs its next plan, or this program draws the next step
+            let water = self.ripples().then(|| {
+                let t = self.scene.borrow().now();
+                match (self.tile_seen(), self.scene.borrow().glides()) {
+                    (true, true) => (self.blocks.borrow().due(t).unwrap_or(0.0).min(0.5) * 1000.0) as u32 + 1,
+                    (true, false) => (self.wave_in(t) * 1000.0) as u32 + 1,
+                    _ => 500,
+                }
+            });
+            let fades = self.tile_swap.as_ref().map(|x| x.0).into_iter().chain(self.veil.as_ref().map(|x| x.0)).map(|from| ((from + glide::SWAP - self.scene.borrow().now()).max(0.0) * 1000.0) as u32 + 5).min();
             let due = (!self.dirty.is_empty() || !self.stale.is_empty()).then_some(250);
-            step.into_iter().chain(film).chain(due).min()
+            step.into_iter().chain(film).chain(water).chain(fades).chain(due).min()
         };
-        unsafe {
-            match ms {
-                Some(ms) => drop(SetTimer(self.hwnd as HWND, STEP, ms.max(15), None)),
-                None => drop(KillTimer(self.hwnd as HWND, STEP)),
-            }
-        }
+        ms.map(|ms| ms.max(15))
     }
 
     // ---------- scrolling ----------
@@ -1806,7 +1984,7 @@ pub fn run() -> i32 {
         a.frame();
         a.scene.borrow_mut().still = less_motion();
         a.l.ring = ring::Ring::read(crate::base::app_json().as_ref());
-        ring::show(a.l.ring);
+            (a.l.tile, a.l.layout) = (choice::Tile::read(crate::base::app_json().as_ref()), choice::Page::read(crate::base::app_json().as_ref()));
         // asked before it is looked at: a lock in between is told by its message
         windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(h, 0);
         seen::LOCKED.store(locked(), SeqCst);
@@ -1984,6 +2162,8 @@ mod tests {
     fn window() -> App {
         let mut a = render::orbit_app(W as f32);
         (a.dpi, a.size) = (96.0, (W, H));
+        // (the water moves by the clock: it stands where a test puts it)
+        go_to(&a, 100.0);
         a.build();
         a.redraw();
         a
@@ -2405,6 +2585,7 @@ mod tests {
     #[test]
     fn without_a_compositor_nothing_is_missing() {
         let mut plain = window();
+        plain.redraw();
         plain.seen = Area::of([0, 0, W, H]);
         plain.show(std::ptr::null_mut());
         let whole = px(&plain);
@@ -2480,6 +2661,10 @@ mod tests {
                 for qx in ((x - far).max(0.0) as i32)..((x + far).ceil() as i32).min(w) {
                     let (dx, dy) = (qx as f32 + 0.5 - x, py as f32 + 0.5 - y);
                     let mut much = a;
+                    if let Some(k) = l.clip {
+                        let inside = |v: f32, lo: f32, hi: f32| (v + 0.5 - lo).clamp(0.0, 1.0) * (hi - v + 0.5).clamp(0.0, 1.0);
+                        much *= inside(qx as f32 + 0.5, k[0], k[2]) * inside(py as f32 + 0.5, k[1], k[3]);
+                    }
                     if let Some(k) = &l.cut {
                         let (s, c) = k.turn.at(t).to_radians().sin_cos();
                         much *= (0.5 - ((qx as f32 + 0.5 - k.x) * c + (py as f32 + 0.5 - k.y) * s)).clamp(0.0, 1.0);
@@ -2530,6 +2715,18 @@ mod tests {
                 }
             };
             pump(50);
+            // (with the screen off Windows makes no pictures to speak of, and moves none)
+            let frames = || {
+                use windows_sys::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+                let mut t: DWM_TIMING_INFO = std::mem::zeroed();
+                t.cbSize = std::mem::size_of::<DWM_TIMING_INFO>() as u32;
+                if DwmGetCompositionTimingInfo(std::ptr::null_mut(), &mut t) == 0 { t.cRefresh } else { 0 }
+            };
+            let was = frames();
+            pump(500);
+            if frames() < was + 10 {
+                return println!("not checked: the screen is off");
+            }
             for (load, stand, which) in [(20.0, true, ring::Ring::Gauges), (60.0, false, ring::Ring::Fullest)] {
                 let mut stage = match glide::dwm(h as isize) {
                     Ok(s) => s,
@@ -2565,7 +2762,7 @@ mod tests {
                         (0..(W * H) as usize).filter(|i| on.iter().any(|r| r.has((*i as i32 % W) as f32, (*i as i32 / W) as f32))).filter(|i| (0..3).any(|c| got[4 * i + c].abs_diff(want[4 * i + c]) > 60)).count()
                     };
                     // (the picture shown is a refresh or two older than the clock)
-                    let n = if stand { far(from) } else { [from - 0.034, from - 0.017, from, to].map(far).into_iter().min().unwrap() };
+                    let n = if stand { [from - 0.017, from].map(far).into_iter().min().unwrap() } else { [from - 0.034, from - 0.017, from, to].map(far).into_iter().min().unwrap() };
                     println!("{which:?} at {load} %, {}: {n} points differ", if stand { "standing" } else { "moving" });
                     assert!(stand || far(from - 0.25) > n + 500, "it does not move");
                     if n > 400 {
@@ -2618,7 +2815,11 @@ mod tests {
                         a.present(std::ptr::null_mut());
                         a
                     };
-                    let (alone, a) = (make(false), make(true));
+                    let (mut alone, a) = (make(false), make(true));
+                    // (seven seconds later: the orbit stands, the water went on)
+                    go_to(&alone, 107.0);
+                    alone.redraw();
+                    alone.present(std::ptr::null_mut());
                     assert!(a.scene.borrow().glides() && !alone.scene.borrow().glides());
                     let (w, h) = a.size;
                     let (x, y) = (alone.front.as_ref().unwrap().pixels(), composed(&a, 107.0, w, h));
@@ -2634,6 +2835,381 @@ mod tests {
                     assert!(off * much < (w * h) as usize, "{state} {dark} {dpi}: {off} points differ");
                 }
             }
+        }
+    }
+    /// The same window with the programs as blocks.
+    fn with_blocks(mut a: App) -> App {
+        a.l.tile = choice::Tile::Blocks;
+        a.build();
+        (a.tile_swap, a.fresh) = (None, true);
+        a.present(std::ptr::null_mut());
+        a
+    }
+    /// Another look, and another layout: at first all is as it was, no step on the way is a big one, and at the end it is what
+    /// a window that always had it shows.
+    #[test]
+    fn another_look_and_another_layout_fade_in() {
+        type Set = fn(&mut App);
+        let sets: [Set; 4] = [|a| a.set_tile(choice::Tile::Floor), |a| a.set_tile(choice::Tile::Blocks), |a| a.set_layout(choice::Page::Wide), |a| a.set_layout(choice::Page::Sea)];
+        for (n, set) in sets.into_iter().enumerate() {
+            let mut a = gliding(20.0);
+            a.look("orb-python.exe", "");
+            a.scene.borrow_mut().hold = true;
+            a.build();
+            go_to(&a, 101.0);
+            a.present(std::ptr::null_mut());
+            let at = |a: &App, t: f64| composed(a, t, W, H);
+            let all = [0, 0, W, H];
+            let was = at(&a, 101.0);
+            set(&mut a);
+            a.build();
+            a.present(std::ptr::null_mut());
+            let mut o = at(&a, 101.0);
+            assert!(differ(&o, &was, all) < 3000, "{n}: it begins as it was: {}", differ(&o, &was, all));
+            for i in 1..=6 {
+                let p = at(&a, 101.0 + i as f64 * 0.07);
+                let most = p.iter().zip(&o).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+                assert!(most < 160, "{n}: a point changes by {most} at once at {i}");
+                o = p;
+            }
+            go_to(&a, 102.0);
+            a.present(std::ptr::null_mut());
+            assert!(a.veil.is_none() && a.tile_swap.is_none() && a.shown.iter().all(|l| !l.key.starts_with("veil") && !l.key.starts_with("was ")), "{n}: what it was is gone");
+        }
+    }
+    /// A card that comes or goes makes the tile another height: nothing jumps then either.
+    #[test]
+    fn a_card_that_comes_moves_nothing_at_once() {
+        let mut a = gliding(20.0);
+        go_to(&a, 101.0);
+        a.present(std::ptr::null_mut());
+        let was = composed(&a, 101.0, W, H);
+        let h = a.blocks.borrow().r.h;
+        a.press("orb-python.exe");
+        a.present(std::ptr::null_mut());
+        assert!(a.blocks.borrow().r.h < h, "it gives its room");
+        let n = differ(&composed(&a, 101.0, W, H), &was, [0, 0, W, H]);
+        assert!(n < 6000, "{n} points change at once");
+    }
+    /// The tile stands lower on the page by the height of a card: the water, and what a press on it gets, go with it.
+    #[test]
+    fn the_water_goes_with_its_tile() {
+        let mut a = render::orbit_app(368.0);
+        (a.dpi, a.size, a.view_h, a.make) = (96.0, (368, 692), 692.0, sheet);
+        a.seen = Area::of([0, 0, 368, 692]);
+        go_to(&a, 100.0);
+        a.build();
+        let r = a.rect(BLOCKS).unwrap();
+        let k = a.blocks.borrow().beside(false, None, 1).unwrap();
+        let was = a.blocks.borrow().place(&k).unwrap();
+        a.press("orb-browser.exe");
+        let n = a.rect(BLOCKS).unwrap();
+        let p = a.blocks.borrow().place(&k).unwrap();
+        assert!(n.h == r.h && n.y > r.y + 10.0 && (p.y - was.y - (n.y - r.y)).abs() <= 1.0, "{r:?} {n:?} {was:?} {p:?}");
+    }
+    /// Every look in every layout: hidden, nothing is handed over and nothing moves; with less motion it is a picture that stands.
+    #[test]
+    fn no_look_moves_when_hidden_or_with_less_motion() {
+        for (page, ..) in choice::Page::ALL {
+            for (tile, ..) in choice::Tile::ALL {
+                let mut a = gliding(60.0);
+                (a.l.layout, a.l.tile) = (page, tile);
+                a.build();
+                (a.veil, a.tile_swap, a.fresh) = (None, None, true);
+                a.present(std::ptr::null_mut());
+                let wet = tile != choice::Tile::Blocks;
+                assert_eq!(a.shown.iter().skip(a.orbs).any(|l| l.moves()), wet, "{tile:?}: the water moves, the blocks stand");
+                go_to(&a, 103.0);
+                (a.hidden, a.seen) = (true, Area::default());
+                a.present(std::ptr::null_mut());
+                assert!(a.shown.iter().all(|l| !l.moves()), "{page:?} {tile:?}");
+                let given = on_paper(|p| p.shown);
+                go_to(&a, 900.0);
+                reading(&mut a, 1);
+                a.present(std::ptr::null_mut());
+                assert_eq!(on_paper(|p| p.shown), given, "{page:?} {tile:?}: not one picture");
+                // less motion
+                (a.hidden, a.seen) = (false, Area::of([0, 0, W, H]));
+                a.scene.borrow_mut().still = true;
+                a.build();
+                a.redraw();
+                a.present(std::ptr::null_mut());
+                let x = px(&a);
+                go_to(&a, 930.0);
+                a.redraw();
+                a.present(std::ptr::null_mut());
+                assert_eq!((a.ripples(), a.film, differ(&x, &px(&a), a.px(a.blocks.borrow().r))), (false, false, 0), "{page:?} {tile:?}: it stands");
+            }
+        }
+    }
+    /// What one step costs where no compositor moves the pictures (15 a second at most): a number to read, not a check.
+    /// `cargo test --release what_a_step -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_a_step_costs_without_a_compositor() {
+        for (page, tile) in [(choice::Page::Tidy, choice::Tile::Quiet), (choice::Page::Tidy, choice::Tile::Floor), (choice::Page::Tidy, choice::Tile::Blocks), (choice::Page::Sea, choice::Tile::Quiet), (choice::Page::Sea, choice::Tile::Floor)] {
+            let mut a = window();
+            a.seen = Area::of([0, 0, W, H]);
+            (a.l.layout, a.l.tile) = (page, tile);
+            a.build();
+            a.redraw();
+            a.present(std::ptr::null_mut());
+            for (what, orbit, water) in [("the orbit", true, false), ("the water", false, true)] {
+                let from = Instant::now();
+                for i in 0..200 {
+                    go_to(&a, 101.0 + i as f64 * 0.066);
+                    if orbit {
+                        let due = { let mut s = a.scene.borrow_mut(); s.step(0.066); s.due() };
+                        due.into_iter().for_each(|r| a.dirt(r));
+                    }
+                    a.ripple = water && a.ripples();
+                    a.present(std::ptr::null_mut());
+                }
+                println!("{page:?} {tile:?}, {what}: {:.2} ms a step", from.elapsed().as_secs_f64() * 5.0);
+            }
+        }
+    }
+    /// The page at every height a window can have, in every look and layout: it is always built, and the biggest program of
+    /// every state is a bubble with its name. (In parts, so they run beside each other. The same height in points is the same
+    /// page at every scale, and up to 560 points all heights are the same page: each is built once. The box of the picture is
+    /// the same in every look: the page is built with the blocks, then each water is worked out in every box there is.)
+    fn at_every_height(page: choice::Page, widths: &[f32]) {
+        let from = Instant::now();
+        let (mut boxes, mut n) = (std::collections::BTreeMap::new(), 0);
+        let mut heights = std::collections::BTreeSet::new();
+        for k in [1.0, 1.25, 1.5, 2.0] {
+            heights.extend((300..=1600).map(|px| ((px as f32 / k).max(560.0) * 1000.0).round() as u32));
+        }
+        let mut progs = vec![];
+        for w in widths {
+            let mut a = render::orbit_app(*w);
+            render::five(&mut a);
+            (a.l.layout, a.l.tile) = (page, choice::Tile::Blocks);
+            let mut at = |h: f32| {
+                a.view_h = h;
+                a.build();
+                n += 1;
+                let r = a.blocks.borrow().r;
+                boxes.insert([r.w, r.h].map(f32::to_bits), (*w, h));
+                (r, a.height)
+            };
+            // (these are the same page, and so is every height of a narrow window)
+            let low = at(150.0);
+            assert!([300.0, 450.0, 560.0].into_iter().all(|h| at(h) == low), "{page:?} {w}");
+            if at(900.0) == low && at(1600.0) == low {
+                assert!(*w < 860.0, "{page:?} {w}: the height changes nothing");
+                [700.0, 1100.0, 1280.0].into_iter().for_each(|h| assert_eq!(at(h), low, "{page:?} {w} {h}"));
+            } else {
+                for h in &heights {
+                    at(*h as f32 / 1000.0);
+                }
+            }
+            progs = a.blocks.borrow().progs().to_vec();
+        }
+        let pages = from.elapsed().as_secs_f64();
+        let g = Gfx::new().unwrap();
+        for (b, (w, h)) in &boxes {
+            let r = R::new(16.0, 200.0, f32::from_bits(b[0]), f32::from_bits(b[1]));
+            for floor in [false, true] {
+                let mut x = water::Water::default();
+                x.take(&g, &progs, r, 1.0, 5.0, floor, false);
+                x.big_ones(&progs).into_iter().for_each(|(who, name)| assert!(name.is_some(), "{page:?}, {w} x {h}, floor {floor}: {who} has no bubble with a name"));
+            }
+        }
+        assert!(boxes.keys().all(|b| f32::from_bits(b[1]) >= 110.0), "{page:?}: too low for names");
+        println!("{page:?} {widths:?}: {n} pages in {pages:.1} s, {} boxes in {:.1} s", boxes.len(), from.elapsed().as_secs_f64() - pages);
+    }
+    #[test]
+    fn overview_tidy_holds_at_every_height() {
+        at_every_height(choice::Page::Tidy, &[320.0, 368.0, 420.0, 720.0, 977.0, 993.0]);
+    }
+    #[test]
+    fn overview_tidy_holds_at_every_height_when_large() {
+        at_every_height(choice::Page::Tidy, &[1384.0, 1904.0]);
+    }
+    #[test]
+    fn overview_wide_holds_at_every_height() {
+        at_every_height(choice::Page::Wide, &[320.0, 368.0, 420.0, 720.0, 977.0, 993.0]);
+    }
+    #[test]
+    fn overview_wide_holds_at_every_height_when_large() {
+        at_every_height(choice::Page::Wide, &[1384.0, 1904.0]);
+    }
+    #[test]
+    fn overview_sea_holds_at_every_height() {
+        at_every_height(choice::Page::Sea, &[320.0, 368.0, 420.0, 720.0, 977.0]);
+    }
+    #[test]
+    fn overview_sea_holds_at_every_height_when_large() {
+        at_every_height(choice::Page::Sea, &[1384.0]);
+    }
+    #[test]
+    fn overview_sea_holds_at_every_height_when_largest() {
+        at_every_height(choice::Page::Sea, &[1904.0]);
+    }
+    #[test]
+    fn overview_sea_holds_at_every_height_beside() {
+        at_every_height(choice::Page::Sea, &[993.0]);
+    }
+    /// The heights a window went down at, with the page as it is there.
+    #[test]
+    fn the_overview_is_built_where_the_least_place_is_the_only_one() {
+        for (page, w, heights, k) in [(choice::Page::Tidy, 993.0, 630..=640, 1.0), (choice::Page::Tidy, 993.0, 945..=956, 1.5), (choice::Page::Wide, 993.0, 668..=678, 1.0), (choice::Page::Wide, 1384.0, 668..=678, 1.0)] {
+            for tile in [choice::Tile::Quiet, choice::Tile::Floor] {
+                for px in heights.clone() {
+                    let mut a = render::orbit_app(w);
+                    render::five(&mut a);
+                    (a.l.layout, a.l.tile, a.dpi, a.view_h) = (page, tile, 96.0 * k, px as f32 / k);
+                    a.build();
+                }
+            }
+        }
+    }
+    /// The biggest slowed program has a long name: it is a bubble with a name on the page, and the words about it have all of it.
+    #[test]
+    fn a_long_name_is_a_bubble_on_the_overview() {
+        for w in [368.0, 977.0, 993.0] {
+            for tile in [choice::Tile::Quiet, choice::Tile::Floor] {
+                for name in [render::LONG[0], render::LONG[1], "a program with a name of more than forty letters.exe"] {
+                    let mut a = render::orbit_app(w);
+                    render::long(&mut a, name);
+                    a.l.tile = tile;
+                    a.build();
+                    let b = a.blocks.borrow();
+                    for (who, name) in b.water().big_ones(b.progs()) {
+                        assert!(name.is_some(), "{w} {tile:?} {name:?}: {who} is only specks");
+                    }
+                    let k = water::id_of(&name.to_lowercase(), blocks::Level::Slowed);
+                    let full = name.trim_end_matches(".exe").to_lowercase();
+                    assert!(b.words(&k).join(" ").to_lowercase().contains(&full), "{:?}", b.words(&k));
+                }
+            }
+        }
+    }
+    /// All five states with long names among them, in every narrow window: a stone with a long name leaves the biggest slowed
+    /// program its bubble.
+    #[test]
+    fn the_overview_has_the_biggest_of_every_state_when_narrow() {
+        for (page, ..) in choice::Page::ALL {
+            for tile in [choice::Tile::Quiet, choice::Tile::Floor] {
+                for w in (320..=420).step_by(4).chain([977]) {
+                    let mut a = render::orbit_app(w as f32);
+                    render::crowded(&mut a);
+                    (a.l.layout, a.l.tile) = (page, tile);
+                    a.build();
+                    let b = a.blocks.borrow();
+                    let big = b.water().big_ones(b.progs());
+                    assert_eq!(big.len(), 5, "every state is there");
+                    big.into_iter().for_each(|(who, name)| assert!(name.is_some(), "{page:?} {tile:?} {w}: {who} is only specks"));
+                }
+            }
+        }
+    }
+    /// Two layers with one name are refused by the compositor: changes that follow each other in less than a second never
+    /// give two of them, whatever else fades then.
+    #[test]
+    fn quick_changes_of_the_water_never_give_two_layers_one_name() {
+        for (tile, step) in [(choice::Tile::Quiet, 0.3), (choice::Tile::Floor, 0.5), (choice::Tile::Quiet, 0.5), (choice::Tile::Floor, 0.3)] {
+            let mut a = gliding(20.0);
+            a.l.tile = tile;
+            for i in 0..15 {
+                go_to(&a, 101.0 + i as f64 * step);
+                // (each time others are slowed: a dot turns back before it is there)
+                let mut ov = (*a.d.ov).clone();
+                ov.open = a.d.procs.groups.iter().enumerate().filter(|(k, _)| number_of((i, k)) % 5 < 2).map(|(_, g)| history::open_row(&serde_json::json!({"ts": 1, "exe": g.name, "pid": 6, "n": 40, "feature": "calm", "reason": "busy", "action": {"restrain": "calm"}}))).collect();
+                a.d.ov = std::sync::Arc::new(ov);
+                match i {
+                    12 => a.set_layout(choice::Page::Wide),
+                    13 => a.set_tile(if tile == choice::Tile::Quiet { choice::Tile::Floor } else { choice::Tile::Quiet }),
+                    _ => {}
+                }
+                a.build();
+                a.present(std::ptr::null_mut());
+                let mut l: Vec<&str> = a.shown.iter().map(|l| l.key.as_str()).collect();
+                l.sort();
+                let two = l.windows(2).find(|x| x[0] == x[1]);
+                assert!(two.is_none(), "{tile:?}, change {i} after {step} s: {two:?}");
+            }
+        }
+    }
+    /// What fades is over when the page is left, or when nobody sees the tile: no timer stays for it.
+    #[test]
+    fn a_fade_ends_when_the_overview_is_left() {
+        type Do = fn(&mut App);
+        let changes: [Do; 4] = [|a| a.set_tile(choice::Tile::Floor), |a| a.set_layout(choice::Page::Wide), |a| a.press("orb-python.exe"), |a| a.set_ring(ring::Ring::Fullest)];
+        let leaves: [Do; 2] = [|a| a.show_page(DETAILS), |a| a.press("tile-0")];
+        for (i, change) in changes.into_iter().enumerate() {
+            for (j, leave) in leaves.into_iter().enumerate() {
+                let mut a = gliding(20.0);
+                go_to(&a, 101.0);
+                change(&mut a);
+                a.build();
+                a.present(std::ptr::null_mut());
+                assert!(a.veil.is_some() || a.tile_swap.is_some() || a.swap.is_some(), "{i}: it fades");
+                go_to(&a, 101.1);
+                leave(&mut a);
+                a.d.cores = a.levels.borrow().clone();
+                a.build();
+                a.present(std::ptr::null_mut());
+                assert!(!a.on_orbit() && a.veil.is_none() && a.tile_swap.is_none() && a.swap.is_none(), "{i} {j}: it is over");
+                go_to(&a, 103.0);
+                a.present(std::ptr::null_mut());
+                assert!(a.next().is_none_or(|ms| ms >= 250), "{i} {j}: the timer goes every {:?} ms", a.next());
+            }
+        }
+        // (another look, while the tile is covered)
+        let mut a = gliding(20.0);
+        let r = a.px(a.blocks.borrow().r);
+        a.seen = Area::of([0, 0, r[0] - 20, H]);
+        go_to(&a, 101.0);
+        a.present(std::ptr::null_mut());
+        a.set_tile(choice::Tile::Floor);
+        a.build();
+        for t in [101.0, 101.2, 101.7, 102.0] {
+            go_to(&a, t);
+            a.present(std::ptr::null_mut());
+        }
+        assert!(a.tile_swap.is_none() && a.next().is_none_or(|ms| ms >= 100), "covered: every {:?} ms", a.next());
+    }
+    /// Without a compositor the water is drawn a few times a second, whatever else is drawn more often.
+    #[test]
+    fn the_water_steps_seldom_without_a_compositor() {
+        for tile in [choice::Tile::Quiet, choice::Tile::Floor] {
+            let mut a = window();
+            a.seen = Area::of([0, 0, W, H]);
+            a.l.tile = tile;
+            go_to(&a, 100.0);
+            a.build();
+            a.redraw();
+            a.present(std::ptr::null_mut());
+            let (mut t, mut steps, mut orbit) = (110.0, 0, 0);
+            go_to(&a, t);
+            a.present(std::ptr::null_mut());
+            while t < 120.0 {
+                let ms = a.next().expect("it moves");
+                t += ms as f64 / 1000.0;
+                go_to(&a, t);
+                a.step(ms as f32 / 1000.0);
+                (steps, orbit) = (steps + a.ripple as usize, orbit + 1);
+                a.present(std::ptr::null_mut());
+            }
+            println!("{tile:?}: {steps} steps of the water in 10 s, the timer fired {orbit} times");
+            assert!((30..=52).contains(&steps), "{tile:?}: {steps} steps in 10 s");
+        }
+    }
+    /// On battery the water keeps to the even steps too.
+    #[test]
+    fn on_battery_the_water_keeps_to_the_steps() {
+        for floor in [false, true] {
+            let mut a = gliding(60.0);
+            a.l.tile = if floor { choice::Tile::Floor } else { choice::Tile::Quiet };
+            a.saving = |w| Some(Steps::of(165.0, 100.0, w));
+            a.build();
+            (a.tile_swap, a.fresh) = (None, true);
+            a.present(std::ptr::null_mut());
+            let at = |t: f64| a.shown.iter().skip(a.orbs).map(|l| [l.x.at(t), l.y.at(t), l.turn.at(t), l.a.at(t)].map(f32::to_bits)).collect::<Vec<_>>();
+            let n = (1..165).filter(|i| at(101.0 + *i as f64 / 165.0) != at(101.0 + (*i - 1) as f64 / 165.0)).count();
+            assert!((1..=62).contains(&n), "{floor}: {n} steps a second");
         }
     }
     /// So many programs of the list are slowed now, from the `skip`th on.
@@ -2654,7 +3230,7 @@ mod tests {
     /// without one, and it stays on its place of the page.
     #[test]
     fn the_tile_goes_on_while_the_orbit_is_not_seen() {
-        let mut a = gliding(20.0);
+        let mut a = with_blocks(gliding(20.0));
         let s = a.scene.borrow().r;
         a.seen = Area::of([s.right().ceil() as i32 + 4, 0, W, H]);
         go_to(&a, 108.0);
@@ -2678,6 +3254,7 @@ mod tests {
         for none in [false, true] {
             on_paper(|p| *p = Paper { none, ..Default::default() });
             let mut a = render::orbit_app(420.0);
+            a.l.tile = choice::Tile::Blocks;
             (a.dpi, a.size, a.view_h, a.make) = (96.0, (420, 600), 600.0, sheet);
             a.seen = Area::of([0, 0, 420, 600]);
             go_to(&a, 100.0);
@@ -2712,7 +3289,7 @@ mod tests {
     #[test]
     fn on_battery_no_change_goes_at_every_refresh() {
         for hz in [120.0, 165.0, 240.0] {
-            let mut a = gliding(20.0);
+            let mut a = with_blocks(gliding(20.0));
             a.saving = if hz == 120.0 { |w| Some(Steps::of(120.0, 100.0, w)) } else if hz == 165.0 { |w| Some(Steps::of(165.0, 100.0, w)) } else { |w| Some(Steps::of(240.0, 100.0, w)) };
             let rate = |a: &App, from: f64, secs: f64, tile: bool| {
                 let at = |t: f64| a.shown.iter().enumerate().filter(|(i, _)| (*i >= a.orbs) == tile).map(|(_, l)| (l.a.at(t) * 1e4) as i64).collect::<Vec<_>>();
@@ -2726,14 +3303,15 @@ mod tests {
             a.set_ring(ring::Ring::Fullest);
             a.build();
             a.present(std::ptr::null_mut());
-            let fade = rate(&a, 103.02, 0.3, false);
+            // (the column gets the numbers the gauges said: the whole window fades)
+            let fade = rate(&a, 103.02, 0.3, a.veil.is_some());
             assert!((30.0..=62.0).contains(&film) && (30.0..=62.0).contains(&fade), "{hz}: {film} and {fade} steps a second");
         }
     }
     /// A second change in the middle of the first one, and a third: the tile goes on from what is seen, and ends at the last.
     #[test]
     fn a_change_of_the_tile_in_the_middle_of_another_is_no_jump() {
-        let mut a = gliding(20.0);
+        let mut a = with_blocks(gliding(20.0));
         go_to(&a, 108.0);
         slow(&mut a, 0);
         a.present(std::ptr::null_mut());

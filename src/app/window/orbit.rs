@@ -963,7 +963,7 @@ impl Mix {
             }
             let size = if w.r.is_empty() { Track::still(1.0) } else { Track::fit(self.t0, &w.r.iter().map(|r| r / f.r).collect::<Vec<_>>(), 0.0005) };
             let size = if !size.moves() && (size.last - 1.0).abs() < 1e-3 { Track::still(1.0) } else { size };
-            self.out.push(Layer { key: format!("{key} {:x}", f.pic.of), pic: f.pic.clone(), mid: f.mid, x: w.x.clone(), y: w.y.clone(), turn: w.turn.clone(), size, a: Track::fit(self.t0, &a, 0.004), cut: w.cut.clone() });
+            self.out.push(Layer { key: format!("{key} {:x}", f.pic.of), pic: f.pic.clone(), mid: f.mid, x: w.x.clone(), y: w.y.clone(), turn: w.turn.clone(), size, a: Track::fit(self.t0, &a, 0.004), cut: w.cut.clone(), clip: None });
         }
         self.now.insert(key, s);
     }

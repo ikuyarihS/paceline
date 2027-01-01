@@ -18,11 +18,12 @@
 # load, full = 90% and everything moves, helped = programs slowed for a game.
 # The app always runs from a copy that is alone in the probe's own folder: no paceline.exe or engine stands beside it.
 # -Ring: what goes around the orbit (gauges, fullest, actions, nothing); without it the app's own choice.
+# -Look: how the tile Programs shows them (water, floor, blocks); -Layout: how the first page is laid out (tidy, wide, sea).
 # -Vary: every reply differs a little from the one before (load, answer time, graphics, heat), as a living PC's does.
 # -Visible: on the desktop in front of you instead, for what only a screen shows: "DWM window_cpu=.. tray_cpu=.. window_gpu=..
 # tray_gpu=..", what Windows' compositor (dwm.exe) and the graphics card use while the window is open and after it closed; the
 # difference is what the window costs there. Touch nothing meanwhile: every other window counts too.
-param([switch]$Seen, [switch]$Vary, [switch]$Visible, [ValidateSet('', 'gauges', 'fullest', 'actions', 'nothing')][string]$Ring = '', [string]$Status = '', [ValidateSet('', 'calm', 'full', 'helped')][string]$State = '', [string]$EngineBin = '', [int]$CpuSecs = 60, [string]$Exe = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }), [int]$SettleSecs = 45, [int]$TraySecs = 30, [double]$MaxTrayPrivateMb = 0, [int]$Port = 47691, [switch]$Live, [int]$LivePort = 47610, [string]$LiveData = $env:PACELINE_LIVE_DATA)
+param([switch]$Seen, [switch]$Vary, [switch]$Visible, [ValidateSet('', 'gauges', 'fullest', 'actions', 'nothing')][string]$Ring = '', [ValidateSet('', 'water', 'floor', 'blocks')][string]$Look = '', [ValidateSet('', 'tidy', 'wide', 'sea')][string]$Layout = '', [string]$Status = '', [ValidateSet('', 'calm', 'full', 'helped')][string]$State = '', [string]$EngineBin = '', [int]$CpuSecs = 60, [string]$Exe = '', [string]$Out = $(if ($env:PACELINE_PROBE_DIR) { $env:PACELINE_PROBE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-probes' }), [int]$SettleSecs = 45, [int]$TraySecs = 30, [double]$MaxTrayPrivateMb = 0, [int]$Port = 47691, [switch]$Live, [int]$LivePort = 47610, [string]$LiveData = $env:PACELINE_LIVE_DATA)
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) { $Exe = Join-Path $(if ($env:PACELINE_BIN) { $env:PACELINE_BIN } else { Join-Path ([IO.Path]::GetTempPath()) 'paceline-target\release' }) 'PacelineApp.exe' }
 if (-not (Test-Path $Exe)) { "unmeasured: no $Exe"; exit 2 }
@@ -93,7 +94,7 @@ function Get-Dwm([int]$secs) {
     @((($all | Where-Object { $_.Path -match '\\process\(' } | Measure-Object CookedValue -Sum).Sum / $n), [double]$gpu)
 }
 function Get-CpuPct([int]$secs) { $ids = Get-Parts; function Get-Used { (Get-Process -Id $ids -ErrorAction SilentlyContinue | ForEach-Object { $_.TotalProcessorTime.TotalSeconds } | Measure-Object -Sum).Sum }; $a = Get-Used; $t = [Diagnostics.Stopwatch]::StartNew(); if ($Visible) { $script:dwm = Get-Dwm $secs } else { Start-Sleep -Seconds $secs }; ((Get-Used) - $a) / $t.Elapsed.TotalSeconds * 100 }
-[IO.File]::WriteAllText("$root\data\app.json", ('{"pacelineOn":true,"startWithWindows":false' + $(if ($Ring) { ',"orbitRing":"' + $Ring + '"' }) + '}'))
+[IO.File]::WriteAllText("$root\data\app.json", ('{"pacelineOn":true,"startWithWindows":false' + $(if ($Ring) { ',"orbitRing":"' + $Ring + '"' }) + $(if ($Look) { ',"programsLook":"' + $Look + '"' }) + $(if ($Layout) { ',"overviewLayout":"' + $Layout + '"' }) + '}'))
 $srv = Join-Path $root 'serve.js'
 $hits = Join-Path $root 'hits.txt'
 [IO.File]::WriteAllText($srv, @"

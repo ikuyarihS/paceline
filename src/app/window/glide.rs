@@ -207,10 +207,12 @@ pub struct Layer {
     pub size: Track,
     pub a: Track,
     pub cut: Option<Cut>,
+    /// only what lies in this box is seen (left, top, right, bottom); not together with `cut`
+    pub clip: Option<[f32; 4]>,
 }
 impl Layer {
     fn same(&self, o: &Layer) -> bool {
-        self.mid == o.mid && self.x == o.x && self.y == o.y && self.turn == o.turn && self.size == o.size && self.a == o.a && self.cut == o.cut
+        self.mid == o.mid && self.x == o.x && self.y == o.y && self.turn == o.turn && self.size == o.size && self.a == o.a && self.cut == o.cut && self.clip == o.clip
     }
     /// The same in even steps.
     pub fn stepped(mut self, s: &Steps) -> Layer {
@@ -243,6 +245,15 @@ pub fn over(old: &[Layer], new: Vec<Layer>, from: f64) -> Vec<Layer> {
     let mut v: Vec<Layer> = old.iter().filter(|l| l.a.last > 0.0).map(|l| Layer { a: by(&|a, k| if k < 1.0 { a as f32 } else { 0.0 }, 0.0, &l.a, 0.01), ..l.clone() }).collect();
     v.extend(new.into_iter().map(|l| Layer { a: by(&|a, k| a as f32 * k * k * (3.0 - 2.0 * k), l.a.from + l.a.secs - from, &l.a, 0.004), ..l }));
     v
+}
+
+/// The old layers go, from the time `from` on, moved down by `down` pixels.
+pub fn fading(old: &[Layer], from: f64, down: f32) -> Vec<Layer> {
+    let n = (SWAP / TICK) as usize + 2;
+    old.iter().map(|l| {
+        let k = |i: usize| (i as f64 * TICK / SWAP).min(1.0) as f32;
+        Layer { a: Track::fit(from, &(0..n).map(|i| l.a.last * (1.0 - k(i) * k(i) * (3.0 - 2.0 * k(i)))).collect::<Vec<_>>(), 0.004), y: Track::still(l.y.last + down), clip: l.clip.map(|c| [c[0], c[1] + down, c[2], c[3] + down]), ..l.clone() }
+    }).collect()
 }
 
 /// Who shows the layers over the page.
@@ -396,6 +407,9 @@ impl Dwm {
             let (ox, oy) = l.cut.as_ref().map_or((0.0, 0.0), |c| (c.x, c.y));
             set(&l.x, -l.mid.0 - ox, &|a| x.v.SetOffsetX(a), &|v| x.v.SetOffsetX2(v))?;
             set(&l.y, -l.mid.1 - oy, &|a| x.v.SetOffsetY(a), &|v| x.v.SetOffsetY2(v))?;
+            if let (Some(f), None, Some(c)) = (&x.frame, &l.cut, &l.clip) {
+                f.SetClip2(&D2D_RECT_F { left: c[0], top: c[1], right: c[2], bottom: c[3] })?;
+            }
             if let (Some(f), Some(c)) = (&x.frame, &l.cut) {
                 // the frame turns with the line, what is in it stands still
                 f.SetOffsetX2(c.x)?;
@@ -458,7 +472,7 @@ impl Dwm {
                     None => {
                         let v = self.dc.CreateVisual()?;
                         v.SetContent(&self.picture(g, &x.pic)?)?;
-                        let frame = if x.cut.is_some() {
+                        let frame = if x.cut.is_some() || x.clip.is_some() {
                             let f = self.dc.CreateVisual()?;
                             f.AddVisual(&v, false, None)?;
                             Some(f)
@@ -574,7 +588,7 @@ mod tests {
             let h = CreateWindowExW(WS_EX_TOOLWINDOW, crate::base::ids("STATIC").as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 800, 600, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
             let g = Gfx::new().unwrap();
             let still = Track::still;
-            let l: Vec<Layer> = (0..10).map(|i| Layer { key: format!("p{i}"), pic: Pic { of: i, make: Rc::new(|_| Back::new(400, 300)) }, mid: (0.0, 0.0), x: still(0.0), y: still(0.0), turn: still(0.0), size: still(1.0), a: still(1.0), cut: (i % 2 == 0).then(|| Cut { x: 9.0, y: 9.0, turn: still(40.0) }) }).collect();
+            let l: Vec<Layer> = (0..10).map(|i| Layer { key: format!("p{i}"), pic: Pic { of: i, make: Rc::new(|_| Back::new(400, 300)) }, mid: (0.0, 0.0), x: still(0.0), y: still(0.0), turn: still(0.0), size: still(1.0), a: still(1.0), cut: (i % 2 == 0).then(|| Cut { x: 9.0, y: 9.0, turn: still(40.0) }), clip: None }).collect();
             let mut at = vec![];
             for _ in 0..14 {
                 let mut s = match dwm(h as isize) {

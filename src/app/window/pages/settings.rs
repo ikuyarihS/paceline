@@ -27,7 +27,25 @@ pub fn page(a: &App) -> Node {
         crate::hub::tell(crate::hub::WM_EXIT);
     }).top(SP3));
     v.push(text("Exit undoes every change Paceline made, stops its engine and closes this app. Closing the window keeps Paceline running in the tray.", SM, C::T2).top(SP2));
-    colg(SP4, vec![card("Settings", v), ring_card(a), limits_card(), updates_card(a)])
+    colg(SP4, vec![card("Settings", v), look_card(a), ring_card(a), limits_card(), updates_card(a)])
+}
+
+/// How the Overview is laid out and how it shows the programs. A press acts and is saved at once.
+fn look_card(a: &App) -> Node {
+    use choice::{Page, Tile};
+    let page = |x: &(Page, &str, &str, &str)| {
+        let r = x.0;
+        ctl(Look::Pill, &format!("layout-{}", x.1), x.2, move |a| a.set_layout(r)).on(a.l.layout == r).name(format!("Layout: {}. {}", x.2, x.3))
+    };
+    let tile = |x: &(Tile, &str, &str, &str)| {
+        let r = x.0;
+        ctl(Look::Pill, &format!("programs-{}", x.1), x.2, move |a| a.set_tile(r)).on(a.l.tile == r).name(format!("Programs: {}. {}", x.2, x.3))
+    };
+    let part = |head: &str, l: Vec<Node>, says: &str| col(vec![text(head, SM, C::T2).bot(SP2), wrap(SP2, SP2, l), text(says, SM, C::T1).live().top(SP2)]);
+    card("Overview", vec![
+        part("Layout", Page::ALL.iter().map(page).collect(), a.l.layout.says()),
+        part("Programs", Tile::ALL.iter().map(tile).collect(), a.l.tile.says()).top(SP4),
+    ])
 }
 
 /// What stands around the orbit on the Overview. A press acts and is saved at once.

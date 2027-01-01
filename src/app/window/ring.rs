@@ -7,7 +7,6 @@
 //! - the last things Paceline did, in words, the newest at the top.
 use super::blocks::Kind;
 use super::ui::*;
-use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Ring {
@@ -39,20 +38,7 @@ impl Ring {
     pub fn read(o: Option<&serde_json::Value>) -> Ring {
         o.and_then(|o| o[KEY].as_str()).and_then(|k| ALL.iter().find(|x| x.1 == k)).map_or(Ring::default(), |x| x.0)
     }
-    /// It has a gauge of the disk: only then is it read.
-    pub fn needs_disk(self) -> bool {
-        matches!(self, Ring::Gauges | Ring::Fullest)
-    }
 }
-/// The choice that is on show, for the reader thread (data.rs).
-static NOW: AtomicU8 = AtomicU8::new(0);
-pub fn show(r: Ring) {
-    NOW.store(r.at() as u8, SeqCst);
-}
-pub fn shown() -> Ring {
-    ALL[NOW.load(SeqCst) as usize % ALL.len()].0
-}
-
 /// One gauge. No `value`: the PC does not say.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Dial {

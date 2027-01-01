@@ -1,9 +1,11 @@
-//! The Overview: the orbit (src/app/window/orbit.rs) with what it says beside it, and eight tiles. A tile opens what the page
+//! The Overview: the orbit (src/app/window/orbit.rs) with what it says beside it, and eight tiles, in one of three layouts (choice.rs). A tile opens what the page
 //! listed before (overview.rs, busy.rs, care.rs, rules.rs) in its place; Back returns. Pressing a program shows what can be
 //! done with it, and pulling it to another ring sets its rule (rules.rs `plan`). The last 24 hours are behind the tile "Last hour".
-use super::super::blocks::{self, Kind};
+use super::super::blocks::{self, Kind, Level};
+use super::super::choice::{Page, Tile};
 use super::super::history::helps;
 use super::super::ring::{Act, Dial, Outer, Ring};
+use super::super::water;
 use super::super::orbit::{self, glyph_of, short_name, Glyph, Hour, Model, Mood, Prog, NORMAL, PAUSED, SLOWED};
 use super::super::procs::Group;
 use super::*;
@@ -32,10 +34,10 @@ pub const SHEETS: [(&str, &str); 8] = [
 /// The orbit and the column beside it stand under each other below this width.
 const BESIDE: f32 = 860.0;
 const SIDE: f32 = 336.0;
-/// The picture of the wide tile, in heights of the others' pictures. Below this width of the window all tiles stand under each
-/// other.
-const WIDE: f32 = 2.7;
-const ONE_COL: f32 = 480.0;
+/// The widest the first page gets.
+pub const MOST: f32 = 1840.0;
+/// The picture of the programs is never less high than this: then the page scrolls.
+const SEA: f32 = 140.0;
 /// The height of the control under the orbit.
 const PICK: f32 = 38.0;
 
@@ -358,59 +360,239 @@ fn times(n: usize) -> String {
 
 // ---------- the page ----------
 
+/// The width of the page.
+pub fn wide(a: &App) -> f32 {
+    (a.w - 2.0 * SP4).min(if a.l.sheet.is_none() { MOST } else { PAGE_MAX })
+}
+/// What one layout is made of: one reading, for all the parts of the page.
+struct Parts<'a> {
+    a: &'a App,
+    m: Model,
+    c: Crowd,
+    big: String,
+    small: String,
+}
+/// Builds `f` with a picture as high as fits into `all`, never less than `least`; with its height.
+fn fill(a: &App, w: f32, all: f32, least: f32, f: impl Fn(f32) -> Node) -> (Node, f32) {
+    let mut n = f(least);
+    let h = n.lay(&a.g, 0.0, 0.0, w);
+    let more = (all - h).floor();
+    if more < 1.0 { (n, h) } else { (f(least + more), h + more) }
+}
 /// `used`: the height of what stands over it.
 fn orbit_page(a: &App, used: f32) -> Node {
-    let wide = (a.w - 2.0 * SP4).min(PAGE_MAX);
+    let wide = wide(a);
     let beside = a.w >= BESIDE;
     // all of it is in sight in a window of the usual size
     let all = if beside { (a.shown_h() - used - SP4).max(560.0) } else { (wide + 12.0).min(520.0) };
-    let w = if beside { wide - SIDE - SP4 } else { wide };
-    // the choice of what is around it stands under it, where that takes no room from it
-    let pick = beside && all - PICK >= w;
-    let h = if pick { all - PICK } else { all };
+    let sea = a.l.layout == Page::Sea;
+    // the choice of what is around the orbit stands under it, where that takes no room to speak of from it
+    let picks = |w: f32, h: f32| beside && (h - PICK).min(w) >= 0.94 * h.min(w);
+    let side = match a.l.layout {
+        _ if !beside => wide,
+        Page::Sea => (wide * 0.345).clamp(SIDE, 560.0).floor(),
+        _ => (wide - SP4 - all * 1.06).clamp(SIDE, 760.0).floor(),
+    };
+    let w = if beside { wide - side - SP4 } else { wide };
+    let (h, c) = (if picks(w, all) { all - PICK } else { all }, crowd(a));
     let m = model(a, R::new(0.0, 0.0, w, h));
     let (big, small) = words(a, &m);
-    let scene = a.scene.clone();
-    let mut kids = vec![spot(orbit::HEART, format!("In use: {}, {} {}. Show what uses the PC", m.who, m.big, m.under), |a| open(a, LOAD))];
-    for p in &m.progs {
-        let state = orbit::RINGS[p.ring].1.to_lowercase();
-        let key = p.key.clone();
-        if p.more > 0 {
-            kids.push(spot(&format!("orb-{key}"), format!("{} more, {state}, {} of the CPU together. Show what uses the PC", p.more, share(p.share)), |a| open(a, LOAD)).tip(format!("{} more programs, {state}, {} of the CPU", p.more, share(p.share))));
-        } else {
-            kids.push(spot(&format!("orb-{key}"), format!("{}, {state}, {} of the CPU. Show what can be done", p.name, share(p.share)), move |a| choose(a, &key)).tip(format!("{}, {state}, {} of the CPU", p.name, share(p.share))));
+    let p = Parts { a, m, c, big, small };
+    let n = match a.l.layout {
+        Page::Sea if beside => {
+            let over = p.programs(SEA).lay(&a.g, 0.0, 0.0, w) - SEA;
+            let (right, h) = fill(a, side, all, 44.0, |h| p.sea_column(side, h));
+            row(SP4, vec![p.programs(all.max(h) - over).star(), right.w(side)])
         }
+        Page::Sea => colg(SP3, vec![p.programs(SEA), p.sea_column(wide, 44.0)]),
+        Page::Tidy if beside => {
+            let (right, _) = fill(a, side, all, SEA, |h| p.column(side, 36.0, Some(h)));
+            row(SP4, vec![p.orbit(w, all, picks(w, all)).star(), right.w(side)])
+        }
+        Page::Wide if beside => {
+            let over = p.programs(SEA).lay(&a.g, 0.0, 0.0, wide) - SEA + SP2;
+            let guess = (all * 0.25).clamp(SEA, 340.0).floor();
+            let w = (wide * 0.47).min((all - over - guess) * 1.2).max(320.0).floor();
+            let side = wide - w - SP4;
+            let least = p.column(side, 56.0, None).lay(&a.g, 0.0, 0.0, side);
+            let pic = guess.min(all - over - least).max(SEA).floor();
+            let (right, top) = fill(a, side, all - over - pic, 56.0, |h| p.column(side, h, None));
+            colg(SP2, vec![row(SP4, vec![p.orbit(w, top, picks(w, top)).w(w), right.star()]), p.programs(pic)])
+        }
+        _ => colg(SP3, vec![p.orbit(wide, all, false), p.column(wide, 36.0, Some(if a.w < 480.0 { SEA } else { 170.0 }))]),
+    };
+    if !sea {
+        a.scene.borrow_mut().next = Some(p.m.clone());
     }
-    for (i, x) in m.outer.acts.iter().take(super::super::ring::Geo::of(R::new(0.0, 0.0, w, h), Ring::Actions).acts().len()).enumerate() {
-        let y = x.clone();
-        kids.push(spot(&format!("orb-{}{i}", orbit::ACT), format!("{} {}, {}. Show why", x.name, x.what, if x.when == "now" { "just now".into() } else { format!("{} ago", x.when) }), move |a| {
-            a.l.sel.clear();
-            a.l.act = if a.l.act.as_ref().is_some_and(|z| z.exe == y.exe && z.ts == y.ts) { None } else { Some(y.clone()) };
-        }));
+    a.blocks.borrow_mut().next = Some(p.c.look);
+    n
+}
+impl Parts<'_> {
+    /// The orbit in a box of this size, with the choice of what is around it.
+    fn orbit(&self, w: f32, h: f32, pick: bool) -> Node {
+        let (a, m) = (self.a, &self.m);
+        let h = if pick { h - PICK } else { h };
+        let scene = a.scene.clone();
+        let mut kids = vec![spot(orbit::HEART, format!("In use: {}, {} {}. Show what uses the PC", m.who, m.big, m.under), |a| open(a, LOAD))];
+        for p in &m.progs {
+            let state = orbit::RINGS[p.ring].1.to_lowercase();
+            let key = p.key.clone();
+            if p.more > 0 {
+                kids.push(spot(&format!("orb-{key}"), format!("{} more, {state}, {} of the CPU together. Show what uses the PC", p.more, share(p.share)), |a| open(a, LOAD)).tip(format!("{} more programs, {state}, {} of the CPU", p.more, share(p.share))));
+            } else {
+                kids.push(spot(&format!("orb-{key}"), format!("{}, {state}, {} of the CPU. Show what can be done", p.name, share(p.share)), move |a| choose(a, &key)).tip(format!("{}, {state}, {} of the CPU", p.name, share(p.share))));
+            }
+        }
+        for (i, x) in m.outer.acts.iter().take(super::super::ring::Geo::of(R::new(0.0, 0.0, w, h), Ring::Actions).acts().len()).enumerate() {
+            let y = x.clone();
+            kids.push(spot(&format!("orb-{}{i}", orbit::ACT), format!("{} {}, {}. Show why", x.name, x.what, if x.when == "now" { "just now".into() } else { format!("{} ago", x.when) }), move |a| {
+                a.l.sel.clear();
+                a.l.act = if a.l.act.as_ref().is_some_and(|z| z.exe == y.exe && z.ts == y.ts) { None } else { Some(y.clone()) };
+            }));
+        }
+        let same = number_of((format!("{:?}", m.mood), m.progs.iter().map(|p| p.ring).collect::<Vec<_>>()));
+        let mut stage = draw(h, move |c, _, _| scene.borrow().page(c)).tag("stage").from(same).name(format!("{}. {} The program in use is in the middle, the others on the rings Normal, Slowed and Paused around it", self.big, self.small));
+        stage.kids = kids;
+        let stage = stage.id(STAGE);
+        if !pick {
+            return stage;
+        }
+        let b = ctl(Look::Combo, "orbit-ring", a.l.ring.name(), |a| {
+            let now = super::super::ring::ALL.iter().position(|x| x.0 == a.l.ring).unwrap_or(0);
+            a.choose("orbit-ring", super::super::ring::ALL.iter().map(|x| x.2.to_string()).collect(), now, |a, i| a.set_ring(super::super::ring::ALL[i].0));
+        }).name(format!("Around the orbit: {}. Choose what is there", a.l.ring.name()));
+        col(vec![stage, row(0.0, vec![col(vec![]).star(), b.hug(), col(vec![]).star()]).top(2.0)])
     }
-    let same = number_of((format!("{:?}", m.mood), m.progs.iter().map(|p| p.ring).collect::<Vec<_>>()));
-    a.scene.borrow_mut().next = Some(m.clone());
-    let mut stage = draw(h, move |c, _, _| scene.borrow().page(c)).id("").tag("stage").from(same).name(format!("{big}. {small} The program in use is in the middle, the others on the rings Normal, Slowed and Paused around it"));
-    stage.kids = kids;
-    let stage = stage.id(STAGE);
-    // the pictures in the tiles take the room the words leave
-    let pic = 44.0f32;
-    let mut side = beside_it(a, &m, &big, &small, pic, beside);
-    if beside {
-        let over = side.lay(&a.g, 0.0, 0.0, SIDE) - all;
-        side = beside_it(a, &m, &big, &small, (pic - over / (3.0 + WIDE)).floor().clamp(24.0, 60.0), beside);
-        let left = if pick {
-            let b = ctl(Look::Combo, "orbit-ring", a.l.ring.name(), |a| {
-                let now = super::super::ring::ALL.iter().position(|x| x.0 == a.l.ring).unwrap_or(0);
-                a.choose("orbit-ring", super::super::ring::ALL.iter().map(|x| x.2.to_string()).collect(), now, |a, i| a.set_ring(super::super::ring::ALL[i].0));
-            }).name(format!("Around the orbit: {}. Choose what is there", a.l.ring.name()));
-            col(vec![stage, row(0.0, vec![col(vec![]).star(), b.hug(), col(vec![]).star()]).top(2.0)])
-        } else {
-            stage
+    /// The state in a word with one line about it, and the card of what happened. The line stands beside a short word.
+    fn head(&self, w: f32) -> Vec<Node> {
+        let big = text(self.big.clone(), 30.0, C::T1).strong().head(1).live();
+        let room = measure(&self.a.g, &self.big, 30.0, true).0;
+        let mut v = vec![if room < 0.36 * w { row(SP3, vec![big.one().hug(), text(self.small.clone(), MD, C::T2).star().mid()]) } else { col(vec![big, text(self.small.clone(), MD, C::T2)]) }];
+        v.extend(event(self.a, &self.m));
+        v
+    }
+    /// The orbit already shows this number (its gauge has a name that begins so).
+    fn has(&self, name: &str) -> bool {
+        self.a.l.layout != Page::Sea && self.m.outer.dials.iter().any(|d| d.value.is_some() && (d.name == name || d.name.strip_prefix(name).is_some_and(|x| x.starts_with(" is "))))
+    }
+    /// What the gauges do not show now: the graphics card with its heat, and the disk. Each number is on the page once.
+    fn rest(&self) -> Option<Node> {
+        let st = status(self.a);
+        let (gpu, hot) = (num(&st["gpu"]).filter(|_| !self.has("Graphics")), num(&st["temp_gpu"]).filter(|_| !self.has("Graphics heat")));
+        let one = |k: &str, v: String| row(SP2, vec![text(k, XS, C::T2).one().mid(), text(v, MD, C::T1).strong().one().tab().mid()]).star();
+        let mut v = Vec::new();
+        let card: Vec<String> = gpu.map(|x| format!("{x:.0}%")).into_iter().chain(hot.map(degrees)).collect();
+        v.extend((!card.is_empty()).then(|| one("Graphics", card.join(", "))));
+        v.extend(self.a.d.disk.filter(|_| !self.has("Disk")).map(|x| one("Disk", format!("{x:.0}%"))));
+        (!v.is_empty()).then(|| row(SP3, v).bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, SP2))
+    }
+    /// The column beside the orbit (or under it). `pic`: the height of the charts; `sea`: with the programs, so high.
+    fn column(&self, w: f32, pic: f32, sea: Option<f32>) -> Node {
+        let mut v = self.head(w);
+        v.extend(self.rest());
+        v.push(tiles(140.0, SP2, vec![self.cpu(pic), self.memory(pic, sea.is_none())]));
+        v.extend(sea.map(|h| self.programs(h)));
+        v.extend(self.foot(w));
+        colg(SP2, v)
+    }
+    /// The column beside the programs when they have the place of the orbit: what the orbit told is in tiles.
+    fn sea_column(&self, w: f32, pic: f32) -> Node {
+        let (a, m, st) = (self.a, &self.m, status(self.a));
+        let (busy, late) = (charts::LOAD.get().1 as f64, m.late);
+        let pct = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0}%"));
+        let part = |v: Option<f64>| v.map(|v| (v / 100.0) as f32);
+        let hot = |v: Option<f64>| if v.is_some_and(|v| v.round() >= busy) { C::Warn } else { C::Cool };
+        let one = |id: &str, big: String, right: String, under: &str, much: Option<f32>, role: C| {
+            let bar = draw(4.0, move |c, r, _| {
+                c.round(r, 2.0, C::S3);
+                if let Some(v) = much {
+                    c.round(R::new(r.x, r.y, (r.w * v.clamp(0.0, 1.0)).max(4.0), r.h), 2.0, role);
+                }
+            }).from((much.map(|v| (v * 200.0) as i32), role));
+            let name = format!("{under}: {big}{}. Show what uses the PC", if right.is_empty() { String::new() } else { format!(", {}", plain(right.clone())) });
+            col(vec![row(SP2, vec![text(big, LG, C::T1).strong().one().tab().star(), text(right, SM, C::T2).one().hug().mid()]), text(under, XS, C::T2).one(), bar.top(SP1)]).bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, 10.0).id(id).name(name).click(|a| open(a, LOAD))
         };
-        return row(SP4, vec![left.star(), side.w(SIDE)]);
+        let heat = |k: &str| num(&st[k]).map_or(String::new(), degrees);
+        let (cpu, gpu) = (load_now(a), num(&st["gpu"]));
+        let mut v = self.head(w);
+        // (four of them: in one row or two by two)
+        v.push(tiles(if w < 640.0 { (w - SP2) / 2.0 - 1.0 } else { 140.0 }, SP2, vec![
+            one("now-cpu", pct(cpu), heat("temp_cpu"), "CPU", part(cpu), hot(cpu)),
+            one("now-graphics", pct(gpu), heat("temp_gpu"), "Graphics", part(gpu), hot(gpu)),
+            one("now-disk", pct(a.d.disk), String::new(), "Disk", part(a.d.disk), hot(a.d.disk)),
+            one("now-answer", m.big.clone(), m.under.clone(), &m.who, late.map(|v| (v / 50.0) as f32), if late.is_some_and(|v| v >= 15.0) { C::Warn } else { C::Cool }),
+        ]));
+        v.push(self.memory(20.0, false));
+        v.push(self.cpu(pic));
+        v.extend(self.foot(w));
+        colg(SP2, v)
     }
-    colg(SP3, vec![stage, side])
+    /// The four small tiles.
+    fn foot(&self, w: f32) -> Vec<Node> {
+        let four = w >= 660.0;
+        let l = [FULL, NEEDS, PARTS, EXPLORER].map(|i| thin(self.a, i, if four { 48.0 } else { 20.0 }));
+        if four {
+            return vec![tiles(150.0, SP2, l.into())];
+        }
+        let mut l = l.into_iter();
+        let two: Vec<Node> = l.by_ref().take(2).collect();
+        vec![tiles(140.0, SP2, two), tiles(140.0, SP2, l.collect())]
+    }
+    /// The CPU now and over the last hour. A number that a gauge or a tile shows is not said again.
+    fn cpu(&self, h: f32) -> Node {
+        let (a, st) = (self.a, status(self.a));
+        let load = load_now(a);
+        let sea = a.l.layout == Page::Sea;
+        let alone = sea || self.has("CPU");
+        let heat = num(&st["temp_cpu"]).filter(|_| !sea && !self.has("CPU heat")).map_or(String::new(), degrees);
+        let none = if a.d.on && !a.d.tried { "no reading yet" } else { "no reading now" };
+        let top = if sea {
+            text("CPU, last hour", XS, C::T2).one()
+        } else {
+            let (big, under) = match load {
+                Some(_) if alone => ("CPU".into(), "last hour"),
+                Some(v) => (format!("{v:.0}%"), "CPU, last hour"),
+                None => ("-".into(), "CPU, last hour"),
+            };
+            facts(big, if load.is_none() { none.into() } else { heat }, under)
+        };
+        press(col(vec![top, last_hour(a, h).top(SP1)]), LOAD, format!("Last hour, {}", load.map_or(none.into(), |v| format!("CPU {v:.0}%"))))
+    }
+    /// The memory in use. `names`: with the programs that hold most of it.
+    fn memory(&self, h: f32, names: bool) -> Node {
+        let (a, ram) = (self.a, &status(self.a)["ram"]);
+        let (used, total) = (num(&ram["used_mb"]), num(&ram["total_mb"]));
+        let none = if a.d.on && !a.d.tried { "no reading yet" } else { "no reading now" };
+        let of = used.zip(total).map(|(u, t)| format!("{:.0} of {:.0} GB", u / 1024.0, t / 1024.0));
+        let pct = num(&ram["pct"]).or(used.zip(total).map(|(u, t)| 100.0 * u / t.max(1.0)));
+        let top = match (pct, used.zip(total)) {
+            // (its percent is on the ring)
+            (Some(_), Some((u, t))) if self.has("Memory") => facts(format!("{:.0} GB", u / 1024.0), format!("of {:.0} GB", t / 1024.0), "Memory in use"),
+            (Some(v), _) => facts(format!("{v:.0}%"), of.unwrap_or_default(), "Memory"),
+            (None, _) => facts("-".into(), none.into(), "Memory"),
+        };
+        // (a name needs a line: as many as the height has)
+        let lines = if names { ((h - 26.0) / 20.0).floor().clamp(0.0, 16.0) as usize } else { 0 };
+        let mut v = vec![top, memory(a, if lines > 0 { 20.0 } else { h }).top(SP1)];
+        if lines > 0 {
+            let mut l: Vec<&Group> = a.d.procs.groups.iter().filter(|g| g.ram_mb >= 1.0).collect();
+            l.sort_by(|x, y| y.ram_mb.total_cmp(&x.ram_mb).then(x.name.cmp(&y.name)));
+            v.push(col(l.into_iter().take(lines).map(|g| row(SP2, vec![text(short_name(&g.name), XS, C::T2).one().star().mid(), text(gb(g.ram_mb), XS, C::T1).one().tab().hug().mid()]).min(20.0)).collect()).top(6.0));
+        }
+        press(col(v), MEMORY, format!("Memory, {}", used.zip(total).map_or(none.into(), |(u, t)| format!("{:.1} of {:.0} GB", u / 1024.0, t / 1024.0))))
+    }
+}
+fn degrees(t: f64) -> String {
+    let role = charts::temp_role(t);
+    if role == C::Cool { format!("{t:.0} °C") } else { ink(role, format!("{t:.0} °C")) }
+}
+/// A number, what stands at its right, and what it is.
+fn facts(big: String, right: String, under: &str) -> Node {
+    col(vec![row(SP2, vec![text(big, LG, C::T1).strong().one().tab().star(), text(right, XS, C::T2).one().hug().mid()]), text(under, XS, C::T2).one()])
+}
+/// A tile that opens a page.
+fn press(n: Node, i: usize, name: String) -> Node {
+    n.bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, 10.0).id(format!("tile-{i}")).name(format!("{name}. Open {}", SHEETS[i].0)).click(move |a| open(a, i))
 }
 fn share(v: f32) -> String {
     let p = v as f64 * 100.0;
@@ -420,30 +602,15 @@ fn share(v: f32) -> String {
 fn spot(id: &str, name: String, act: impl Fn(&mut App) + 'static) -> Node {
     draw(0.0, |_, _, _| {}).id(id).name(name).tag("orb").click(act)
 }
-fn beside_it(a: &App, m: &Model, big: &str, small: &str, pic: f32, beside: bool) -> Node {
-    let mut v = vec![text(big, 30.0, C::T1).strong().head(1).live(), text(small, MD, C::T2).top(SP1), numbers(a).m(0.0, SP5, 0.0, SP4)];
-    v.extend(event(a, m).map(|n| n.bot(SP3)));
-    let least = if a.w < ONE_COL { 4000.0 } else if beside { 150.0 } else { 140.0 };
-    let two = |l: [usize; 2]| tiles(least, SP2, l.map(|i| tile(a, i, pic)).into());
-    v.push(colg(SP2, vec![two([LOAD, MEMORY]), programs(a, (pic * WIDE).round()), two([FULL, NEEDS]), two([PARTS, EXPLORER])]));
-    col(v).pad(0.0, if beside { SP2 } else { 0.0 }, 0.0, 0.0)
-}
-/// CPU, graphics card and memory. A missing one says so.
-fn numbers(a: &App) -> Node {
-    let st = status(a);
-    let pct = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0}%"));
-    let temp = |k: &str, w: &str| num(&st[k]).map_or(w.to_string(), |t| format!("{w}, {}", if charts::temp_role(t) == C::Cool { format!("{t:.0} °C") } else { ink(charts::temp_role(t), format!("{t:.0} °C")) }));
-    let one = |big: String, small: String| col(vec![text(big, LG, C::T1).strong().one().tab(), text(small, SM, C::T2).one()]).star();
-    let v = vec![one(pct(load_now(a)), temp("temp_cpu", "CPU")), one(pct(num(&st["gpu"])), temp("temp_gpu", "GPU")), one(num(&st["ram"]["used_mb"]).map_or("-".into(), gb0), "Memory".into())];
-    row(SP3, v)
-}
-fn gb0(mb: f64) -> String {
-    format!("{:.0} GB", mb / 1024.0)
-}
-
 // ---------- the card: what happened, and what can be taken back ----------
 
 fn box_with(hot: bool, icon: Glyph, title: String, sub: String, more: Vec<Node>) -> Node {
+    let mut v = vec![box_line(hot, icon, title, sub, vec![])];
+    v.extend(more);
+    col(v).bg(if hot { C::HeartAcc } else { C::S1 }).rad(8.0).pad(SP3, 10.0, SP3, 10.0)
+}
+/// What happened, and its button at the right.
+fn box_line(hot: bool, icon: Glyph, title: String, sub: String, button: Vec<Node>) -> Node {
     let disc = draw(28.0, move |c, r, _| {
         c.dot(r.x + 14.0, r.y + 14.0, 14.0, if hot { C::Acc } else { C::S3 });
         orbit::glyph(c, icon, r.x + 14.0, r.y + 14.0, 17.0, if hot { C::OnAcc } else { C::T2 }, 2.0);
@@ -452,9 +619,12 @@ fn box_with(hot: bool, icon: Glyph, title: String, sub: String, more: Vec<Node>)
     if !sub.is_empty() {
         w.push(text(sub, SM, if hot { C::T1 } else { C::T2 }));
     }
-    let mut v = vec![row(SP3, vec![disc, col(w).star().mid()])];
-    v.extend(more);
-    col(v).bg(if hot { C::HeartAcc } else { C::S1 }).rad(8.0).pad(SP3, SP3, SP3, SP3)
+    let mut v = vec![disc.mid(), col(w).star().mid()];
+    v.extend(button.into_iter().map(|b| b.mid()));
+    row(SP3, v)
+}
+fn box_one(hot: bool, icon: Glyph, title: String, sub: String, button: Vec<Node>) -> Node {
+    col(vec![box_line(hot, icon, title, sub, button)]).bg(if hot { C::HeartAcc } else { C::S1 }).rad(8.0).pad(SP3, 10.0, SP3, 10.0)
 }
 fn event(a: &App, m: &Model) -> Option<Node> {
     if !a.l.sel.is_empty() {
@@ -469,7 +639,7 @@ fn event(a: &App, m: &Model) -> Option<Node> {
     if let Some(b) = &a.l.back {
         // (Paceline went off, ended or only watches since: the rule is there and does nothing now)
         let (title, sub) = rules::waits(a, b).map_or((b.title.clone(), b.sub.clone()), |then| (format!("The rule for {} is saved", short_name(&b.exe)), then));
-        return Some(box_with(true, Glyph::Window, title, sub, vec![primary("orb-undo", "Undo", rules::take_back).name(format!("Undo: {}", b.title)).off(a.busy("rules")).wide().top(SP3)]));
+        return Some(box_one(true, Glyph::Window, title, sub, vec![primary("orb-undo", "Undo", rules::take_back).name(format!("Undo: {}", b.title)).off(a.busy("rules"))]));
     }
     if said {
         return Some(box_with(false, Glyph::Window, a.l.say.clone(), String::new(), vec![]));
@@ -484,7 +654,7 @@ fn event(a: &App, m: &Model) -> Option<Node> {
     let undo = || {
         let who = s(&st["foreground"]);
         let one = !who.is_empty() && overview::open_now(a).iter().any(|r| r.exe.eq_ignore_ascii_case(who) && &*r.feature != "rules");
-        one.then(|| primary("orb-felt", "Undo", felt_worse).name("Felt worse: undo the last change").off(a.busy("felt")).wide().top(SP3)).into_iter().collect::<Vec<_>>()
+        one.then(|| primary("orb-felt", "Undo", felt_worse).name("Felt worse: undo the last change").off(a.busy("felt"))).into_iter().collect::<Vec<_>>()
     };
     if let Some(c) = helped {
         let slow = crowd(a).of[Kind::Slowed as usize].len();
@@ -496,11 +666,11 @@ fn event(a: &App, m: &Model) -> Option<Node> {
             (n, 0) => format!("{} slowed", count2(n, "program runs", "programs run")),
             (n, k) => format!("{} slowed, {} paused", count2(n, "program runs", "programs run"), count(k, "job")),
         };
-        return Some(box_with(true, Glyph::Window, did, waited(c).unwrap_or(format!("Since {}, {}", hm(ts(c)), dur((a.time() - ts(c)).max(0.0)))), undo()));
+        return Some(box_one(true, Glyph::Window, did, waited(c).unwrap_or(format!("Since {}, {}", hm(ts(c)), dur((a.time() - ts(c)).max(0.0)))), undo()));
     }
     if m.mood == Mood::Helped {
         let back = if s(&st["game"]).is_empty() && list(&st["games"]).is_empty() { "What Paceline slowed or paused goes on by itself when there is room again." } else { "What Paceline changed goes back when the game closes." };
-        return Some(box_with(true, Glyph::Window, slow_or_still(a).unwrap_or("Made room".into()), back.into(), undo()));
+        return Some(box_one(true, Glyph::Window, slow_or_still(a).unwrap_or("Made room".into()), back.into(), undo()));
     }
     // the last help on record
     let last = a.d.full.iter().rev().find(|e| helps(e) && full.is_none_or(|c| ts(c) as u64 != e.ts));
@@ -601,6 +771,10 @@ fn program_card(a: &App, m: &Model) -> Option<Node> {
     let disk = rules::low_disk(a, &g.name);
     if disk.is_some() {
         b.push(secondary("orb-rules", "Open Your rules", |a| a.show_page(RULES)));
+    }
+    // (without the orbit a press on a job shows this card: the way to the jobs is here)
+    if a.l.layout == Page::Sea && crowd(a).look.progs.iter().any(|p| p.job && p.key == g.name.to_lowercase()) {
+        b.push(secondary("orb-jobs", "Background jobs", |a| open(a, JOBS)));
     }
     b.push(secondary("orb-close", "Close", |a| a.l.sel.clear()));
     let mut v = Vec::new();
@@ -709,29 +883,23 @@ pub fn drag_end(a: &mut App, drop: bool) -> bool {
 
 // ---------- the tiles ----------
 
-fn tile(a: &App, i: usize, h: f32) -> Node {
-    let st = status(a);
+/// One of the four small ones: a picture and two short lines, or one line.
+fn thin(a: &App, i: usize, high: f32) -> Node {
     let day = a.d.day;
     let (full, helped) = day.iter().fold((0, 0), |x, h| (x.0 + h.full as usize, x.1 + h.helped as usize));
     let known = day.iter().any(|h| h.seen);
-    let hours = on_record(&day);
     let acts = overview::actions(a).len();
-    let goals = a.d.rules.as_ref().map(|d| list(&d["goals"]).iter().map(|g| yes(&g["on"])).collect::<Vec<_>>());
-    let ram = &st["ram"];
     let none = if a.d.on && !a.d.tried { "no reading yet" } else { "no reading now" };
-    let (title, sub): (String, String) = match i {
-        LOAD => ("Last hour".into(), load_now(a).map_or(none.into(), |v| format!("CPU {v:.0}%"))),
-        MEMORY => ("Memory".into(), num(&ram["used_mb"]).zip(num(&ram["total_mb"])).map_or(none.into(), |(u, t)| format!("{:.1} of {:.0} GB", u / 1024.0, t / 1024.0))),
-        FULL => (if full > 0 { format!("Full {}", times(full)) } else if known { "Never full".into() } else { "When it was full".into() }, if full > 0 { format!("helped {}", times(helped)) } else if known { hours } else { "no record yet".into() }),
-        NEEDS => ("Needs you".into(), if acts == 0 && a.d.on && !a.d.tried { none.into() } else if acts == 0 { "nothing right now".into() } else { ink(C::Warn, count(acts, "thing")) }),
-        PARTS => ("Rules and parts".into(), goals.as_ref().map_or("not read yet".into(), |g| format!("{} on", count(g.iter().filter(|x| **x).count(), "goal")))),
-        _ => ("Restart Explorer".into(), if a.busy("explorer") { "restarting" } else { "if it is slow" }.into()),
+    let two = |pic: Node, title: String, sub: String| {
+        let name = format!("{title}, {}", plain(sub.clone()));
+        press(row(SP2, vec![pic.mid(), col(vec![text(title, MD, C::T1).strong().one(), text(sub, XS, C::T2).one()]).star().mid()]).min(36.0), i, name).pad(10.0, 6.0, 10.0, 6.0)
     };
-    let pic: Node = match i {
-        LOAD => last_hour(a, h),
-        MEMORY => memory(a, h),
-        FULL => columns(day, local(a.time()).h as usize % 24, h),
-        NEEDS => draw(h, move |c, r, _| {
+    let one = |title: &str, sub: String, said: String| {
+        press(row(SP2, vec![text(title, MD, C::T1).strong().one().star().mid(), text(sub, XS, C::T2).one().hug().mid()]).min(high), i, format!("{title}, {said}")).pad(10.0, SP2, 10.0, SP2)
+    };
+    match i {
+        FULL => two(columns(day, local(a.time()).h as usize % 24, 26.0).w(28.0), if full > 0 { format!("Full {}", times(full)) } else if known { "Never full".into() } else { "When full".into() }, if full > 0 { format!("helped {}", times(helped)) } else if known { on_record(&day) } else { "no record yet".into() }),
+        NEEDS => two(draw(26.0, move |c, r, _| {
             let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             if acts == 0 {
                 c.circle(x, y, 12.0, C::Ctrl, 2.0, &[]);
@@ -741,31 +909,16 @@ fn tile(a: &App, i: usize, h: f32) -> Node {
                 let s = measure(c.g, "!", MD, true);
                 c.text("!", x - s.0 / 2.0, y - s.1 / 2.0, MD, C::S1, true);
             }
-        }).from(acts),
+        }).w(28.0).from(acts), "Needs you".into(), if acts == 0 && a.d.on && !a.d.tried { none.into() } else if acts == 0 { "nothing right now".into() } else { ink(C::Warn, count(acts, "thing")) }),
         PARTS => {
-            let g = goals.clone().unwrap_or_default();
-            let k = g.clone();
-            draw(h, move |c, r, _| (0..3).for_each(|i| {
-                let on = g.get(i).copied();
-                let step = (r.h / 3.0).min(13.0);
-                let (x, y) = (r.x + r.w / 2.0 - 13.0, r.y + (r.h - 3.0 * step) / 2.0 + i as f32 * step);
-                let b = R::new(x, y + 1.0, 26.0, step - 3.0);
-                if on == Some(true) { c.round(b, b.h / 2.0, C::Ctrl) } else { c.frame(b, b.h / 2.0, C::Ctrl, 1.2) }
-                if let Some(on) = on {
-                    c.dot(if on { b.right() - b.h / 2.0 } else { b.x + b.h / 2.0 }, b.y + b.h / 2.0, b.h / 2.0 - 2.0, if on { C::T1 } else { C::Ctrl });
-                }
-            })).from(k)
+            let on = a.d.rules.as_ref().map(|d| list(&d["goals"]).iter().filter(|g| yes(&g["on"])).count());
+            one("Rules and parts", on.map_or(String::new(), |n| format!("{n} on")), on.map_or("not read yet".into(), |n| format!("{} on", count(n, "goal"))))
         }
-        _ => draw(h, |c, r, _| {
-            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-            let b = R::new(x - 24.0, y - 14.0, 48.0, 28.0);
-            c.round(b, 3.0, C::S3);
-            c.round(R::new(b.x, b.bottom() - 7.0, b.w, 7.0), 2.0, C::Ctrl);
-            c.arc(x, y - 4.0, 5.5, 0.12, 0.92, C::T2, 1.8);
-            c.area(&[(x + 1.0, y - 12.5), (x + 6.5, y - 9.6), (x + 1.4, y - 6.4)], C::T2, 1.0);
-        }).from(0),
-    };
-    col(vec![pic, text(title.clone(), MD, C::T1).strong().one().top(SP1), text(sub.clone(), XS, C::T2).one()]).bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, SP2).id(format!("tile-{i}")).name(format!("{title}, {}. Open {}", plain(sub), SHEETS[i].0)).click(move |a| open(a, i))
+        _ => {
+            let busy = a.busy("explorer");
+            one("Restart Explorer", if busy { "restarting".into() } else { String::new() }, if busy { "restarting" } else { "if it is slow" }.into())
+        }
+    }
 }
 /// What was done to a process, or None: it runs as it would without Paceline. A job's low priority is how it always runs, and
 /// one that was taken out of it runs normally. A low disk priority alone slows nobody: the program has the CPU as before.
@@ -793,6 +946,8 @@ fn kind_of(feature: &str, action: &Value) -> Option<Kind> {
 struct Crowd {
     look: blocks::Look,
     of: [Vec<String>; 6],
+    /// how many processes go first, run normally, are lowered, slowed and paused, and the programs they are of
+    levels: [(usize, Vec<String>); 5],
     jobs: Vec<(String, usize)>,
     more_jobs: usize,
 }
@@ -815,14 +970,14 @@ fn crowd(a: &App) -> Crowd {
         *still.entry(k.to_lowercase()).or_default() += f(n) as usize;
     }
     let all = p.cores.max(1) as f32;
-    let mut c = Crowd { look: blocks::Look { ts: p.ts, secs: p.secs, progs: vec![] }, of: Default::default(), jobs: vec![], more_jobs: f(&l["more"]) as usize };
+    let mut c = Crowd { look: blocks::Look { ts: p.ts, secs: p.secs, progs: vec![], tile: a.l.tile }, of: Default::default(), levels: Default::default(), jobs: vec![], more_jobs: f(&l["more"]) as usize };
     for g in &p.groups {
         let key = g.name.to_lowercase();
         let n = g.count.max(1);
         let known = g.pids.len() == n && g.each.len() == n;
         let mut b: Vec<blocks::Block> = (0..n).map(|i| {
             let (id, load) = if known { (g.pids[i], g.each[i]) } else { (i as u32, g.cores as f32 / n as f32) };
-            blocks::Block { key: format!("{key}/{id}"), load: load / all, kind: Kind::Left }
+            blocks::Block { key: format!("{key}/{id}"), load: load / all, kind: Kind::Left, base: if known { g.base.get(i).copied().unwrap_or(0) } else { 0 } }
         }).collect();
         let mut done: Vec<String> = Vec::new();
         let mut new: Vec<(Kind, usize)> = Vec::new();
@@ -865,7 +1020,18 @@ fn crowd(a: &App) -> Crowd {
             done.push("Slowed: your rule".into());
         }
         let state = match ring { PAUSED => Kind::Paused, SLOWED => Kind::Slowed, _ => b.iter().map(|x| x.kind).filter(|k| *k < Kind::Slowed).max().unwrap_or_default() };
+        // (one that is slowed or paused as a whole, and nobody says which of its processes: all of them)
+        if state >= Kind::Slowed && b.iter().all(|x| x.kind != state) {
+            b.iter_mut().for_each(|x| x.kind = state);
+        }
         c.of[state as usize].push(name.clone());
+        for l in Level::ALL {
+            let n = b.iter().filter(|x| x.level() == l).count();
+            c.levels[l as usize].0 += n;
+            if n > 0 {
+                c.levels[l as usize].1.push(name.clone());
+            }
+        }
         c.jobs.extend(job.map(|j| (name.clone(), j.1)));
         let note = match job {
             Some(j) if j.1 < n => format!("{} of the {n} are background jobs{}", j.1, if low { ", at low priority as always" } else { "" }),
@@ -880,67 +1046,78 @@ fn crowd(a: &App) -> Crowd {
 fn few(l: &[String], n: usize) -> String {
     if l.len() <= n { l.join(", ") } else { format!("{} and {} more", l[..n].join(", "), l.len() - n) }
 }
-/// One tile over both columns: all programs that run, as big as what they use, in the colour of their state. A press
-/// on a job opens the jobs, on any other one what is changed; the keyboard and a screen reader have a control for each.
-fn programs(a: &App, h: f32) -> Node {
-    let st = status(a);
-    let c = crowd(a);
-    let all = c.look.progs.len();
-    let [_, changed, raised, moved, slowed, paused] = &c.of;
-    let low = f(&st["hold_state"]["low_priority"]) as usize;
-    let jobs = c.jobs.iter().map(|j| j.1).sum::<usize>() + c.more_jobs;
-    // the line under it is the key of its colours: each number has its place, so none ever moves another one
-    let counts = [(Kind::Left, all - slowed.len() - paused.len(), "normal"), (Kind::Slowed, slowed.len(), "slowed"), (Kind::Paused, paused.len(), "paused")];
-    let digits = all.to_string().len().max(3);
-    let (line, whole) = if all == 0 {
-        let t = if a.d.on && !a.d.tried { "no reading yet" } else { "no reading now" };
-        (text(t, XS, C::T2).one(), t.to_string())
-    } else {
-        let one = |(k, n, w): &(Kind, usize, &str)| {
-            let (fill, _, edge) = blocks::colours(*k);
-            let t = format!("{n} {w}");
-            let room = measure(&a.g, &format!("{} {w}", "0".repeat(digits)), XS, false).0.ceil() + 1.0;
+impl Parts<'_> {
+    /// All programs that run, as big as what they use, by who goes before whom. A press on a job opens the jobs, on any other one
+    /// what is changed (in the place of the orbit it is chosen, as it is there); the keyboard and a screen reader have a
+    /// control for each.
+    fn programs(&self, h: f32) -> Node {
+        let (a, c) = (self.a, &self.c);
+        let all: usize = c.levels.iter().map(|l| l.0).sum();
+        let low = f(&status(a)["hold_state"]["low_priority"]) as usize;
+        let [_, changed, raised, moved, slowed, paused] = &c.of;
+        let jobs = c.jobs.iter().map(|j| j.1).sum::<usize>() + c.more_jobs;
+        let none = if a.d.on && !a.d.tried { "no reading yet" } else { "no reading now" };
+        // the line under it is the key of its colours: five columns of one width, so no number ever moves another one
+        let wet = a.l.tile != Tile::Blocks;
+        let one = |l: Level| {
+            let (fill, _, edge) = if wet || l != Level::Paused { water::colours(l) } else { blocks::tones(l) };
             let mark = draw(9.0, move |c, r, _| {
-                c.round(r, 2.0, fill);
+                let round = if wet { 4.5 } else { 2.0 };
+                c.round(r, round, fill);
                 if let Some(e) = edge {
-                    c.frame(r, 2.0, e, 1.25);
+                    c.frame(r, round, e, 1.25);
                 }
-            }).w(9.0).from(*k);
-            row(SP1, vec![mark.mid(), text(t, XS, C::T2).one().tab().mid()]).w(9.0 + SP1 + room)
+            }).w(9.0).from((l, wet));
+            let n = c.levels[l as usize].0;
+            col(vec![text(if all == 0 { "-".into() } else { n.to_string() }, MD, C::T1).strong().one().tab(), row(SP1, vec![mark.mid(), text(l.word(), XS, C::T2).one().star().mid()])]).id(format!("level-{}", l.word())).star()
         };
-        (row(SP2, counts.iter().map(one).collect()), counts.iter().map(|x| format!("{} {}", x.1, x.2)).collect::<Vec<_>>().join(", "))
-    };
-    let some = c.look.progs.iter().any(|p| p.job);
-    let said = a.l.block.as_ref().map(|k| a.blocks.borrow().words(k)).filter(|w| !w.is_empty()).map_or(String::new(), |w| format!("{}. ", w.join(". ")));
-    let mine = |job: bool| a.on_blocks().filter(|j| *j == job).map_or("", |_| &said);
-    let list_: String = [(slowed, "Slowed"), (paused, "Paused"), (moved, "Moved to other cores"), (raised, "Raised to a higher priority"), (changed, "Changed")].iter().filter(|x| !x.0.is_empty()).map(|x| format!(" {}: {}.", x.1, few(x.0, 40))).collect();
-    let names = c.jobs.iter().map(|j| if j.1 > 1 { format!("{} {}", j.0, j.1) } else { j.0.clone() }).collect::<Vec<_>>().join(", ");
-    let blocks_ = a.blocks.clone();
-    let scene = a.scene.clone();
-    let spot = |i: usize, name: String| draw(0.0, |_, _, _| {}).id(format!("tile-{i}")).name(name).tag("key").click(move |a| open(a, i));
-    let mut pic = draw(h, move |c, _, _| {
-        if !scene.borrow().glides() {
-            blocks_.borrow().paint(c, scene.borrow().now());
-        }
-    }).from(1).id(super::super::BLOCKS);
-    pic.kids.push(spot(CHANGED, format!("{}Programs, {whole}.{list_} Open {}", mine(false), SHEETS[CHANGED].0)));
-    if some {
-        pic.kids.push(spot(JOBS, format!("{}Background jobs, {}: {names}{}. Open {}", mine(true), count(jobs, "job"), if c.more_jobs > 0 { format!(" and {} more", c.more_jobs) } else { String::new() }, SHEETS[JOBS].0)));
+        let whole = if all == 0 { none.to_string() } else { format!("{}: {}", count2(all, "process", "processes"), Level::ALL.map(|l| format!("{} {}", c.levels[l as usize].0, l.word())).join(", ")) };
+        let some = c.look.progs.iter().any(|p| p.job);
+        let said = a.l.block.as_ref().map(|k| a.blocks.borrow().words(k)).filter(|w| !w.is_empty()).map_or(String::new(), |w| format!("{}. ", w.join(". ")));
+        let mine = |job: bool| a.on_blocks().filter(|j| *j == job).map_or("", |_| &said);
+        let (first, lowered) = (&c.levels[0].1, &c.levels[2].1);
+        let list_: String = [(first, "First"), (lowered, "Lowered"), (slowed, "Slowed"), (paused, "Paused"), (moved, "Moved to other cores"), (raised, "Raised to a higher priority"), (changed, "Changed")].iter().filter(|x| !x.0.is_empty()).map(|x| format!(" {}: {}.", x.1, few(x.0, 40))).collect();
+        let names = c.jobs.iter().map(|j| if j.1 > 1 { format!("{} {}", j.0, j.1) } else { j.0.clone() }).collect::<Vec<_>>().join(", ");
+        let blocks_ = a.blocks.clone();
+        let scene = a.scene.clone();
+        let spot = |i: usize, name: String| draw(0.0, |_, _, _| {}).id(format!("tile-{i}")).name(name).tag("key").click(move |a| {
+            if !pick(a, a.l.block.clone()) {
+                open(a, i);
+            }
+        });
+        let mut pic = draw(h, move |c, _, _| {
+            if !scene.borrow().glides() {
+                blocks_.borrow().paint(c, scene.borrow().now());
+            }
+        }).from(1).id(super::super::BLOCKS);
+        pic.kids.push(spot(CHANGED, format!("{}Programs, {whole}.{list_} Open {}", mine(false), SHEETS[CHANGED].0)));
+        pic.kids.push(spot(JOBS, if some {
+            format!("{}Background jobs, {}{}: {names}{}. Open {}", mine(true), count(jobs, "job"), if low > 0 { format!(", {low} at low priority") } else { String::new() }, if c.more_jobs > 0 { format!(" and {} more", c.more_jobs) } else { String::new() }, SHEETS[JOBS].0)
+        } else {
+            format!("Background jobs: none runs now. Open {}", SHEETS[JOBS].0)
+        }));
+        let look = ctl(Look::Link, "programs-look", &format!("{} \u{25be}", a.l.tile.name()), |a| {
+            let (t, p) = (Tile::ALL.iter().position(|x| x.0 == a.l.tile), Page::ALL.iter().position(|x| x.0 == a.l.layout));
+            let l = vec![(Tile::ALL.iter().map(|x| format!("Programs: {}", x.2)).collect(), t.unwrap_or(0)), (Page::ALL.iter().map(|x| format!("Layout: {}", x.2)).collect(), p.unwrap_or(0))];
+            a.choose_of("programs-look", l, |a, list, i| if list == 0 { a.set_tile(Tile::ALL[i].0) } else { a.set_layout(Page::ALL[i].0) });
+        }).name(format!("Programs shown as {}, layout {}. Choose another look or layout", a.l.tile.name(), a.l.layout.name()));
+        let head = row(0.0, vec![text("Programs", MD, C::T1).strong().one().hug().mid(), look.mid(), col(vec![]).star(), text(if all == 0 { none.into() } else { count2(all, "process", "processes") }, XS, C::T2).one().tab().hug().mid()]).top(SP1);
+        col(vec![pic, head, row(0.0, Level::ALL.map(one).into())]).bg(C::S1).rad(8.0).pad(SP3, SP3, SP3, SP2).id(super::super::PROGRAMS).click(|a| {
+            let at = a.now.mouse.and_then(|(x, y)| a.blocks.borrow().hit(x, y));
+            if pick(a, at.clone()) {
+                return;
+            }
+            let job = at.is_some_and(|k| a.blocks.borrow().is_job(&k));
+            open(a, if job { JOBS } else { CHANGED });
+        }).hits(|_, _| true)
     }
-    a.blocks.borrow_mut().next = Some(c.look);
-    // (no job runs: what the jobs have to say is still a press away)
-    let title = text("Programs", MD, C::T1).strong().one().star().mid();
-    let right = if some {
-        text(if low > 0 { format!("{} at low priority", count(low, "job")) } else { count(jobs, "job") }, XS, C::T2).one().hug().mid()
-    } else {
-        text("Background jobs", XS, C::T2).hug().pad(SP1, SP1, SP1, SP1).id(format!("tile-{JOBS}")).name(format!("Background jobs: none runs now. Open {}", SHEETS[JOBS].0)).click(|a| open(a, JOBS)).mid()
-    };
-    let head = row(SP2, vec![title, right]).top(SP1);
-    col(vec![pic, head, line]).bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, SP2).id(super::super::PROGRAMS).click(|a| {
-        let at = a.now.mouse.and_then(|(x, y)| a.blocks.borrow().hit(x, y));
-        let job = at.is_some_and(|k| a.blocks.borrow().is_job(&k));
-        open(a, if job { JOBS } else { CHANGED });
-    }).hits(|_, _| true)
+}
+/// In the place of the orbit a press on a program shows what can be done with it. True: it did.
+fn pick(a: &mut App, block: Option<String>) -> bool {
+    let Some(p) = block.filter(|_| a.l.layout == Page::Sea).and_then(|k| a.blocks.borrow().program(&k)) else { return false };
+    a.l.act = None;
+    choose(a, &p);
+    true
 }
 /// The CPU over the last hour, a mark where Paceline helped, a dot for now.
 fn last_hour(a: &App, h: f32) -> Node {
@@ -960,11 +1137,11 @@ fn last_hour(a: &App, h: f32) -> Node {
             c.area(&l, C::Disc, 1.0);
         }
         for m in &marks {
-            let x = (r.x + m * r.w).clamp(r.x + 4.0, r.right() - 4.0);
+            let x = within(r.x + m * r.w, r.x + 4.0, r.right() - 4.0);
             c.area(&[(x, r.bottom() - 8.0), (x - 4.0, r.bottom()), (x + 4.0, r.bottom())], C::Acc, 1.0);
         }
         if let Some(v) = dot {
-            c.dot(r.right() - 3.0, y(v).clamp(r.y + 3.0, r.bottom() - 3.0), 3.0, C::T1);
+            c.dot(r.right() - 3.0, within(y(v), r.y + 3.0, r.bottom() - 3.0), 3.0, C::T1);
         }
     }).from(of)
 }
@@ -1457,31 +1634,25 @@ mod tests {
     #[test]
     fn the_programs_tile_says_and_opens_what_the_two_did() {
         let mut a = app();
-        let n = a.d.procs.groups.len();
+        // (its blocks are looked for by their places: the look with blocks)
+        a.l.tile = Tile::Blocks;
+        let n: usize = a.d.procs.groups.iter().map(|g| g.count).sum();
         a.d.reply["status"]["hold_state"]["low_priority"] = 29.into();
         open_rows(&mut a, vec![json!({"ts": 1, "exe": "node.exe", "pid": 6, "n": 16, "feature": "jobs", "action": {"restrain": "full"}})]);
         let says = |a: &App, slow: usize, still: usize| {
-            let o = read(a);
-            assert!(o.contains(&format!("{} normal", n - slow - still)) && o.contains(&format!("{slow} slowed")) && o.contains(&format!("{still} paused")) && o.contains("29 jobs at low priority"), "{o}");
+            let (l, o) = (levels(a), format!("{} {}", named(a, "tile-4"), named(a, "tile-3")));
+            assert!(l.len() == 5 && l.iter().map(|x| x.0).sum::<usize>() == n && (l[3].0, l[4].0) == (slow, still) && l[0].0 > 0 && l[2].0 > 0, "{l:?}");
+            assert!(o.contains(&format!("{n} processes: {} first, {} normal, {} lowered, {slow} slowed, {still} paused", l[0].0, l[1].0, l[2].0)) && o.contains("29 at low priority") && !o.contains("jobs at low priority"), "{o}");
         };
         says(&a, 0, 0);
-        let places = |a: &App| {
-            let mut v = vec![];
-            a.root.walk(&mut |n| {
-                if n.words().ends_with(" normal") || n.words().ends_with(" slowed") || n.words().ends_with(" paused") {
-                    v.push(n.r.x);
-                }
-                true
-            });
-            v
-        };
+        let places = |a: &App| levels(a).iter().map(|l| (l.1.x, l.1.w)).collect::<Vec<_>>();
         let was = places(&a);
         open_rows(&mut a, vec![json!({"ts": 1, "exe": "chat.exe", "pid": 5, "feature": "calm", "reason": "game.exe runs and goes first", "action": {"restrain": "calm"}}), json!({"ts": 1, "exe": "browser.exe", "pid": 5, "feature": "restraint", "action": {"cpu_sets": [256, 257]}})]);
         says(&a, 1, 0);
         assert!(a.blocks.borrow().boxes().iter().any(|b| b.0.starts_with("browser.exe") && b.2 == Kind::Moved), "moved is normal, with an edge");
         open_rows(&mut a, vec![json!({"ts": 1, "exe": "python.exe", "pid": 5, "feature": "hold", "reason": "game running (game.exe)", "action": "suspend"})]);
         says(&a, 0, 1);
-        assert!(was.len() == 3 && was == places(&a), "no number moves another one");
+        assert!(was == places(&a) && was.iter().all(|x| (x.1 - was[0].1).abs() < 0.6), "five equal columns, and no number moves another one: {was:?}");
         // (what is pointed at, pressed and read out is what is seen: the change is over first)
         let over = a.scene.borrow().now() + 2.0;
         a.scene.borrow_mut().fixed = Some(over);
@@ -1515,6 +1686,187 @@ mod tests {
             assert!(key_(&mut a, 0x1B) && a.l.block.is_none());
         }
     }
+    /// What a screen reader says of a control.
+    fn named(a: &App, id: &str) -> String {
+        let mut t = String::new();
+        a.root.walk(&mut |n| {
+            if n.id == id {
+                t = n.name.clone();
+            }
+            true
+        });
+        t
+    }
+    /// The five columns under the programs: their number and their place.
+    fn levels(a: &App) -> Vec<(usize, R)> {
+        Level::ALL.map(|l| {
+            let mut v = (0, R::default());
+            a.root.walk(&mut |n| {
+                if n.id == format!("level-{}", l.word()) {
+                    v = (n.kids[0].words().parse().unwrap(), n.r);
+                }
+                true
+            });
+            v
+        }).into()
+    }
+    /// The same in the water: a press on a bubble or a speck, and the keyboard; who goes first and who is lowered is said.
+    #[test]
+    fn the_water_says_and_opens_the_same() {
+        for tile in [Tile::Quiet, Tile::Floor] {
+            let mut a = app();
+            a.l.tile = tile;
+            open_rows(&mut a, vec![json!({"ts": 1, "exe": "node.exe", "pid": 6, "n": 16, "feature": "jobs", "action": {"restrain": "full"}})]);
+            let o = format!("{} {}", named(&a, "tile-4"), named(&a, "tile-3"));
+            assert!(o.contains(" First: ") && o.contains(" Lowered: ") && o.contains("Editor") && o.contains("Node 16"), "{o}");
+            let keys: Vec<(String, bool)> = [false, true].into_iter().flat_map(|job| {
+                let k = a.blocks.borrow().beside(job, None, 1).unwrap();
+                [(k, job)]
+            }).collect();
+            for (k, job) in keys {
+                assert!(a.blocks.borrow().is_job(&k) == job && a.blocks.borrow().program(&k).is_some(), "{k}");
+                let r = a.blocks.borrow().place(&k).unwrap();
+                a.now.mouse = Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
+                a.press(super::super::super::PROGRAMS);
+                assert_eq!(a.l.sheet, Some(if job { JOBS } else { CHANGED }), "{tile:?} {k}");
+                a.press("sheet-close");
+                let id = if job { "tile-3" } else { "tile-4" };
+                a.look("", id);
+                assert!(key_(&mut a, 0x27) && a.l.block.is_some());
+                a.build();
+                assert!(named(&a, id).contains("over the last minute"));
+                assert!(key_(&mut a, 0x1B) && a.l.block.is_none());
+            }
+        }
+    }
+    /// Every text of the page with its place.
+    fn texts(a: &App) -> Vec<(String, R)> {
+        let mut v = vec![];
+        a.root.walk(&mut |n| {
+            if n.kids.is_empty() && n.tag != "key" && !n.words().is_empty() && n.r.h > 0.0 {
+                v.push((n.words(), n.r));
+            }
+            true
+        });
+        v
+    }
+    /// Every layout with every ring in every usual window: no text is on another one or beside the page, every tile is there
+    /// and apart from the others, each number is there once, the programs have their least height, and in the owner's window
+    /// nothing scrolls.
+    #[test]
+    fn every_layout_fits_every_window() {
+        for (page, ..) in Page::ALL {
+            for (w, h) in super::super::super::render::WINDOWS {
+                for ring in super::super::super::ring::ALL.map(|x| x.0) {
+                    for state in ["", "full", "pressed", "undo"] {
+                        let mut a = super::super::super::render::orbit_app(w);
+                        a.paceline = cli;
+                        (a.view_h, a.l.layout, a.l.ring) = (h, page, ring);
+                        a.d.disk = Some(12.0);
+                        let what = format!("{page:?} {w} {ring:?} {state}");
+                        if state == "full" {
+                            let o = a.d.reply["states"]["full"]["status"].clone();
+                            o.as_object().unwrap().iter().for_each(|(k, v)| a.d.reply["status"][k] = v.clone());
+                        }
+                        a.build();
+                        match state {
+                            "pressed" => choose(&mut a, "python.exe"),
+                            "undo" => rules::move_to(&mut a, "python.exe", SLOWED),
+                            _ => {}
+                        }
+                        a.build();
+                        let t = texts(&a);
+                        for (i, (s, r)) in t.iter().enumerate() {
+                            assert!(r.x >= -0.5 && r.right() <= w + 0.5, "{what}: {s} {r:?}");
+                            for (o, q) in &t[i + 1..] {
+                                assert!(!r.grown(-0.6).meets(&q.grown(-0.6)), "{what}: {s} is on {o}");
+                            }
+                        }
+                        let tiles: Vec<R> = [LOAD, MEMORY, FULL, NEEDS, PARTS, EXPLORER].map(|i| a.rect(&format!("tile-{i}")).unwrap_or_else(|| panic!("{what}: no {i}"))).into_iter().chain([a.rect(super::super::super::PROGRAMS).unwrap()]).collect();
+                        for (i, r) in tiles.iter().enumerate() {
+                            assert!(r.w > 100.0 && tiles[i + 1..].iter().all(|q| !r.meets(q)), "{what}: tile {i} {r:?}");
+                        }
+                        assert!(a.rect("tile-3").is_some() && a.rect("tile-4").is_some() && a.rect("programs-look").is_some(), "{what}");
+                        let pic = a.blocks.borrow().next.as_ref().map(|_| a.rect(super::super::super::BLOCKS).unwrap()).or(a.rect(super::super::super::BLOCKS)).unwrap();
+                        assert!(pic.h >= SEA, "{what}: {}", pic.h);
+                        if w < 420.0 {
+                            assert_eq!(pic.h, SEA, "{what}");
+                        }
+                        assert_eq!(a.rect(STAGE).is_some(), page != Page::Sea, "{what}");
+                        if state.is_empty() && w >= BESIDE {
+                            assert!(a.height <= h + 0.5, "{what}: {} of {h}", a.height);
+                        }
+                        // each number once, on a gauge or in a tile
+                        let mut said: Vec<String> = t.iter().map(|x| x.0.clone()).collect();
+                        if page != Page::Sea {
+                            said.extend(outer(&a).dials.iter().map(|d| d.said.clone()));
+                        }
+                        let st = status(&a);
+                        let one = |k: &str| f(&st[k]);
+                        for v in [format!("{:.0}%", one("cpu_total")), format!("{:.0}%", f(&st["ram"]["pct"])), format!("{:.0}%", one("gpu")), "12%".into(), format!("{:.0} °C", one("temp_cpu")), format!("{:.0} °C", one("temp_gpu"))] {
+                            if state.is_empty() {
+                                let n = said.iter().filter(|s| s.split([' ', ',']).collect::<Vec<_>>().join(" ").split("  ").any(|p| p.trim() == v)).count();
+                                assert_eq!(n, 1, "{what}: {v} in {said:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// What can be done with a program is there without the orbit too: a press on it in the picture shows its card.
+    #[test]
+    fn big_sea_keeps_every_way() {
+        let mut a = app();
+        a.l.layout = Page::Sea;
+        a.build();
+        for (i, w) in [(LOAD, "What uses the CPU now"), (MEMORY, "What holds the most memory"), (FULL, "Did your PC choke today?"), (JOBS, "Your background jobs"), (CHANGED, "What's impacted now"), (NEEDS, "Needs your action"), (PARTS, "Your rules and goals"), (EXPLORER, "Restart Explorer")] {
+            a.press(&format!("tile-{i}"));
+            assert!(read(&a).contains(w), "{i}");
+            a.press("sheet-close");
+        }
+        for id in ["now-cpu", "now-graphics", "now-disk", "now-answer"] {
+            a.press(id);
+            assert_eq!(a.l.sheet, Some(LOAD), "{id}");
+            a.press("sheet-close");
+        }
+        let k = {
+            let b = a.blocks.borrow();
+            let l: Vec<String> = [false, true].into_iter().flat_map(|job| {
+                let b = &b;
+                (0..60).scan(None::<String>, move |k, _| {
+                    *k = b.beside(job, k.as_deref(), 1);
+                    k.clone()
+                })
+            }).collect();
+            l.into_iter().find(|k| b.program(k).as_deref() == Some("python.exe")).unwrap()
+        };
+        let r = a.blocks.borrow().place(&k).unwrap();
+        a.now.mouse = Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
+        a.press(super::super::super::PROGRAMS);
+        assert!(a.l.sheet.is_none() && a.l.sel == "python.exe" && a.rect("orb-move").is_some());
+        asked(usize::MAX);
+        a.press("orb-move");
+        assert!(asked(usize::MAX)[0].contains("python.exe") && a.rect("orb-undo").is_some());
+        a.press("orb-undo");
+        // the keyboard: the arrows go to it, Enter is the press
+        a.look("", "tile-4");
+        a.l.block = Some(k);
+        a.press("tile-4");
+        assert_eq!(a.l.sel, "python.exe");
+    }
+    /// The keyboard goes through a layout as it is read: from the top down, the left part before the right one.
+    #[test]
+    fn the_keyboard_follows_the_layout() {
+        for (page, first, then) in [(Page::Tidy, "orbit-ring", "tile-0"), (Page::Wide, "tile-0", "tile-4"), (Page::Sea, "tile-4", "now-cpu")] {
+            let mut a = app();
+            a.l.layout = page;
+            a.build();
+            let l = a.stops();
+            let at = |id: &str| l.iter().position(|s| s == id).unwrap_or_else(|| panic!("{page:?}: {id} in {l:?}"));
+            assert!(at(first) < at(then) && at("tile-0") < at("tile-2") && at("tile-2") < at("tile-5"), "{page:?}: {l:?}");
+        }
+    }
     fn key_(a: &mut App, k: u16) -> bool {
         key(a, k)
     }
@@ -1536,8 +1888,11 @@ mod tests {
             a.d.reply["status"]["temp_cpu"] = t.into();
             a.build();
             assert_eq!((outer(&a).dials[2].role, charts::temp_role(t)), (role, role), "{t}");
-            assert!(read(&a).contains(&format!("CPU, {t:.0} °C")), "{t}");
+            assert!(outer(&a).dials[2].said == format!("{t:.0} °C") && !read(&a).contains(" °C"), "{t}: the gauge says it, the column not again");
         }
+        of(&mut a, Ring::Nothing);
+        assert!(read(&a).contains("48 °C"), "no gauge says it: it is in the column");
+        of(&mut a, Ring::Gauges);
         let f_ = of(&mut a, Ring::Fullest);
         assert!(f_.acts.is_empty() && f_.dials.len() == 1 && f_.dials[0].name == "Disk is busiest");
         // an alike one does not take its place, a clearly fuller one does
@@ -1805,7 +2160,7 @@ mod tests {
             let row = |exe: &str| json!({"ts": 1, "exe": exe, "pid": 5, "feature": "calm", "action": {"restrain": "calm"}});
             open_rows(&mut a, vec![row("editor.exe"), row("chat.exe"), row("ended.exe")]);
             let o = read(&a);
-            assert!(o.contains("3 slowed") && o.contains("3 programs run slowed") && !o.contains("Slowed 4") && !o.contains("2 more") && !o.contains("2 programs") && !o.contains("4 programs"), "{o}");
+            assert!(o.contains("3 programs run slowed") && !o.contains("Slowed 4") && !o.contains("2 more") && !o.contains("2 programs") && !o.contains("4 programs"), "{o}");
         }
     }
     /// Nothing is made up without readings.

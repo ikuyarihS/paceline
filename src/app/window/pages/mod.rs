@@ -20,12 +20,16 @@ use serde_json::Value;
 
 /// The whole page: the header, the tabs, what is wrong, and the page in front.
 pub fn page(a: &App) -> Node {
-    let mut v = nav(a);
+    // (the pages at the top stand at one place on every page, however wide each is)
+    let mid = |n: Node, w: f32| row(0.0, vec![col(vec![]).star(), n.w((a.w - 2.0 * SP4).min(w)), col(vec![]).star()]);
+    let mut top = col(nav(a));
+    let over = if a.page == OVERVIEW { top.lay(&a.g, 0.0, 0.0, (a.w - 2.0 * SP4).min(around::MOST)) } else { 0.0 };
+    let mut v: Vec<Node> = Vec::new();
     v.extend(banners(a).into_iter().map(|n| if a.page == OVERVIEW { n.top(SP2) } else { n }));
     if !a.l.say.is_empty() && a.page != OVERVIEW {
         v.push(text(a.l.say.clone(), SM, C::T1).live().bot(SP3));
     }
-    let used = if a.page == OVERVIEW { SP2 + v.iter_mut().map(|n| n.lay(&a.g, 0.0, 0.0, (a.w - 2.0 * SP4).min(PAGE_MAX))).sum::<f32>() } else { 0.0 };
+    let used = if a.page == OVERVIEW { SP2 + over + v.iter_mut().map(|n| n.lay(&a.g, 0.0, 0.0, around::wide(a))).sum::<f32>() } else { 0.0 };
     v.push(match a.page {
         RULES => rules::page(a),
         GAMES => rules::games_page(a),
@@ -35,7 +39,8 @@ pub fn page(a: &App) -> Node {
         DETAILS => details::page(a),
         _ => acted::page(a),
     });
-    row(0.0, vec![col(vec![]).star(), col(v).max(PAGE_MAX).w((a.w - 2.0 * SP4).min(PAGE_MAX)), col(vec![]).star()]).pad(SP4, SP2, SP4, SP4)
+    let w = if a.page == OVERVIEW { around::wide(a) } else { PAGE_MAX };
+    col(vec![mid(top, around::MOST), mid(col(v), w)]).pad(SP4, SP2, SP4, SP4)
 }
 
 /// The connection in a word, with its colour, and how old the data is.

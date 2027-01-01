@@ -190,7 +190,7 @@ fn reader(rx: Receiver<()>) {
         let l = (over && LOAD.load(SeqCst)).then(|| Arc::new(load(&mut store, &data_dir(), RANGE.load(SeqCst), now, &reply)));
         let day = over.then(|| (Arc::new(store.range(&data_dir(), now - 3600.0, now, 20, &reply["status"]["steps"])), store.hours(&data_dir(), now), store.episodes(&data_dir(), now)));
         let core = if over || page == super::DETAILS { procs::cores_now(&mut cores) } else { vec![] };
-        let busy = if over && super::ring::shown().needs_disk() { disk.read() } else { disk.rest() };
+        let busy = if over { disk.read() } else { disk.rest() };
         let (o, p) = (ov.2.clone(), (over || page == super::DETAILS).then(|| {
             if seen.0.is_none_or(|t| t.elapsed().as_secs() >= 8) {
                 seen = (Some(Instant::now()), Arc::new(procs.look()));

@@ -84,6 +84,10 @@ impl Set {
         a
     }
     fn shot(&mut self, s: Shot) {
+        // (only some of them, for who looks at one thing: PACELINE_RENDER_ONLY is how their name begins)
+        if std::env::var("PACELINE_RENDER_ONLY").is_ok_and(|o| !o.split(',').any(|o| s.name.starts_with(o))) {
+            return;
+        }
         let mut a = self.app(&s);
         if let Some(t) = s.tweak {
             t(&mut a);
@@ -293,12 +297,93 @@ fn orbit_states(s: &mut Set) {
             }
         }
     }
+    looks(s);
+    long_names(s);
     let rooms = |a: &mut App| own("helped")(a);
     for (n, t) in [("details-rooms", None), ("details-rooms-helped", Some(&rooms as Tweak))] {
         for (dark, w, dpi) in [(true, WIN_W, 96.0), (true, WIN_W, 144.0), (true, NARROW, 96.0), (false, WIN_W, 96.0)] {
             s.shot(Shot { name: n, page: DETAILS, dark, w, dpi, range: 1, off: false, tweak: t });
         }
     }
+}
+/// The windows a layout is drawn in: the width and the height of the page.
+pub const WINDOWS: [(f32, f32); 5] = [(368.0, 692.0), (NARROW, 760.0), (977.0, 764.0), (1384.0, 861.0), (1904.0, 1041.0)];
+/// Every layout with every look of the programs, in all five states, in the usual windows.
+fn looks(s: &mut Set) {
+    for (page, pk, ..) in choice::Page::ALL {
+        for (tile, tk, ..) in choice::Tile::ALL {
+            for (w, h) in WINDOWS {
+                for (dark, later) in [(true, 0.0), (true, 1.7), (false, 0.0)] {
+                    let t = move |a: &mut App| {
+                        five(a);
+                        (a.l.layout, a.l.tile, a.view_h) = (page, tile, h);
+                        if later > 0.0 {
+                            a.build();
+                            a.scene.borrow_mut().fixed = Some(LATER + later);
+                        }
+                    };
+                    // (the second moment: of the waters, in one window)
+                    if later == 0.0 || w == 977.0 && tile != choice::Tile::Blocks {
+                        s.shot(Shot { name: &format!("orbit-look-{pk}-{tk}{}", if later > 0.0 { "-later" } else { "" }), page: OVERVIEW, dark, w, dpi: 96.0, range: 1, off: false, tweak: Some(&t) });
+                    }
+                }
+            }
+        }
+    }
+}
+/// A long name among the slowed programs.
+fn long_names(s: &mut Set) {
+    for (tile, tk, ..) in choice::Tile::ALL {
+        for (w, h) in WINDOWS.into_iter().filter(|x| x.0 == 368.0 || x.0 == 977.0) {
+            for dark in [true, false] {
+                let t = move |a: &mut App| {
+                    long(a, LONG[0]);
+                    (a.l.tile, a.view_h) = (tile, h);
+                };
+                s.shot(Shot { name: &format!("orbit-long-{tk}"), page: OVERVIEW, dark, w, dpi: 96.0, range: 1, off: false, tweak: Some(&t) });
+                // (the biggest of every state beside a stone with a long name)
+                let t = move |a: &mut App| {
+                    crowded(a);
+                    (a.l.tile, a.view_h) = (tile, h);
+                };
+                s.shot(Shot { name: &format!("orbit-crowded-{tk}"), page: OVERVIEW, dark, w, dpi: 96.0, range: 1, off: false, tweak: Some(&t) });
+            }
+        }
+    }
+}
+const LATER: f64 = 5.0;
+/// Programs in all five states: some go first and some are lowered by themselves, Paceline slows one and pauses one.
+pub fn five(a: &mut App) {
+    let row = |exe: &str, n: usize, f: &str, action: Value| super::history::open_row(&json!({"ts": a.time() - 100.0, "exe": exe, "pid": 77, "n": n, "feature": f, "reason": "game.exe runs and goes first", "action": action}));
+    let l = vec![row("python.exe", 3, "calm", json!({"restrain": "calm"})), row("helper2.exe", 1, "calm", json!({"restrain": "calm"})), row("chat.exe", 6, "hold", json!("suspend"))];
+    let mut ov = (*a.d.ov).clone();
+    ov.open = l;
+    a.d.ov = Arc::new(ov);
+}
+/// Long names of programs that do not exist.
+pub const LONG: [&str; 4] = ["LanternMenuExperienceHost.exe", "Harbor Desktop Service.exe", "HarborSecurityConsole.exe", "LanternBridgeService.exe"];
+/// A program of the list has another name. All else about it stays, its base priorities too.
+fn rename(a: &mut App, from: &str, to: &str) {
+    let mut p = (*a.d.procs).clone();
+    p.groups.iter_mut().filter(|g| g.name.eq_ignore_ascii_case(from)).for_each(|g| g.name = to.into());
+    a.d.procs = Arc::new(p);
+}
+/// These programs are slowed or paused, and nothing else is.
+fn held(a: &mut App, l: &[(&str, usize, bool)]) {
+    let mut ov = (*a.d.ov).clone();
+    ov.open = l.iter().map(|(exe, n, paused)| super::history::open_row(&json!({"ts": a.time() - 100.0, "exe": exe, "pid": 77, "n": n, "feature": if *paused { "hold" } else { "calm" }, "reason": "game.exe runs and goes first", "action": if *paused { json!("suspend") } else { json!({"restrain": "calm"}) }}))).collect();
+    a.d.ov = Arc::new(ov);
+}
+/// The same with this name for the biggest slowed program.
+pub fn long(a: &mut App, name: &str) {
+    rename(a, "python.exe", name);
+    held(a, &[(name, 3, false), ("helper2.exe", 1, false), ("chat.exe", 6, true)]);
+}
+/// All five states, and the slowed one and the paused one have long names.
+pub fn crowded(a: &mut App) {
+    rename(a, "helper0.exe", LONG[3]);
+    rename(a, "python.exe", LONG[2]);
+    held(a, &[(LONG[3], 1, false), (LONG[2], 3, true)]);
 }
 /// The last things Paceline did, around the orbit.
 fn done(a: &mut App) {

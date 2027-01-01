@@ -6,8 +6,10 @@
 //! It stays calm: a block keeps its neighbours. The order changes only when a program starts, ends, or uses clearly more or
 //! less than when it got its place (`Line`); until then the blocks only grow and shrink where they are (`Shape`). What
 //! changes runs once, softly (`Film`): a few pictures that fade into each other, so Windows' compositor can play them alone.
+use super::choice::Tile;
 use super::glide::{Layer, Pic, Track, TICK};
 use super::ui::*;
+use super::water::{Marks, Water};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -46,6 +48,32 @@ impl Kind {
         ["normal", "changed", "raised", "moved", "slowed", "paused"][self as usize]
     }
 }
+/// Who goes before whom: what Windows was told about a process (its base priority), or what Paceline did to it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub enum Level {
+    First,
+    #[default]
+    Normal,
+    Lowered,
+    Slowed,
+    Paused,
+}
+impl Level {
+    pub const ALL: [Level; 5] = [Level::First, Level::Normal, Level::Lowered, Level::Slowed, Level::Paused];
+    pub fn word(self) -> &'static str {
+        ["first", "normal", "lowered", "slowed", "paused"][self as usize]
+    }
+    /// Slowed and paused win over the priority. A base priority of 0 is one that could not be read: normal.
+    pub fn of(kind: Kind, base: i32) -> Level {
+        match (kind, base) {
+            (Kind::Paused, _) => Level::Paused,
+            (Kind::Slowed, _) => Level::Slowed,
+            (_, 9..) => Level::First,
+            (_, 1..=6) => Level::Lowered,
+            _ => Level::Normal,
+        }
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Block {
     /// the same as long as it runs
@@ -53,6 +81,13 @@ pub struct Block {
     /// its part of the whole CPU now, 0 to 1
     pub load: f32,
     pub kind: Kind,
+    /// its base priority in Windows; 0: not known
+    pub base: i32,
+}
+impl Block {
+    pub fn level(&self) -> Level {
+        Level::of(self.kind, self.base)
+    }
 }
 /// A program with its processes.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -78,6 +113,45 @@ impl Prog {
     fn kind(&self) -> Kind {
         self.state.or_else(|| self.blocks.iter().map(|b| b.kind).max()).unwrap_or_default()
     }
+    /// The level of most of its processes, the stronger one of two.
+    fn level(&self) -> Level {
+        match self.kind() {
+            k @ (Kind::Slowed | Kind::Paused) => Level::of(k, 0),
+            _ => Level::ALL.into_iter().max_by_key(|l| (self.blocks.iter().filter(|b| b.level() == *l).count(), *l)).unwrap_or_default(),
+        }
+    }
+}
+impl Prog {
+    /// What is to be said about some of its processes: how many, how much of the CPU, what was done to them, and whether they
+    /// go first or after others.
+    fn says(&self, some: &[&Block], level: Option<Level>) -> Vec<String> {
+        let (n, m) = (self.blocks.len(), some.len());
+        let mut v = vec![if n == 1 { self.name.clone() } else if m == n { format!("{}, {n} processes", self.name) } else if m == 1 { format!("{}, one of {n} processes", self.name) } else { format!("{}, {m} of {n} processes", self.name) }, use_words(some.iter().map(|b| b.load).sum())];
+        let changed = |l: &[&Block]| l.iter().filter(|b| b.kind != Kind::Left).count();
+        let (here, all) = (changed(some), self.blocks.iter().filter(|b| b.kind != Kind::Left).count());
+        if here > 0 {
+            v.extend(self.done.iter().cloned());
+            if here < m {
+                v.push(format!("{here} of the {m} changed"));
+            }
+        } else if all > 0 {
+            v.push(format!("Not changed. {all} of the {n} are"));
+        }
+        // what Windows was told, when it is not the usual
+        let count = |l: Level| some.iter().filter(|b| b.level() == l).count();
+        for (l, words) in [(Level::First, "First: its priority is above normal"), (Level::Lowered, "Lowered: its priority is below normal")] {
+            match count(l) {
+                0 => {}
+                x if x == m || level == Some(l) => v.push(words.into()),
+                x => v.push(format!("{}, for {x} of the {m}", words)),
+            }
+        }
+        v.extend((!self.note.is_empty()).then(|| self.note.clone()));
+        if v.len() == 2 {
+            v.push("Normal: nothing was done to it".into());
+        }
+        v
+    }
 }
 /// What the tile shows, from one reading of the programs (`ts`, over `secs` seconds).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -85,6 +159,7 @@ pub struct Look {
     pub ts: f64,
     pub secs: f64,
     pub progs: Vec<Prog>,
+    pub tile: Tile,
 }
 
 /// An order that keeps still: each key with the use it had when it got its place.
@@ -169,9 +244,12 @@ struct Cell {
     of: usize,
     r: R,
     kind: Kind,
+    level: Level,
     /// what is written in it, all of it or nothing
     label: String,
     tag: bool,
+    /// how much of its top the name of its program covers: its pause mark stands under that
+    under: f32,
 }
 fn lerp(a: f32, b: f32, k: f32) -> f32 {
     a + (b - a) * k
@@ -256,26 +334,45 @@ pub struct Blocks {
     last: Look,
     /// how wide each name is
     wide: std::cell::RefCell<HashMap<String, f32>>,
+    /// pixels per point, the colour of the tile under it, and what the pointer and the keyboard are on
+    pub k: f32,
+    pub bg: Option<C>,
+    pub marks: Marks,
+    /// the two looks with water
+    water: Water,
 }
 
 impl Blocks {
     /// The new reading is in, for a picture in the box `r`. `still`: no film. True: it looks different now.
     pub fn take(&mut self, g: &Gfx, look: Look, r: R, t: f64, still: bool) -> bool {
         let moved = (r.w, r.h) != (self.r.w, self.r.h);
+        let went = (r.x, r.y) != (self.r.x, self.r.y);
         self.r = r;
-        if self.begun && !moved && look == self.last {
-            return false;
+        // ("less motion" was switched, or the window went to a screen of another scale)
+        let other_way = look.tile != Tile::Blocks && !self.water.is_for(self.k, still);
+        if self.begun && !moved && !other_way && look == self.last {
+            self.water.put(r, self.k);
+            return went && self.wet();
         }
-        self.last = look.clone();
+        let tile = std::mem::replace(&mut self.last, look.clone()).tile;
+        let other_look = self.begun && tile != look.tile;
         let progs = std::mem::replace(&mut self.progs, look.progs);
         self.average(look.ts, look.secs);
         if self.order() || moved {
             self.shape = None;
         }
+        if look.tile != Tile::Blocks {
+            if other_look && tile == Tile::Blocks {
+                self.water = Water::default();
+            }
+            self.water.take(g, &self.progs, r, self.k, t, look.tile == Tile::Floor, still);
+            (self.cells, self.film, self.shape, self.at, self.begun) = (Default::default(), None, None, t, true);
+            return true;
+        }
         let was = self.cells.clone();
         let (cells, kept) = self.lay(g, R::new(0.0, 0.0, r.w, r.h));
         let same = kept && was.len() == cells.len() && was.iter().zip(&cells).all(|(a, b)| a.key == b.key);
-        let bare = |c: &Cell| (c.r, c.kind, c.label.clone());
+        let bare = |c: &Cell| (c.r, c.kind, c.level, c.label.clone());
         let other = was.len() != cells.len() || was.iter().zip(&cells).any(|(a, b)| a.key != b.key || bare(a) != bare(b));
         if other {
             let before = self.film.take().filter(|f| t < f.since + FILM).map(|f| {
@@ -283,7 +380,7 @@ impl Blocks {
                 (Rc::new(f), s)
             });
             let same = same && before.is_none();
-            self.film = (self.begun && !still && !moved).then(|| Film { was, progs: Rc::new(progs), before, same, since: t });
+            self.film = (self.begun && !still && !moved && !other_look).then(|| Film { was, progs: Rc::new(progs), before, same, since: t });
         }
         self.cells = Rc::new(cells);
         self.at = t;
@@ -370,22 +467,23 @@ impl Blocks {
             made.named.push(named);
             match inner {
                 Some((rs, rows)) => {
-                    out.extend(p.blocks.iter().zip(rs).map(|(b, r)| Cell { key: b.key.clone(), of: i, r, kind: b.kind, label: String::new(), tag: false }));
+                    let over = R::new(q.x + 2.0, q.y + 2.0, w + 8.0, 17.0);
+                    out.extend(p.blocks.iter().zip(rs).map(|(b, r)| Cell { key: b.key.clone(), of: i, r, kind: b.kind, level: b.level(), label: String::new(), tag: false, under: if named && r.x < over.right() && r.y < over.bottom() { over.bottom() - r.y } else { 0.0 } }));
                     if named {
-                        tags.push(Cell { key: format!("name {}", p.key), of: i, r: R::new(q.x + 2.0, q.y + 2.0, w + 8.0, 17.0), kind: Kind::Left, label, tag: true });
+                        tags.push(Cell { key: format!("name {}", p.key), of: i, r: over, kind: Kind::Left, level: Level::Normal, label, tag: true, under: 0.0 });
                     }
                     made.inner.push(Some(rows));
                 }
                 None => {
                     // (one process, or too small to show each of them)
                     let key = if let [b] = &p.blocks[..] { b.key.clone() } else { p.key.clone() };
-                    out.push(Cell { key, of: i, r, kind: p.kind(), label: if named { label } else { String::new() }, tag: false });
+                    out.push(Cell { key, of: i, r, kind: p.kind(), level: p.level(), label: if named { label } else { String::new() }, tag: false, under: 0.0 });
                     made.inner.push(None);
                 }
             }
         }
         if rest > 0 {
-            out.push(Cell { key: REST.into(), of: n, r: R::new(a.right() - REST_W, a.y, REST_W, a.h), kind: Kind::Left, label: format!("+{rest}"), tag: false });
+            out.push(Cell { key: REST.into(), of: n, r: R::new(a.right() - REST_W, a.y, REST_W, a.h), kind: Kind::Left, level: Level::Normal, label: format!("+{rest}"), tag: false, under: 0.0 });
         }
         out.extend(tags);
         Some((out, made))
@@ -422,7 +520,29 @@ impl Blocks {
     }
     /// Seconds until it stands.
     pub fn left(&self, t: f64) -> f64 {
+        if self.wet() {
+            return self.water.left(t);
+        }
         self.film.as_ref().map_or(0.0, |f| (f.since + FILM - t).max(0.0))
+    }
+    #[cfg(test)]
+    pub fn progs(&self) -> &[Prog] {
+        &self.progs
+    }
+    #[cfg(test)]
+    pub fn water(&self) -> &super::water::Water {
+        &self.water
+    }
+    /// It is one of the looks with water.
+    pub fn wet(&self) -> bool {
+        self.begun && self.last.tile != Tile::Blocks
+    }
+    pub fn tile(&self) -> Tile {
+        self.last.tile
+    }
+    /// Seconds until the compositor needs a new plan of the water. None: it needs none.
+    pub fn due(&self, t: f64) -> Option<f64> {
+        self.wet().then(|| self.water.due(t)).flatten()
     }
     fn view(&self) -> View<'_> {
         let f = self.film.as_ref().filter(|_| self.runs(self.at));
@@ -430,6 +550,9 @@ impl Blocks {
     }
     /// The block that is seen at a place of the page.
     pub fn hit(&self, x: f32, y: f32) -> Option<String> {
+        if self.wet() {
+            return self.water.hit(x, y, self.at);
+        }
         let v = self.view();
         (0..v.cells.len()).find(|i| !v.cells[*i].tag && v.r(*i).has(x - self.r.x, y - self.r.y)).map(|i| v.cells[i].key.clone())
     }
@@ -437,31 +560,49 @@ impl Blocks {
     /// through all the others.
     pub fn beside(&self, job: bool, key: Option<&str>, by: i32) -> Option<String> {
         let v = self.view();
-        let l: Vec<usize> = (0..v.cells.len()).filter(|i| !v.cells[*i].tag && v.job(*i) == job).collect();
+        let l: Vec<String> = if self.wet() { self.water.keys().into_iter().filter(|x| x.1 == job).map(|x| x.0).collect() } else { (0..v.cells.len()).filter(|i| !v.cells[*i].tag && v.job(*i) == job).map(|i| v.cells[i].key.clone()).collect() };
         if l.is_empty() {
             return None;
         }
-        let i = match key.and_then(|k| l.iter().position(|i| v.cells[*i].key == k)) {
-            Some(i) => (i as i32 + by).clamp(0, l.len() as i32 - 1) as usize,
+        let i = match key.and_then(|k| l.iter().position(|x| x == k)) {
+            Some(i) => (i as i32 + by).min(l.len() as i32 - 1).max(0) as usize,
             None => if by < 0 { l.len() - 1 } else { 0 },
         };
-        Some(v.cells[l[i]].key.clone())
+        Some(l[i].clone())
     }
     /// Where it is seen on the page.
     pub fn place(&self, key: &str) -> Option<R> {
+        if self.wet() {
+            return self.water.place(key, self.at);
+        }
         let v = self.view();
         v.find(key).map(|i| v.r(i)).map(|r| R::new(r.x + self.r.x, r.y + self.r.y, r.w, r.h))
     }
+    /// The same where it will stand still: for the words about it.
+    pub fn rests(&self, key: &str) -> Option<R> {
+        if self.wet() { self.water.rests(key) } else { self.place(key) }
+    }
+    /// The program a block, a bubble or a speck is of.
+    pub fn program(&self, key: &str) -> Option<String> {
+        if self.wet() {
+            return self.water.bubble(key).map(|x| x.0.to_string()).or_else(|| self.progs.iter().find(|p| p.blocks.iter().any(|b| b.key == key)).map(|p| p.key.clone()));
+        }
+        let v = self.view();
+        v.find(key).filter(|_| key != REST).and_then(|i| v.progs.get(v.cells[i].of)).map(|p| p.key.clone())
+    }
     /// It is one of the background jobs.
     pub fn is_job(&self, key: &str) -> bool {
+        if self.wet() {
+            return self.water.keys().iter().any(|x| x.0 == key && x.1);
+        }
         let v = self.view();
         v.find(key).is_some_and(|i| v.job(i))
     }
     /// Where the jobs are, or all of it when there are none.
     pub fn jobs_box(&self) -> R {
         let v = self.view();
-        let l = (0..v.cells.len()).filter(|i| !v.cells[*i].tag && v.job(*i)).map(|i| v.r(i));
-        let all = l.reduce(|a, b| {
+        let l: Vec<R> = if self.wet() { self.water.keys().iter().filter(|x| x.1).filter_map(|x| self.water.rests(&x.0)).map(|r| R::new(r.x - self.r.x, r.y - self.r.y, r.w, r.h)).collect() } else { (0..v.cells.len()).filter(|i| !v.cells[*i].tag && v.job(*i)).map(|i| v.r(i)).collect() };
+        let all = l.into_iter().reduce(|a, b| {
             let (x, y) = (a.x.min(b.x), a.y.min(b.y));
             R::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
         });
@@ -469,6 +610,15 @@ impl Blocks {
     }
     /// What it is, how much of the CPU it uses, and what was done to it and why.
     pub fn words(&self, key: &str) -> Vec<String> {
+        if self.wet() {
+            let (p, l) = match self.water.bubble(key) {
+                Some((p, l)) => (self.progs.iter().find(|x| x.key == p), Some(l)),
+                None => (self.progs.iter().find(|x| x.blocks.iter().any(|b| b.key == key)), None),
+            };
+            let Some(p) = p else { return vec![] };
+            let some: Vec<&Block> = p.blocks.iter().filter(|b| l.map_or(b.key == key, |l| b.level() == l)).collect();
+            return if some.is_empty() { vec![] } else { p.says(&some, l) };
+        }
         let v = self.view();
         let Some(c) = v.find(key).map(|i| &v.cells[i]) else { return vec![] };
         let progs = v.progs;
@@ -480,23 +630,10 @@ impl Blocks {
             return v;
         }
         let Some(p) = progs.get(c.of) else { return vec![] };
-        let n = p.blocks.len();
-        let one = p.blocks.iter().find(|b| b.key == key);
-        let mut v = vec![match one { Some(_) if n > 1 => format!("{}, one of {n} processes", p.name), None => format!("{}, {n} processes", p.name), _ => p.name.clone() }, use_words(one.map_or(p.load(), |b| b.load))];
-        let changed = p.blocks.iter().filter(|b| b.kind != Kind::Left).count();
-        if c.kind != Kind::Left {
-            v.extend(p.done.iter().cloned());
-        } else if changed > 0 {
-            v.push(format!("Normal. {changed} of the {n} changed"));
+        match p.blocks.iter().find(|b| b.key == key) {
+            Some(b) => p.says(&[b], None),
+            None => p.says(&p.blocks.iter().collect::<Vec<_>>(), None),
         }
-        if one.is_none() && changed > 0 && changed < n {
-            v.push(format!("{changed} of the {n} changed"));
-        }
-        v.extend((!p.note.is_empty()).then(|| p.note.clone()));
-        if v.len() == 2 {
-            v.push("Normal: nothing was done to it".into());
-        }
-        v
     }
 
     // ---------- drawing ----------
@@ -516,6 +653,9 @@ impl Blocks {
     }
     /// Draws it as it is at the time `t`.
     pub fn paint(&self, c: &Canvas, t: f64) {
+        if self.wet() {
+            return self.water.paint(c, self.bg.unwrap_or(C::S1), &self.marks, t);
+        }
         let f = self.film.as_ref().filter(|f| t < f.since + FILM);
         if self.cells.is_empty() {
             c.frame(self.r, 3.0, C::Line, 1.0);
@@ -524,6 +664,13 @@ impl Blocks {
     }
     /// The block that is pointed at, and what the keyboard is on: all of it, or the jobs in it (true).
     pub fn paint_mark(&self, c: &Canvas, on: Option<&str>, focus: Option<bool>) {
+        // (in the water the marks go with the bubbles)
+        if self.wet() {
+            if focus.is_some() {
+                c.frame(self.r.grown(4.0), 5.0, C::Acc, 2.0);
+            }
+            return;
+        }
         let v = self.view();
         for r in (0..v.cells.len()).filter(|i| focus == Some(true) && !v.cells[*i].tag && v.job(*i)).map(|i| v.r(i)) {
             c.frame(R::new(r.x + self.r.x, r.y + self.r.y, r.w, r.h).grown(0.5), 3.0, C::T1, 1.0);
@@ -536,13 +683,16 @@ impl Blocks {
         }
     }
     /// The same as pictures for the compositor, over a tile of the colour `bg`: the film is played by it alone.
-    pub fn layers(&self, dpi: f32, dark: bool, bg: C, t: f64, go: bool) -> Vec<Layer> {
+    pub fn layers(&self, g: &Gfx, dpi: f32, dark: bool, bg: C, t: f64, go: bool) -> Vec<Layer> {
         let r = self.r;
         if r.w < 1.0 || r.h < 1.0 {
             return vec![];
         }
+        if self.wet() {
+            return self.water.layers(g, dpi, dark, bg, &self.marks, t, go);
+        }
         let film = self.film.clone().filter(|f| go && t < f.since + FILM);
-        let kinds: Vec<_> = self.cells.iter().map(|c| (&c.key, [c.r.x, c.r.y, c.r.w, c.r.h].map(f32::to_bits), c.kind, &c.label)).collect();
+        let kinds: Vec<_> = self.cells.iter().map(|c| (&c.key, [c.r.x, c.r.y, c.r.w, c.r.h].map(f32::to_bits), (c.kind, c.level), &c.label)).collect();
         let own = number_of((kinds, dpi.to_bits(), dark, bg, [r.x, r.y, r.w, r.h].map(f32::to_bits)));
         let picture = |j: usize| {
             let (cells, film) = (self.cells.clone(), film.clone().filter(|_| j < FRAMES));
@@ -560,7 +710,7 @@ impl Blocks {
         };
         let one = |j: usize, a: Track| {
             let (pic, mid): (Pic, (f32, f32)) = picture(j);
-            Layer { key: format!("blocks {j} {:x}", pic.of), pic, mid, x: Track::still(0.0), y: Track::still(0.0), turn: Track::still(0.0), size: Track::still(1.0), a, cut: None }
+            Layer { key: format!("blocks {j} {:x}", pic.of), pic, mid, x: Track::still(0.0), y: Track::still(0.0), turn: Track::still(0.0), size: Track::still(1.0), a, cut: None, clip: None }
         };
         let Some(f) = &film else { return vec![one(FRAMES, Track::still(1.0))] };
         // each picture comes in over the one before it while the time between them goes by
@@ -602,6 +752,14 @@ pub fn colours(k: Kind) -> (C, C, Option<C>) {
 pub fn rim(k: Kind, r: R) -> R {
     if matches!(k, Kind::Changed | Kind::Raised | Kind::Moved) && r.w.min(r.h) >= 9.0 { r.grown(-1.5) } else { r }
 }
+/// The colours of the blocks: those of the water, and nothing around the ones that are lowered. Paused is as on the orbit.
+pub fn tones(l: Level) -> (C, C, Option<C>) {
+    if l == Level::Paused {
+        return colours(Kind::Paused);
+    }
+    let (a, b, c) = super::water::colours(l);
+    (a, b, c.filter(|_| l != Level::Lowered))
+}
 impl Cell {
     /// `a`: how much of it is there; `was`: what it was before, and how far it is on the way from that.
     fn draw(&self, c: &Canvas, r: R, x: f32, y: f32, a: f32, was: Option<(&Cell, f32)>) {
@@ -620,15 +778,15 @@ impl Cell {
         }
         // one point between two blocks
         let r = R::new(r.x + x + 0.5, r.y + y + 0.5, r.w - 1.0, r.h - 1.0);
-        let (mut fill, mut ink, _) = colours(self.kind);
+        let (mut fill, mut ink, _) = tones(self.level);
         // (what it was goes as what it is comes: the line around it, the pause mark, the name)
-        let mut states = [(self.kind, 1.0), (Kind::Left, 0.0)];
+        let mut states = [(self.level, 1.0), (Level::Normal, 0.0)];
         let mut names = [(&self.label, 1.0), (&self.label, 0.0)];
         if let Some((o, p)) = was {
-            if o.kind != self.kind {
-                let old = colours(o.kind);
+            if o.level != self.level {
+                let old = tones(o.level);
                 (fill, ink) = (blend(old.0, fill, p, c.dark), blend(old.1, ink, p, c.dark));
-                states = [(self.kind, p), (o.kind, 1.0 - p)];
+                states = [(self.level, p), (o.level, 1.0 - p)];
             }
             if o.label != self.label {
                 names = [(&self.label, p), (&o.label, 1.0 - p)];
@@ -637,11 +795,11 @@ impl Cell {
         let round = (r.w.min(r.h) / 4.0).clamp(1.0, 3.0);
         c.round_a(r, round, fill, a);
         for (k, much) in states {
-            if let Some(e) = colours(k).2.filter(|_| much > 0.0) {
-                c.frame_a(rim(k, r), round, e, 1.25, much * a);
+            if let Some(e) = tones(k).2.filter(|_| much > 0.0) {
+                c.frame_a(r, round, e, 1.25, much * a);
             }
         }
-        let mut room = r;
+        let mut room = R::new(r.x, r.y + self.under, r.w, r.h - self.under);
         for (t, much) in names {
             let Some(l) = word(t).filter(|_| much > 0.0) else { continue };
             let (w, h) = Gfx::size(&l);
@@ -652,7 +810,7 @@ impl Cell {
         }
         // paused is said by its mark too, not by the colour alone
         let size = room.w.min(room.h);
-        for (_, much) in states.iter().filter(|s| s.0 == Kind::Paused && s.1 > 0.0 && size >= 8.0) {
+        for (_, much) in states.iter().filter(|s| s.0 == Level::Paused && s.1 > 0.0 && size >= 8.0) {
             super::orbit::pause_a(c, room.x + room.w / 2.0, room.y + room.h / 2.0, (size * 0.62).min(14.0), much * a);
         }
     }
@@ -668,12 +826,12 @@ mod tests {
             let kind = if i * 7 % n.max(1) < changed { [Kind::Slowed, Kind::Moved, Kind::Paused][i % 3] } else { Kind::Left };
             let many = if i % 10 == 1 { 2 + i % 30 } else { 1 };
             let load = 0.12 / (1.0 + i as f32).powf(1.3) * noise(i) / many as f32;
-            Prog { key: format!("p{i}"), name: NAMES[i % 5].into(), job: i % 10 == 1, blocks: (0..many).map(|j| Block { key: format!("p{i}/{j}"), load, kind }).collect(), ..Default::default() }
+            Prog { key: format!("p{i}"), name: NAMES[i % 5].into(), job: i % 10 == 1, blocks: (0..many).map(|j| Block { key: format!("p{i}/{j}"), load, kind, base: 8 }).collect(), ..Default::default() }
         }).collect()
     }
     fn blocks(g: &Gfx, progs: Vec<Prog>, w: f32, h: f32) -> Blocks {
         let mut b = Blocks::default();
-        b.take(g, Look { ts: 1.0, secs: 8.0, progs }, R::new(10.0, 20.0, w, h), 0.0, false);
+        b.take(g, Look { ts: 1.0, secs: 8.0, progs, tile: Tile::Blocks }, R::new(10.0, 20.0, w, h), 0.0, false);
         b
     }
     fn check(b: &Blocks, what: &str) {
@@ -754,7 +912,7 @@ mod tests {
             let v: Vec<f32> = (0..129).map(|_| 0.6 + 0.8 * rnd()).collect();
             let mut l = crowd(129, 14, |i| v[i]);
             l[90].blocks[0].load += more;
-            b.take(&g, Look { ts: 8.0 * i as f64, secs: 8.0, progs: l }, r, 8.0 * i as f64, false);
+            b.take(&g, Look { ts: 8.0 * i as f64, secs: 8.0, progs: l, tile: Tile::Blocks }, r, 8.0 * i as f64, false);
             b.boxes().into_iter().map(|x| x.0).collect::<Vec<_>>()
         };
         // (its first minute is still being averaged)
@@ -780,12 +938,12 @@ mod tests {
         let g = Gfx::new().unwrap();
         let r = R::new(0.0, 0.0, 300.0, 74.0);
         let mut b = Blocks::default();
-        let one = |load: f32, kind: Kind| vec![Prog { key: "a".into(), blocks: vec![Block { key: "a/1".into(), load, kind }], ..Default::default() }, Prog { key: "b".into(), blocks: vec![Block { key: "b/1".into(), load: 0.1, ..Default::default() }], ..Default::default() }];
+        let one = |load: f32, kind: Kind| vec![Prog { key: "a".into(), blocks: vec![Block { key: "a/1".into(), load, kind, base: 8 }], ..Default::default() }, Prog { key: "b".into(), blocks: vec![Block { key: "b/1".into(), load: 0.1, ..Default::default() }], ..Default::default() }];
         let use_ = |b: &Blocks| b.progs.iter().find(|p| p.key == "a").unwrap().load();
         let mut t = 0.0;
         let mut take = |b: &mut Blocks, step: f64, load: f32, kind: Kind| {
             t += step;
-            b.take(&g, Look { ts: t, secs: step, progs: one(load, kind) }, r, t, false);
+            b.take(&g, Look { ts: t, secs: step, progs: one(load, kind), tile: Tile::Blocks }, r, t, false);
         };
         (0..8).for_each(|_| take(&mut b, 8.0, 0.5, Kind::Left));
         take(&mut b, 3600.0, 0.0, Kind::Left);
@@ -806,7 +964,7 @@ mod tests {
         let g = Gfx::new().unwrap();
         let mut b = Blocks::default();
         let r = R::new(0.0, 0.0, 312.0, 74.0);
-        let look = |ts: f64, progs| Look { ts, secs: 60.0, progs };
+        let look = |ts: f64, progs| Look { ts, secs: 60.0, progs, tile: Tile::Blocks };
         let all = || crowd(40, 0, |_| 1.0);
         b.take(&g, look(1.0, all()), r, 10.0, false);
         let at = |b: &mut Blocks, t: f64, k: &str| {
@@ -843,18 +1001,18 @@ mod tests {
         let g = Gfx::new().unwrap();
         let mut b = Blocks::default();
         let r = R::new(0.0, 0.0, 312.0, 74.0);
-        let look = |ts: f64, changed| Look { ts, secs: 8.0, progs: crowd(40, changed, |_| 1.0) };
+        let look = |ts: f64, changed| Look { ts, secs: 8.0, progs: crowd(40, changed, |_| 1.0), tile: Tile::Blocks };
         b.take(&g, look(1.0, 0), r, 10.0, false);
-        assert!(!b.runs(10.0) && b.layers(96.0, true, C::S1, 10.0, true).len() == 1, "the first picture is just there");
+        assert!(!b.runs(10.0) && b.layers(&g, 96.0, true, C::S1, 10.0, true).len() == 1, "the first picture is just there");
         b.take(&g, look(9.0, 14), r, 20.0, false);
         assert!(b.runs(20.1) && !b.runs(21.0) && b.film.as_ref().unwrap().same, "each stays where it is");
-        let l = b.layers(96.0, true, C::S1, 20.0, true);
+        let l = b.layers(&g, 96.0, true, C::S1, 20.0, true);
         let sum = |t: f64| l.iter().skip(1).map(|x| x.a.at(t)).sum::<f32>();
         assert_eq!(l.len(), FRAMES + 1);
         assert!(sum(20.0) < 0.05 && (sum(20.0 + FILM + 0.05) - FRAMES as f32).abs() < 0.05);
         // even at 60 pictures a second every step is a small one
         assert!((0..60).all(|i| (sum(20.0 + i as f64 / 60.0) - sum(20.0 + (i + 1) as f64 / 60.0)).abs() < 0.45));
-        assert_eq!(b.layers(96.0, true, C::S1, 21.0, true).len(), 1);
+        assert_eq!(b.layers(&g, 96.0, true, C::S1, 21.0, true).len(), 1);
         b.take(&g, look(9.0, 14), r, 22.0, false);
         assert!(!b.runs(22.0), "the same reading again changes nothing");
         b.take(&g, look(17.0, 0), r, 30.0, true);

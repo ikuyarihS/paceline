@@ -514,6 +514,15 @@ impl Blocks {
             n = (n * 19 / 20).min(n - 1).max(1);
         }
     }
+    /// Nobody saw how it came to this: it is as it will be.
+    pub fn rest(&mut self) {
+        self.film = None;
+        self.water.rest();
+    }
+    /// What another picture under a cover would be for: who is there and at which level, not each new number.
+    pub fn state(&self) -> u64 {
+        number_of((format!("{:?}", self.last.tile), self.progs.iter().map(|p| (&p.key, p.blocks.iter().map(|b| (&b.key, format!("{:?} {:?}", b.kind, b.level()))).collect::<std::collections::BTreeMap<_, _>>())).collect::<std::collections::BTreeMap<_, _>>()))
+    }
     /// It changes now.
     pub fn runs(&self, t: f64) -> bool {
         self.left(t) > 0.0

@@ -945,7 +945,7 @@ impl App {
     }
     /// The window as it is now stays over what comes, and fades.
     fn cover(&mut self) {
-        if self.scene.borrow().glides() && self.on_orbit() && !self.shown.is_empty() {
+        if self.scene.borrow().glides() && self.on_orbit() && !self.hidden && !self.shown.is_empty() {
             let t = self.scene.borrow().now();
             let mut old: Vec<glide::Layer> = self.front.as_ref().map(|f| {
                 let copy = Rc::new(f.copy());
@@ -971,7 +971,7 @@ impl App {
         });
         let was = std::mem::replace(&mut self.tints, now);
         // (without a compositor, and with "less motion", a colour changes at once; while the whole window fades it goes along)
-        if !as_drawn || self.veil.is_some() || self.shown.is_empty() || !self.scene.borrow().glides() || !self.on_orbit() {
+        if !as_drawn || self.hidden || self.veil.is_some() || self.shown.is_empty() || !self.scene.borrow().glides() || !self.on_orbit() {
             return;
         }
         let Some(front) = &self.front else { return };
@@ -1032,13 +1032,25 @@ impl App {
         let (go, tile) = (open && self.stage_seen(), open && (self.tile_seen() || words));
         let scene = self.scene.clone();
         let (a, b) = (scene.borrow().r, self.blocks.borrow().r);
-        let at = number_of(([a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h, self.dpi].map(f32::to_bits), self.dark, self.stands));
+        let at = number_of(([a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h, self.dpi].map(f32::to_bits), self.dark, self.stands, scene.borrow().state(), self.blocks.borrow().state()));
         let other = std::mem::replace(&mut self.laid_for, at) != at || self.shown.is_empty();
         let mut s = scene.borrow_mut();
         let t = s.now();
         let k = self.dpi / 96.0;
         s.k = k;
         let down = -(self.scroll * k).round();
+        // what nobody sees is handed over as it will be, and it goes on from there: nothing half there stays while the window
+        // is covered, and nothing of before fades when it is seen again
+        if !(go && self.live) {
+            self.swap = None;
+        }
+        if !(tile && self.tile_live) {
+            self.tile_swap = None;
+        }
+        if self.hidden {
+            self.veil = None;
+            self.tones.clear();
+        }
         if !on {
             // (what faded there is over: no timer waits for it)
             (self.swap, self.tile_swap, self.veil) = (None, None, None);
@@ -1073,6 +1085,9 @@ impl App {
             };
             let mut rest = self.shown.split_off(self.orbs.min(self.shown.len()));
             if orbit {
+                if !(go && self.live) {
+                    s.rest();
+                }
                 s.plan(t, go);
                 let mut l = if self.stands { s.layers(&self.g, self.dpi, self.dark, &self.now) } else { vec![] };
                 if let Some((from, old)) = self.swap.as_ref().filter(|x| go && t < x.0 + glide::SWAP) {
@@ -1086,6 +1101,9 @@ impl App {
                 s.follow(&mut self.shown);
             }
             if blocks {
+                if !(tile && self.tile_live) {
+                    self.blocks.borrow_mut().rest();
+                }
                 self.tile_swap = self.tile_swap.take().filter(|x| tile && t < x.0 + glide::SWAP);
                 self.veil = self.veil.take().filter(|x| t < x.0 + glide::SWAP);
                 self.tones.retain(|x| t < x.0 + glide::SWAP);
@@ -3481,6 +3499,210 @@ mod tests {
         a.redraw();
         a.present(std::ptr::null_mut());
         assert_eq!(unlike(&x, &composed(&a, 111.0, W, H), W, r), 0);
+    }
+    /// Windows keeps a picture by its number: the same number is the same picture, whatever is around the orbit, however the
+    /// page is laid out and however large the window is. Else an old one is put where the new one belongs.
+    #[test]
+    fn one_number_is_one_picture() {
+        let mut kept: std::collections::HashMap<u64, (String, (i32, i32), Vec<u8>)> = Default::default();
+        let mut bad = std::collections::BTreeSet::new();
+        let mut a = gliding(20.0);
+        let mut t = 101.0;
+        for (w, h) in [(W, H), (W, H + 120), (W - 200, H)] {
+            a.size = (w, h);
+            (a.w, a.view_h, a.seen) = (w as f32, h as f32, Area::of([0, 0, w, h]));
+            for (page, ..) in choice::Page::ALL {
+                for (r, ..) in ring::ALL {
+                    for (tile, ..) in choice::Tile::ALL {
+                        // (the middle says the same all the time)
+                        go_to(&a, t);
+                        a.set_layout(page);
+                        a.set_ring(r);
+                        a.set_tile(tile);
+                        a.build();
+                        a.present(std::ptr::null_mut());
+                        t += 5.0;
+                        go_to(&a, t);
+                        a.present(std::ptr::null_mut());
+                        for l in &a.shown {
+                            let b = (l.pic.make)(&a.g);
+                            let now = b.pixels();
+                            let was = kept.entry(l.pic.of).or_insert_with(|| (format!("{page:?} {r:?} {tile:?}"), b.size, now.clone()));
+                            if was.1 != b.size || was.2 != now {
+                                let n = l.key.rsplit_once(' ').map_or(l.key.as_str(), |k| k.0);
+                                bad.insert(format!("{n}: {:?} as with {}, now {:?}", was.1, was.0, b.size));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} pictures are taken for others: {:#?}", bad.len(), bad.iter().take(12).collect::<Vec<_>>());
+    }
+    /// What is handed over, as it is seen at a time: of each thing its picture, how much of it is there and where it is. The
+    /// programs of the orbit: how far out, and how far from the first one (the circle can stand elsewhere).
+    fn looks_like(a: &App, t: f64) -> std::collections::BTreeMap<String, [f32; 4]> {
+        let r = a.scene.borrow().r;
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let mut first = None;
+        a.shown.iter().filter(|l| l.a.at(t) > 0.004 && !l.key.starts_with("blocks air")).map(|l| {
+            let (x, y) = (l.x.at(t), l.y.at(t));
+            let at = match l.key.split(' ').next() {
+                Some("disc") => {
+                    let turn = (x - cx).atan2(cy - y);
+                    let by = turn - *first.get_or_insert(turn);
+                    [(x - cx).hypot(y - cy), 50.0 * by.sin()]
+                }
+                Some("name" | "tail") => [0.0, 0.0],
+                _ => [x, y],
+            };
+            (l.key.clone(), [l.a.at(t), at[0], at[1], l.size.at(t)])
+        }).collect()
+    }
+    /// What of two windows differs.
+    fn unlike_of(a: &std::collections::BTreeMap<String, [f32; 4]>, b: &std::collections::BTreeMap<String, [f32; 4]>) -> Vec<String> {
+        let near = |p: &[f32; 4], q: &[f32; 4]| (p[0] - q[0]).abs() < 0.02 && (p[1] - q[1]).abs() < 1.6 && (p[2] - q[2]).abs() < 1.6 && (p[3] - q[3]).abs() < 0.02;
+        let mut v: Vec<String> = a.iter().filter(|(k, p)| !b.get(*k).is_some_and(|q| near(p, q))).map(|(k, p)| format!("{k} {p:.2?}, not {:.2?}", b.get(k))).collect();
+        v.extend(b.iter().filter(|(k, _)| !a.contains_key(*k)).map(|(k, p)| format!("{k} {p:.2?} is missing")));
+        v
+    }
+    /// All that the water does comes again after so many seconds.
+    const ALL_ROUND: f64 = 336.0;
+    type Change = (&'static str, fn(&mut App));
+    /// What can become another picture: the states, who is there, the size of the window, the look, the layout and the ring.
+    const CHANGES: [Change; 9] = [
+        ("slowed", |a| slow(a, 2)),
+        ("more slowed", |a| slow(a, 0)),
+        ("normal again", |a| slow(a, 99)),
+        ("one ends", |a| {
+            let mut p = (*a.d.procs).clone();
+            p.groups.retain(|g| !g.name.eq_ignore_ascii_case("node.exe"));
+            a.d.procs = std::sync::Arc::new(p);
+            a.build();
+        }),
+        ("another in the middle", |a| {
+            a.d.reply["status"]["choke"]["late_ms"] = 77.into();
+            a.d.reply["status"]["ram"]["pct"] = 97.into();
+            a.build();
+        }),
+        ("the size", |a| {
+            a.sized(W - 160, H + 90);
+            a.seen = if a.hidden { Area::default() } else { Area::of([0, 0, a.size.0, a.size.1]) };
+        }),
+        ("the look", |a| {
+            a.set_tile(if a.l.tile == choice::Tile::Quiet { choice::Tile::Floor } else { choice::Tile::Quiet });
+            a.build();
+        }),
+        ("the layout", |a| {
+            a.set_layout(choice::Page::Wide);
+            a.build();
+        }),
+        ("the ring", |a| {
+            a.set_ring(ring::Ring::Nothing);
+            a.build();
+        }),
+    ];
+    /// A window with this look whose circle stands, everything in it at rest at the time 111.
+    fn resting(tile: choice::Tile) -> App {
+        let mut a = gliding(20.0);
+        a.look("orb-python.exe", "");
+        a.scene.borrow_mut().hold = true;
+        a.l.tile = tile;
+        a.build();
+        for t in [100.0, 105.0, 111.0] {
+            go_to(&a, t);
+            a.present(std::ptr::null_mut());
+        }
+        a
+    }
+    fn hide(a: &mut App, yes: bool) {
+        (a.hidden, a.seen) = (yes, if yes { Area::default() } else { Area::of([0, 0, a.size.0, a.size.1]) });
+        a.present(std::ptr::null_mut());
+    }
+    /// Covered in the middle of a change, changed again under the cover, uncovered: what is handed over is at every moment what
+    /// a window shows that was never covered and is at rest, with nothing half there and no picture from before.
+    fn under_a_cover(tile: choice::Tile) {
+        let mut bad = vec![];
+        for (i, (one, first)) in CHANGES.iter().enumerate() {
+            for (two, second) in [None, Some(&CHANGES[(i + 1) % CHANGES.len()]), Some(&CHANGES[(i + 4) % CHANGES.len()])].into_iter().map(|c| c.map_or(("", None), |c| (c.0, Some(c.1)))) {
+                for after in if second.is_none() { &[0.0, 0.1, 0.3][..] } else { &[0.1] } {
+                    let (mut a, mut b) = (resting(tile), resting(tile));
+                    for x in [&mut a, &mut b] {
+                        first(x);
+                        if *after > 0.0 {
+                            x.present(std::ptr::null_mut());
+                        }
+                    }
+                    let what = format!("{tile:?}, {one}, covered after {after} s, {two}");
+                    let mut t = 111.0 + after;
+                    // (a window that was never covered, long after: the same moment of the water)
+                    let rest = |b: &mut App, t: f64| {
+                        go_to(b, t + ALL_ROUND - 20.0);
+                        b.present(std::ptr::null_mut());
+                        go_to(b, t + ALL_ROUND);
+                        (b.fresh, b.retile) = (true, true);
+                        b.present(std::ptr::null_mut());
+                        looks_like(b, t + ALL_ROUND)
+                    };
+                    go_to(&a, t);
+                    hide(&mut a, true);
+                    if second.is_none() {
+                        let want = rest(&mut b, t);
+                        bad.extend(unlike_of(&looks_like(&a, t), &want).into_iter().take(3).map(|x| format!("{what}: covered: {x}")));
+                        if let Some(l) = a.shown.iter().find(|l| l.moves()) {
+                            bad.push(format!("{what}: {} moves under the cover", l.key));
+                        }
+                    }
+                    if let Some(second) = second {
+                        t += 0.05;
+                        go_to(&a, t);
+                        // (the first change is over there when the second one comes: under the cover it is so at once, and
+                        // one that comes back then gets a new place)
+                        go_to(&b, t + 20.0);
+                        b.fresh = true;
+                        b.present(std::ptr::null_mut());
+                        second(&mut a);
+                        second(&mut b);
+                        a.present(std::ptr::null_mut());
+                        b.present(std::ptr::null_mut());
+                        let mut want = rest(&mut b, t);
+                        let mut now = looks_like(&a, t);
+                        // (new numbers alone are not handed over under a cover: they come when it is seen again)
+                        if two == "another in the middle" {
+                            [&mut want, &mut now].into_iter().for_each(|l| l.retain(|k, _| !k.starts_with("core ") && !k.starts_with("heart ") && !k.starts_with("say ") && !k.starts_with("dial ")));
+                        }
+                        bad.extend(unlike_of(&now, &want).into_iter().take(3).map(|x| format!("{what}: changed under the cover: {x}")));
+                    }
+                    // uncovered, covered and uncovered again, each a moment later
+                    for (n, by) in [0.1, 0.05, 0.05].into_iter().enumerate() {
+                        t += by;
+                        go_to(&a, t);
+                        hide(&mut a, n == 1);
+                        let want = rest(&mut b, t);
+                        for at in [t, t + 0.1] {
+                            let want = if at == t { want.clone() } else { looks_like(&b, at + ALL_ROUND) };
+                            if n != 1 {
+                                bad.extend(unlike_of(&looks_like(&a, at), &want).into_iter().take(3).map(|x| format!("{what}: uncovered, look {n}: {x}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let n = bad.len();
+        assert!(n == 0, "{n} differ: {:#?}", bad.iter().step_by((n / 40).max(1)).collect::<Vec<_>>());
+    }
+    #[test]
+    fn under_a_cover_everything_is_as_it_will_be_quiet() {
+        under_a_cover(choice::Tile::Quiet);
+    }
+    #[test]
+    fn under_a_cover_everything_is_as_it_will_be_floor() {
+        under_a_cover(choice::Tile::Floor);
+    }
+    #[test]
+    fn under_a_cover_everything_is_as_it_will_be_blocks() {
+        under_a_cover(choice::Tile::Blocks);
     }
     /// Text that goes, comes or moves: its old and its new place; the same boxes give none.
     #[test]

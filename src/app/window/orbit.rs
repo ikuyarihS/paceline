@@ -564,6 +564,28 @@ impl Scene {
             (b.goal, b.v, b.q, b.vq) = (b.to, Speed::default(), (0.0, 0.0), (0.0, 0.0));
         }
     }
+    /// Nobody saw how it came to this: everything is as it will be, and nothing of before fades. (The circle stays where it is.)
+    pub fn rest(&mut self) {
+        self.sync();
+        self.settle();
+        (self.wave, self.beat, self.fresh) = (99.0, 99.0, (false, false));
+        if self.pace() == 0.0 {
+            // (while nothing turns each stands on whole pixels)
+            self.spin = 0.0;
+            let (g, k) = (self.geo(), if self.k > 0.0 { self.k } else { 1.0 });
+            for b in &mut self.bodies {
+                let (x, y) = g.at(self.turn + b.at, b.ring * g.u);
+                b.q = ((x * k).round() / k - x, (y * k).round() / k - y);
+            }
+        }
+        self.path.clear();
+        self.shown.clear();
+    }
+    /// What another picture under a cover would be for: who is there and where, not each new number.
+    pub fn state(&self) -> u64 {
+        let m = &self.m;
+        number_of((format!("{:?} {:?}", m.mood, m.outer.ring), &m.who, &m.chosen, m.progs.iter().map(|p| (&p.key, p.ring)).collect::<Vec<_>>()))
+    }
     /// How far out a program belongs now.
     fn ring_of(&self, b: &Body) -> f32 {
         if b.p.ring == NORMAL && self.m.mood == Mood::Full { self.press } else { rings(self.geo().u)[b.p.ring] }
@@ -1212,7 +1234,8 @@ impl Scene {
         let (o, m) = (self.geo(), Rc::new(self.m.clone()));
         let (cx, cy, u) = (o.cx, o.cy, o.u);
         let (wt, made) = self.want();
-        let base = number_of((dark, dpi.to_bits(), [self.r.x, self.r.y, self.r.w, self.r.h].map(f32::to_bits)));
+        // (the ring around it says how large all that is inside is)
+        let base = number_of((dark, dpi.to_bits(), format!("{:?}", m.outer.ring), [self.r.x, self.r.y, self.r.w, self.r.h].map(f32::to_bits)));
         let mut mix_ = Mix { was: std::mem::take(&mut self.shown), now: HashMap::new(), out: vec![], t0: self.t0, n: self.path.len(), at: self.planned.max(self.t0) + LEAD as f64 * TICK };
         let fit = |f: &dyn Fn(&Snap) -> f32, near: f32| Track::fit(self.t0, &self.path.iter().map(f).collect::<Vec<_>>(), near);
         // what lies where it was drawn on the page

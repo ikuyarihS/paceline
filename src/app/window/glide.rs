@@ -451,7 +451,9 @@ impl Dwm {
                 x.v.SetTransform(None)?;
             }
             if l.a.moves() || l.a.last != 1.0 || x.fade.is_some() {
-                if x.fade.is_none() {
+                // (a value that stands and is the one that was set before the way, or the 1 of a new one, is no change for Windows:
+                // the picture would stay as it was last drawn, half there when the window was covered on the way)
+                if x.fade.is_none() || was.is_some_and(|w| w.a.moves()) && !l.a.moves() {
                     let e = self.dc.CreateEffectGroup()?;
                     x.v.SetEffect(&e)?;
                     x.fade = Some(e);
@@ -566,6 +568,95 @@ mod tests {
             let at: Vec<usize> = (1..seen.len()).filter(|i| seen[*i] != seen[i - 1]).collect();
             assert!(at.windows(2).all(|w| w[1] - w[0] == n.round() as usize), "{hz}: uneven");
         }
+    }
+    /// A way that is cut short by a value that stands: Windows shows that value from then on, whatever it is, also when that is
+    /// handed over while the window is hidden or covered. (On a desktop nobody sees. Not checked where there is no compositor or the screen is off.)
+    #[test]
+    fn a_value_that_stands_ends_the_way_before_it() {
+        std::thread::spawn(|| unsafe {
+            use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, SetThreadDesktop};
+            use windows_sys::Win32::UI::{HiDpi::SetThreadDpiAwarenessContext, WindowsAndMessaging::*};
+            #[link(name = "user32")]
+            extern "system" {
+                fn PrintWindow(h: *mut c_void, dc: *mut c_void, how: u32) -> i32;
+            }
+            let desk = CreateDesktopW(crate::base::ids(&format!("PacelineWay{}", std::process::id())).as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000, std::ptr::null());
+            if desk.is_null() || SetThreadDesktop(desk) == 0 {
+                return println!("not checked: no desktop of its own");
+            }
+            SetThreadDpiAwarenessContext(-4isize as _);
+            let h = CreateWindowExW(WS_EX_TOOLWINDOW, crate::base::ids("STATIC").as_ptr(), crate::base::ids("t").as_ptr(), WS_POPUP, 0, 0, 400, 100, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            let pump = |ms: u64| {
+                let t = std::time::Instant::now();
+                let mut m = std::mem::zeroed();
+                while t.elapsed().as_millis() < ms as u128 {
+                    while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(4));
+                }
+            };
+            pump(50);
+            let g = Gfx::new().unwrap();
+            let black = Pic { of: 1, make: Rc::new(|_| Back::new(400, 100).copy()) };
+            let blue = Pic { of: 2, make: Rc::new(|g| {
+                let b = Back::new(80, 80);
+                let c = crate::window::ui::Canvas::over(g, windows::Win32::Graphics::Gdi::HDC(b.dc), 80, 80, 96.0, true, true).unwrap();
+                c.fill(crate::window::ui::R::new(0.0, 0.0, 80.0, 80.0), crate::window::ui::C::T1);
+                c.end();
+                b
+            }) };
+            let still = Track::still;
+            let one = |key: &str, pic: &Pic, x: Track, a: Track| Layer { key: key.into(), pic: pic.clone(), mid: (0.0, 0.0), x, y: still(0.0), turn: still(0.0), size: still(1.0), a, cut: None, clip: None };
+            for how in ["seen", "hidden", "covered"] {
+                let mut stage = match dwm(h as isize) {
+                    Ok(s) => s,
+                    Err(why) => return println!("not checked: {why}"),
+                };
+                // (a picture that is there, and goes at once half a second from now; one that comes meanwhile; one that moves to the right)
+                let t = clock();
+                let way = |f: &dyn Fn(f32) -> f32| Track::fit(t, &(0..60).map(|i| f(i as f32 / 30.0)).collect::<Vec<_>>(), 0.004);
+                let ground = one("ground", &black, still(0.0), still(1.0));
+                let moving = [ground.clone(), one("new", &blue, still(310.0), way(&|k| k.min(1.0))), one("goes", &blue, still(0.0), way(&|k| if k < 1.0 { 1.0 } else { 0.0 })), one("comes", &blue, still(100.0), way(&|k| k.min(1.0))), one("moves", &blue, way(&|k| 200.0 + 100.0 * k.min(1.0)), still(1.0))];
+                let stands = [ground.clone(), one("new", &blue, still(310.0), still(1.0)), one("goes", &blue, still(0.0), still(1.0)), one("comes", &blue, still(100.0), still(0.25)), one("moves", &blue, still(200.0), still(1.0))];
+                // (it stood there before, with the same values: that it stands there again is new all the same)
+                stage.show(&g, &stands[2..], 0.0).unwrap();
+                pump(50);
+                stage.show(&g, &moving, 0.0).unwrap();
+                pump(100);
+                let over = (how == "covered").then(|| {
+                    let o = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, crate::base::ids("STATIC").as_ptr(), crate::base::ids("o").as_ptr(), WS_POPUP, 0, 0, 500, 200, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+                    ShowWindow(o, SW_SHOWNOACTIVATE);
+                    o
+                });
+                if how == "hidden" {
+                    ShowWindow(h, SW_HIDE);
+                }
+                stage.show(&g, &stands, 0.0).unwrap();
+                pump(700);
+                if let Some(o) = over {
+                    DestroyWindow(o);
+                }
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+                pump(150);
+                let b = Back::new(400, 100);
+                assert!(PrintWindow(h, b.dc as _, 2) != 0 && stage.alive());
+                let px = b.pixels();
+                let at = |x: usize| px[(40 * 400 + x) * 4];
+                let seen = [at(40), at(140), at(205), at(290), at(380)];
+                println!("{how}: goes, comes, moves from, to, new: {seen:?}");
+                drop(stage);
+                if seen == [0; 5] {
+                    return println!("not checked: the screen is off");
+                }
+                assert!(seen[0] > 200 && (50..70).contains(&seen[1]) && seen[2] > 200 && seen[3] == 0 && seen[4] > 200, "{how}: {seen:?}");
+            }
+            DestroyWindow(h);
+            let _ = CloseDesktop(desk);
+        })
+        .join()
+        .unwrap();
     }
     /// A compositor that is lost takes its pictures with it. (In a program of its own, without a window that is shown: the other
     /// tests use memory at the same time.)

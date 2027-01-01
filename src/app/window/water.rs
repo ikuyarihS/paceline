@@ -106,6 +106,9 @@ impl Way {
             *self = Way { t0: t, v: self.at(t), s: self.speed(t), to, w: self.w };
         }
     }
+    fn rest(&mut self) {
+        *self = Way::at_rest(self.to, self.w);
+    }
     fn left(&self, t: f64) -> f64 {
         if self.v == self.to && self.s == 0.0 { 0.0 } else { (self.t0 + 9.5 / self.w as f64 - t).max(0.0) }
     }
@@ -1538,6 +1541,22 @@ impl Water {
         }
         let (a, b) = if l == Level::First && !s.over { (s.top + s.crest() + 1.0, s.top + s.crest() + 9.0) } else { s.zone[l as usize] };
         (x.round(), (mix((a + 2.5).min((a + b) / 2.0), (b - 2.5).max((a + b) / 2.0), chance(key, 11 + 3 * n)) * 2.0).round() / 2.0)
+    }
+
+    /// Nobody saw how it came to this: everything is at its place, and nothing of before fades.
+    pub fn rest(&mut self) {
+        self.things.retain(|x| x.a.to > 0.0);
+        for x in &mut self.things {
+            [&mut x.x, &mut x.y, &mut x.r, &mut x.a, &mut x.amp, &mut x.name_a].into_iter().for_each(Way::rest);
+            (x.was, x.since, x.old_name) = (None, f64::MIN / 4.0, None);
+        }
+        self.specks.retain(|x| x.a.to > 0.0);
+        for x in &mut self.specks {
+            [&mut x.x, &mut x.y, &mut x.a, &mut x.lift, &mut x.turn].into_iter().for_each(Way::rest);
+            x.from = x.group;
+        }
+        let s = &mut self.shore;
+        [&mut s.top, &mut s.bed, &mut s.dark, &mut s.dark_a].into_iter().chain(s.words.iter_mut().flat_map(|w| [&mut w.0, &mut w.1])).for_each(Way::rest);
     }
 
     // ---------- where things are ----------

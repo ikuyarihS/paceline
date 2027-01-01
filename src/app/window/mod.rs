@@ -12,6 +12,7 @@ pub mod choice;
 pub mod data;
 pub mod fmt;
 pub mod glide;
+mod heat;
 pub mod history;
 pub mod orbit;
 mod pages;
@@ -59,6 +60,8 @@ const WM_DO: u32 = WM_APP + 30;
 const STEP: usize = 3;
 /// The orbit's box on the page, the picture of the tile "Programs" and that tile.
 pub const STAGE: &str = "stage";
+/// A text whose colour fades has a tag that begins so and goes on with its value: each has its own memory.
+pub const TINT: &str = "tint ";
 pub const BLOCKS: &str = "blocks";
 pub const PROGRAMS: &str = "programs";
 /// Without a compositor it is asked for again after this many seconds.
@@ -201,6 +204,10 @@ pub struct App {
     /// a page moved down by so much
     tile_swap: Option<(f64, Vec<glide::Layer>)>,
     veil: Option<(f64, Vec<glide::Layer>, f32)>,
+    /// the old colours of single values that fade now, each since its own moment
+    tones: Vec<(f64, glide::Layer, f32)>,
+    /// the tinted texts of the window as it was drawn last: each by its own name, where it stands and its colours
+    tints: Vec<(&'static str, R, Vec<C>)>,
     /// the size and the scale of the window the tile was laid out for
     framed: ((i32, i32), u32),
     /// the orbit is on the page
@@ -322,7 +329,7 @@ impl App {
         let g = Gfx::new().expect("Windows' drawing (Direct2D) did not start");
         // a window opens before its reader has read the files (data.rs)
         let ov = std::sync::Arc::new(history::Overview { unread: !headless, ..Default::default() });
-        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: SHOWN_H, scroll: 0.0, height: 0.0, page: 0, d: Data { ov, ..Default::default() }, l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, explorer: if headless { || Err("no window, no restart".into()) } else { || paceline::explorer::restart(&root(), "button") }, back: None, front: None, dirty: Area::default(), stale: Area::default(), seen: Area::default(), hidden: false, scene: Default::default(), blocks: Default::default(), stage: None, make: if headless { |_| Err("no window".into()) } else { glide::dwm }, again: 0.0, made: f64::MIN, shown: vec![], orbs: 0, down: 0.0, live: false, tile_live: false, retile: false, laid_for: 0, fresh: true, nudge: false, planned: 0.0, saving: if headless { |_| None } else { glide::saving }, steps: None, film: false, tipped: Default::default(), swap: None, tile_swap: None, veil: None, framed: ((0, 0), 0), stands: false, ripple: false, rippled: f64::MIN, levels: Default::default(), moved: vec![], laid: vec![], looks: vec![], stepped: None, from: None, drawn: (0, 0), paceline: if headless { |_| crate::rules::Reply { err: "no window, no change".into(), ..Default::default() } } else { crate::rules::run } }
+        App { g, hwnd: 0, dark, dpi: 96.0, size: (0, 0), w, view_h: SHOWN_H, scroll: 0.0, height: 0.0, page: 0, d: Data { ov, ..Default::default() }, l: Local { range: 1, ..Default::default() }, root: col(vec![]), now: Now::default(), tip: None, later: vec![], access: None, headless, explorer: if headless { || Err("no window, no restart".into()) } else { || paceline::explorer::restart(&root(), "button") }, back: None, front: None, dirty: Area::default(), stale: Area::default(), seen: Area::default(), hidden: false, scene: Default::default(), blocks: Default::default(), stage: None, make: if headless { |_| Err("no window".into()) } else { glide::dwm }, again: 0.0, made: f64::MIN, shown: vec![], orbs: 0, down: 0.0, live: false, tile_live: false, retile: false, laid_for: 0, fresh: true, nudge: false, planned: 0.0, saving: if headless { |_| None } else { glide::saving }, steps: None, film: false, tipped: Default::default(), swap: None, tile_swap: None, veil: None, tones: vec![], tints: vec![], framed: ((0, 0), 0), stands: false, ripple: false, rippled: f64::MIN, levels: Default::default(), moved: vec![], laid: vec![], looks: vec![], stepped: None, from: None, drawn: (0, 0), paceline: if headless { |_| crate::rules::Reply { err: "no window, no change".into(), ..Default::default() } } else { crate::rules::run } }
     }
     /// The width of a card's content on this page.
     pub fn inner(&self) -> f32 {
@@ -393,9 +400,11 @@ impl App {
         self.blocks.borrow_mut().k = self.dpi / 96.0;
         // (a card came or went: the picture is as high as the room it has now)
         let was = self.blocks.borrow().r;
-        if was.w > 0.0 && was != r && self.veil.is_none() && self.front.as_ref().is_some_and(|f| f.size == self.size) && self.framed == (self.size, self.dpi.to_bits()) {
+        let as_drawn = self.front.as_ref().is_some_and(|f| f.size == self.size) && self.framed == (self.size, self.dpi.to_bits());
+        if was.w > 0.0 && was != r && self.veil.is_none() && as_drawn {
             self.cover();
         }
+        self.tint(as_drawn);
         self.framed = (self.size, self.dpi.to_bits());
         // another look comes in over the one that is there
         if self.scene.borrow().glides() && self.on_orbit() && self.veil.is_none() && l.tile != self.blocks.borrow().tile() {
@@ -891,6 +900,7 @@ impl App {
         if self.scene.borrow().glides() != on {
             self.scene.borrow_mut().glide_on(on);
             (self.live, self.tile_live, self.nudge, self.swap, self.tile_swap, self.veil) = (false, false, false, None, None, None);
+            self.tones.clear();
             self.shown.clear();
             self.redraw();
         }
@@ -944,10 +954,43 @@ impl App {
                 let y = (self.scroll * self.dpi / 96.0).round();
                 glide::Layer { key: format!("veil {of:x}"), pic: glide::Pic { of, make: Rc::new(move |_| copy.copy()) }, mid: (0.0, 0.0), x: still(0.0), y: still(y), turn: still(0.0), size: still(1.0), a: still(1.0), cut: None, clip: None }
             }).into_iter().collect();
-            old.extend(self.shown.iter().filter(|l| !l.key.starts_with("tip ") && !l.key.starts_with("block tip") && !l.key.starts_with("veil")).map(|l| l.held(t)));
+            old.extend(self.shown.iter().filter(|l| !l.key.starts_with("tip ") && !l.key.starts_with("block tip") && (!l.key.starts_with("veil") || l.key.starts_with("veil tint"))).map(|l| l.held(t)));
+            self.tones.clear();
             old.iter_mut().for_each(|l| l.key = format!("veil {}", l.key));
             (self.veil, self.swap, self.tile_swap) = (Some((t, old, self.scroll)), None, None);
         }
+    }
+    /// A tinted text has another colour: what stood there fades out over it. Only those boxes, so what moves is not held.
+    fn tint(&mut self, as_drawn: bool) {
+        let mut now = Vec::new();
+        self.root.walk(&mut |n| {
+            if let (true, ui::K::Text { runs, font, .. }) = (n.tag.starts_with(TINT), &n.k) {
+                now.push((n.tag, n.r, runs.iter().map(|r| r.role.unwrap_or(font.role)).collect()));
+            }
+            true
+        });
+        let was = std::mem::replace(&mut self.tints, now);
+        // (without a compositor, and with "less motion", a colour changes at once; while the whole window fades it goes along)
+        if !as_drawn || self.veil.is_some() || self.shown.is_empty() || !self.scene.borrow().glides() || !self.on_orbit() {
+            return;
+        }
+        let Some(front) = &self.front else { return };
+        let changed: Vec<(&str, R, R)> = self.tints.iter().filter_map(|b| was.iter().find(|a| a.0 == b.0 && a.2 != b.2).map(|a| (a.0, a.1, b.1))).collect();
+        if changed.is_empty() {
+            return;
+        }
+        let (t, k) = (self.scene.borrow().now(), self.dpi / 96.0);
+        let copy = Rc::new(front.copy());
+        let of = number_of(("veil tint", t.to_bits()));
+        let y = (self.scroll * k).round();
+        let still = glide::Track::still;
+        // (one that changes again while it fades: the first colour goes on fading over the second)
+        let new: Vec<_> = changed.into_iter().map(|(tag, a, b)| {
+            let clip = Some([(a.x.min(b.x) * k).floor(), (a.y.min(b.y) * k).floor(), (a.right().max(b.right()) * k).ceil(), (a.bottom().max(b.bottom()) * k).ceil()]);
+            let copy = copy.clone();
+            (t, glide::Layer { key: format!("veil {tag} {of:x}"), pic: glide::Pic { of, make: Rc::new(move |_| copy.copy()) }, mid: (0.0, 0.0), x: still(0.0), y: still(y), turn: still(0.0), size: still(1.0), a: still(1.0), cut: None, clip }, self.scroll)
+        }).collect();
+        self.tones.splice(0..0, new);
     }
     /// Writes a choice into app.json. False: it could not be, and that is said.
     fn keep(&mut self, key: &str, v: &str, what: &str) -> bool {
@@ -999,6 +1042,7 @@ impl App {
         if !on {
             // (what faded there is over: no timer waits for it)
             (self.swap, self.tile_swap, self.veil) = (None, None, None);
+            self.tones.clear();
             if self.shown.is_empty() {
                 return true;
             }
@@ -1011,9 +1055,9 @@ impl App {
             let over = go && s.left(t).is_some_and(|l| l <= 0.0);
             let orbit = if go { self.fresh || over || !self.live || self.nudge && t - self.planned > 0.1 } else { self.live || other };
             // (a new plan of the water before the last one is over, and what fades is gone)
-            let gone = self.tile_swap.as_ref().is_some_and(|x| t >= x.0 + glide::SWAP) || self.veil.as_ref().is_some_and(|x| t >= x.0 + glide::SWAP);
+            let gone = self.tile_swap.as_ref().is_some_and(|x| t >= x.0 + glide::SWAP) || self.veil.as_ref().is_some_and(|x| t >= x.0 + glide::SWAP) || self.tones.iter().any(|x| t >= x.0 + glide::SWAP);
             let due = gone || self.blocks.borrow().due(t).is_some_and(|l| l <= 0.0);
-            let blocks = if tile { self.fresh || self.retile || due || !self.tile_live } else { gone || self.tile_live || other };
+            let blocks = if tile { self.fresh || self.retile || due || !self.tile_live } else { gone || self.tile_live || other || self.fresh && (self.veil.is_some() || !self.tones.is_empty()) };
             let follow = self.nudge && go && !orbit;
             if !orbit && !blocks && !follow && down == self.down {
                 return true;
@@ -1044,6 +1088,7 @@ impl App {
             if blocks {
                 self.tile_swap = self.tile_swap.take().filter(|x| tile && t < x.0 + glide::SWAP);
                 self.veil = self.veil.take().filter(|x| t < x.0 + glide::SWAP);
+                self.tones.retain(|x| t < x.0 + glide::SWAP);
                 rest = even(self.over_blocks(t, tile));
                 self.retile = false;
             }
@@ -1088,10 +1133,13 @@ impl App {
             let of = number_of(("tip", self.tip.as_ref().map(|t| t.0.clone()), [r.x, r.y, r.w, r.h].map(f32::to_bits), self.dark, self.dpi.to_bits()));
             v.push(flat(format!("tip {of:x}"), orbit::face(of, self.dpi, self.dark, r, move |c| n.paint(c, r, &Now::default()))));
         }
+        // (they stay where they were in the window)
+        let down = |scroll: f32| ((self.scroll - scroll) * self.dpi / 96.0).round();
+        for (from, old, scroll) in &self.tones {
+            v.extend(glide::fading(std::slice::from_ref(old), *from, down(*scroll)));
+        }
         if let Some((from, old, scroll)) = &self.veil {
-            // (it stays where it was in the window)
-            let down = ((self.scroll - scroll) * self.dpi / 96.0).round();
-            v.extend(glide::fading(old, *from, down));
+            v.extend(glide::fading(old, *from, down(*scroll)));
         }
         v
     }
@@ -1276,7 +1324,7 @@ impl App {
                     _ => 500,
                 }
             });
-            let fades = self.tile_swap.as_ref().map(|x| x.0).into_iter().chain(self.veil.as_ref().map(|x| x.0)).map(|from| ((from + glide::SWAP - self.scene.borrow().now()).max(0.0) * 1000.0) as u32 + 5).min();
+            let fades = self.tile_swap.as_ref().map(|x| x.0).into_iter().chain(self.veil.as_ref().map(|x| x.0)).chain(self.tones.iter().map(|x| x.0)).map(|from| ((from + glide::SWAP - self.scene.borrow().now()).max(0.0) * 1000.0) as u32 + 5).min();
             let due = (!self.dirty.is_empty() || !self.stale.is_empty()).then_some(250);
             step.into_iter().chain(film).chain(water).chain(fades).chain(due).min()
         };
@@ -2823,7 +2871,19 @@ mod tests {
                     assert!(a.scene.borrow().glides() && !alone.scene.borrow().glides());
                     let (w, h) = a.size;
                     let (x, y) = (alone.front.as_ref().unwrap().pixels(), composed(&a, 107.0, w, h));
-                    let off = (0..(w * h) as usize).filter(|i| (0..3).any(|c| x[i * 4 + c].abs_diff(y[i * 4 + c]) > 40)).count();
+                    // (a name that goes with the current is between two points: this program draws its letters on whole ones, Windows
+                    // shows them in between. There each point is like one beside it, in both ways)
+                    let water = a.blocks.borrow().r;
+                    let beside = |p: &[u8], q: &[u8], i: usize, c: usize| {
+                        let (px, py) = (i as i32 % w, i as i32 / w);
+                        let near = (-1..=1).flat_map(|v| (-1..=1).map(move |u| ((py + v).clamp(0, h - 1) * w + (px + u).clamp(0, w - 1)) as usize)).map(|n| q[n * 4 + c]);
+                        let (lo, hi) = near.fold((255u8, 0u8), |e, v| (e.0.min(v), e.1.max(v)));
+                        p[i * 4 + c].saturating_add(40) >= lo && p[i * 4 + c] <= hi.saturating_add(40)
+                    };
+                    let off = (0..(w * h) as usize).filter(|i| {
+                        let soft = water.has((*i as i32 % w) as f32 * 96.0 / dpi, (*i as i32 / w) as f32 * 96.0 / dpi);
+                        (0..3).any(|c| x[i * 4 + c].abs_diff(y[i * 4 + c]) > 40 && !(soft && beside(&x, &y, *i, c) && beside(&y, &x, *i, c)))
+                    }).count();
                     if let Some(d) = &keep {
                         let name = |s: &str| format!("{d}/look-{state}-{}-{:.0}-{s}.png", if dark { "dark" } else { "light" }, dpi / 96.0 * 100.0);
                         std::fs::write(name("alone"), png_of(&x, w as usize, h as usize)).unwrap();
@@ -2876,6 +2936,68 @@ mod tests {
             a.present(std::ptr::null_mut());
             assert!(a.veil.is_none() && a.tile_swap.is_none() && a.shown.iter().all(|l| !l.key.starts_with("veil") && !l.key.starts_with("was ")), "{n}: what it was is gone");
         }
+    }
+    /// A number that gets another colour fades to it; with "less motion" it has it at once.
+    #[test]
+    fn a_new_colour_fades_in() {
+        for less in [false, true] {
+            let mut a = gliding(20.0);
+            if less {
+                a.scene.borrow_mut().still = true;
+            }
+            a.scene.borrow_mut().hold = true;
+            go_to(&a, 101.0);
+            a.build();
+            a.present(std::ptr::null_mut());
+            a.d.reply["status"]["ram"]["pct"] = 97.into();
+            a.build();
+            assert_eq!(a.tones.len() == 1 && a.tones.iter().all(|l| l.1.key.starts_with("veil tint memory") && l.1.clip.is_some()), !less, "less motion {less}");
+            a.present(std::ptr::null_mut());
+            go_to(&a, 102.0);
+            a.present(std::ptr::null_mut());
+            assert!(a.veil.is_none() && a.tones.is_empty() && a.shown.iter().all(|l| !l.key.starts_with("veil")), "it is over");
+        }
+    }
+    /// Each value fades for itself: one that changes while another one fades, one that changes back at once, one whose reading
+    /// is gone. At no moment is there a jump, and at the end nothing waits for anything.
+    #[test]
+    fn every_colour_has_its_own_memory() {
+        let mut a = gliding(20.0);
+        a.scene.borrow_mut().hold = true;
+        a.l.ring = ring::Ring::Nothing;
+        a.d.disk = Some(20.0);
+        a.build();
+        (a.veil, a.fresh) = (None, true);
+        a.present(std::ptr::null_mut());
+        let tags = |a: &App| a.tones.iter().map(|x| x.1.key.rsplit_once(' ').unwrap().0.to_string()).collect::<Vec<_>>();
+        // (the same number: only its colour is looked at)
+        let step = |a: &mut App, t: f64, change: &dyn Fn(&mut App), box_of: &str| {
+            go_to(a, t);
+            let r = a.tints.iter().find(|x| x.0 == box_of).unwrap().1;
+            let area = [r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32];
+            let was = composed(a, t, W, H);
+            change(a);
+            a.build();
+            a.present(std::ptr::null_mut());
+            let now = composed(a, t, W, H);
+            let n = differ(&now, &was, area);
+            assert!(n < 12, "{box_of} at {t}: {n} points change at once");
+        };
+        step(&mut a, 101.0, &|a| a.d.reply["status"]["ram"]["pct"] = 97.into(), "tint memory");
+        assert_eq!(tags(&a), ["veil tint memory"]);
+        step(&mut a, 101.2, &|a| a.d.disk = Some(95.0), "tint disk");
+        assert_eq!(tags(&a), ["veil tint disk", "veil tint memory"], "the second one does not wait for the first");
+        step(&mut a, 101.3, &|a| a.d.reply["status"]["ram"]["pct"] = 20.into(), "tint memory");
+        assert_eq!(tags(&a), ["veil tint memory", "veil tint disk", "veil tint memory"]);
+        // the disk is not read any more: its place is gone, the others are not taken for it
+        go_to(&a, 103.0);
+        a.d.disk = None;
+        a.build();
+        a.present(std::ptr::null_mut());
+        assert!(!tags(&a).iter().any(|t| t.contains("memory") || t.contains("cpu")), "{:?}", tags(&a));
+        go_to(&a, 105.0);
+        a.present(std::ptr::null_mut());
+        assert!(a.tones.is_empty() && a.veil.is_none() && a.shown.iter().all(|l| !l.key.starts_with("veil")), "it is over");
     }
     /// A card that comes or goes makes the tile another height: nothing jumps then either.
     #[test]

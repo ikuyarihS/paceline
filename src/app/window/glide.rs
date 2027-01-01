@@ -84,6 +84,10 @@ impl Track {
     }
     /// The way through the places `v`, a TICK apart: as few curves as stay within `near` of all of them.
     pub fn fit(from: f64, v: &[f32], near: f32) -> Track {
+        Track::fit_by(from, TICK, v, near)
+    }
+    /// The same for places that are `tick` seconds apart.
+    pub fn fit_by(from: f64, tick: f64, v: &[f32], near: f32) -> Track {
         let last = v.last().copied().unwrap_or(0.0);
         if v.iter().all(|x| (x - last).abs() < 1e-4) {
             return Track::still(last);
@@ -91,15 +95,15 @@ impl Track {
         let end = v.len() - 1;
         let slope = |i: usize| {
             let (a, b) = (i.saturating_sub(1), (i + 1).min(end));
-            (v[b] as f64 - v[a] as f64) / ((b - a) as f64 * TICK)
+            (v[b] as f64 - v[a] as f64) / ((b - a) as f64 * tick)
         };
         let curve = |i: usize, j: usize| {
-            let (t, d, a, b) = ((j - i) as f64 * TICK, v[j] as f64 - v[i] as f64, slope(i), slope(j));
+            let (t, d, a, b) = ((j - i) as f64 * tick, v[j] as f64 - v[i] as f64, slope(i), slope(j));
             [v[i] as f64, a, (3.0 * d / t - 2.0 * a - b) / t, (a + b - 2.0 * d / t) / (t * t)]
         };
         let fits = |c: &[f64; 4], i: usize, j: usize| {
             (i + 1..j).step_by(if j - i > 96 { 4 } else { 1 }).all(|m| {
-                let t = (m - i) as f64 * TICK;
+                let t = (m - i) as f64 * tick;
                 (c[0] + t * (c[1] + t * (c[2] + t * c[3])) - v[m] as f64).abs() <= near as f64
             })
         };
@@ -111,10 +115,10 @@ impl Track {
                 n = (n / 2).max(1);
                 c = curve(i, i + n);
             }
-            pieces.push(Piece { at: i as f64 * TICK, c: c.map(|x| x as f32) });
+            pieces.push(Piece { at: i as f64 * tick, c: c.map(|x| x as f32) });
             i += n;
         }
-        Track { from, secs: end as f64 * TICK, pieces, last }
+        Track { from, secs: end as f64 * tick, pieces, last }
     }
     /// The same way in even steps: it stands between them.
     pub fn stepped(&self, s: &Steps) -> Track {

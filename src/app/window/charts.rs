@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 
-/// The two limits of a band the user can move (Settings, Colour limits; app.json "colourLimits").
+/// A limit the user can move (Settings, Colour limits; app.json "colourLimits"). The pair is saved as 0.4.19 did: the first
+/// number colours nothing any more and only gives way to the second, which 0.4.19 wants at least `gap` over it.
 pub struct Band {
     pub key: &'static str,
-    /// in whole numbers: (from the middle band, from the high band)
+    /// in whole numbers: (the one 0.4.19 still reads, the limit: orange from here)
     pub std: (u32, u32),
     /// the lowest and highest limit, the least distance of the two, a step of the buttons
     lo: u32,
@@ -26,8 +27,6 @@ const fn band(key: &'static str, std: (u32, u32), lo: u32, hi: u32, gap: u32, st
 }
 /// Light, medium from 30%, busy from 70% (owner 2026-12-25).
 pub static LOAD: Band = band("load", (30, 70), 10, 90, 10, 5, "%");
-/// Cool, warm from 60, hot from 75 degrees (owner 2026-12-25; the fan app's too).
-pub static TEMP: Band = band("temperature", (60, 75), 30, 100, 5, 1, " °C");
 /// Memory in use: fine, filling up from 70, nearly full from 85%.
 pub static RAM: Band = band("memory", (70, 85), 10, 95, 5, 5, "%");
 impl Band {
@@ -38,17 +37,13 @@ impl Band {
         self.now[0].store(v.0, Relaxed);
         self.now[1].store(v.1, Relaxed);
     }
-    fn of(&self, v: f64) -> C {
-        let (a, b) = self.get();
-        by(v.round_ties_even(), a as f64, b as f64)
-    }
     fn fits(&self, v: (u32, u32)) -> bool {
         v.0 >= self.lo && v.1 <= self.hi && v.1.checked_sub(v.0).is_some_and(|d| d >= self.gap)
     }
-    /// The limits after one press; None = no further that way.
-    pub fn moved(&self, v: (u32, u32), high: bool, up: bool) -> Option<(u32, u32)> {
-        let m = |x: u32| if up { x + self.step } else { x.saturating_sub(self.step) };
-        let n = if high { (v.0, m(v.1)) } else { (m(v.0), v.1) };
+    /// The pair after one press on the limit; None = no further that way.
+    pub fn moved(&self, v: (u32, u32), up: bool) -> Option<(u32, u32)> {
+        let limit = if up { v.1 + self.step } else { v.1.saturating_sub(self.step) };
+        let n = (v.0.min(limit.saturating_sub(self.gap)), limit);
         self.fits(n).then_some(n)
     }
     /// As saved; the standard ones where nothing or nonsense is saved.
@@ -57,49 +52,54 @@ impl Band {
         let n = |i: usize| v[i].as_u64().and_then(|x| u32::try_from(x).ok());
         n(0).zip(n(1)).filter(|v| self.fits(*v)).unwrap_or(self.std)
     }
-    /// The three bands in words, for a legend: ("under 30%", "30 to 70%", "70% or more").
-    pub fn words(&self) -> [String; 3] {
-        let ((a, b), u) = (self.get(), self.unit);
-        [format!("under {a}{u}"), if u == "%" { format!("{a} to {b}%") } else { format!("{a} to {b}{u}") }, format!("{b}{u} or more")]
+    /// The limit in words, for a legend: "70% or more".
+    pub fn from(&self) -> String {
+        format!("{}{} or more", self.get().1, self.unit) // plain: the limit itself
     }
 }
 /// Over this a PC or a core counts as maxed out: the time and the cores counted, no band of its own.
 pub const MAXED: f64 = 85.0;
-/// A number's colour by its two limits; as the number is shown, so give it rounded.
-fn by(v: f64, mid: f64, high: f64) -> C {
-    if v >= high { C::Bad } else if v >= mid { C::Warn } else { C::Cool }
+/// Under this many percent the CPU, the memory, the disk or the graphics card has little to do.
+pub const LOW: f64 = 50.0;
+/// A number's colour: red and orange by its two limits, blue under `low`, and white between (owner 2027-01-01: "that should be
+/// cool, blue color no?"). As the number is shown, so give it rounded.
+fn by(v: f64, low: f64, mid: f64, high: f64) -> C {
+    if v >= high { C::Bad } else if v >= mid { C::Warn } else if v < low { C::Cool } else { C::T1 }
+}
+/// How full something is, where it only counts from the upper of its limits on (the Overview and the gauges).
+pub fn level_ink(p: f64, line: u32) -> C {
+    by(p.round_ties_even(), LOW, line as f64, f64::INFINITY)
 }
 /// The load as a mark (a bar, a dot, a zone).
 pub fn load_role(p: f64) -> C {
-    match load_ink(p) { C::Cool => C::Calm, r => r }
+    match load_ink(p) { C::Cool | C::T1 => C::Calm, r => r }
 }
-/// The load as words.
+/// The load as words, on every page: blue while low, orange from "Busy from" (owner 2027-01-01: one rule everywhere).
 pub fn load_ink(p: f64) -> C {
-    LOAD.of(p)
+    level_ink(p, LOAD.get().1)
 }
+/// The word goes with the colour: "light" while blue, "medium" while plain, "busy" while orange.
 pub fn load_word(p: f64) -> &'static str {
-    match load_ink(p) { C::Bad => "busy", C::Warn => "medium", _ => "light" }
+    match load_ink(p) { C::Cool => "light", C::T1 => "medium", _ => "busy" }
 }
-/// A CPU's or graphics card's temperature.
-pub fn temp_role(t: f64) -> C {
-    TEMP.of(t)
-}
-/// Memory in use, percent.
+/// A CPU's or graphics card's temperature: by the fan app's limits (heat.rs).
+pub use super::heat::{ink as temp_role, Sensor};
+/// Memory in use, percent: orange from "Full from", red from 95.
 pub fn ram_ink(p: f64) -> C {
-    RAM.of(p)
+    if p.round_ties_even() >= 95.0 { C::Bad } else { level_ink(p, RAM.get().1) }
 }
 /// One program's part of the whole PC (cores or memory): small, large from 10%, very large from 30%.
 pub fn part_ink(v: f64, all: f64) -> C {
-    if all > 0.0 { by(v / all * 100.0, 10.0, 30.0) } else { C::T2 }
+    if all > 0.0 { by(v / all * 100.0, 0.0, 10.0, 30.0) } else { C::T2 }
 }
 /// How late a program gets its turn, in ms: not felt, felt from 15, stuck from 100.
 pub fn delay_ink(v: f64) -> C {
-    by(v.round(), 15.0, 100.0)
+    by(v.round(), 0.0, 15.0, 100.0)
 }
-/// Paceline's own cost: inside its budget, close to it from 80%, over it; as shown (CPU with 2 decimals, whole MB).
+/// Paceline's own cost: under half of its budget, inside it, close to it from 80%, over it; as shown (CPU with 2 decimals, whole MB).
 pub fn budget_ink(v: f64, budget: f64) -> C {
     let v = if budget < 10.0 { (v * 100.0).round_ties_even() / 100.0 } else { v.round_ties_even() };
-    if v > budget { C::Bad } else if v >= budget * 0.8 { C::Warn } else { C::Cool }
+    if v > budget { C::Bad } else if v >= budget * 0.8 { C::Warn } else if v < budget / 2.0 { C::Cool } else { C::T1 }
 }
 /// "42%" in the colour of that load.
 pub fn load_pct(p: f64) -> String {
@@ -363,6 +363,8 @@ pub struct Range {
     pub now: [Option<f64>; 3],
     /// CPU and graphics card temperature now, from the fan app; none = not said
     pub temps: [Option<f64>; 2],
+    /// the CPU is what is full now: its number is red
+    pub full: bool,
     /// two graphics cards: what each is called and its load now, the one the temperature belongs to first; empty with one
     pub cards: Vec<(String, Option<f64>)>,
     /// samples older than the range are there: a gap at its start is "Paceline was not running"
@@ -508,7 +510,7 @@ impl Range {
             .filter_map(|(n, v, t, role)| {
                 let v = v?;
                 let role = role.unwrap_or(load_role(v));
-                Some(End { words: format!("{n} {v:.0}%"), pct: Some((format!("{v:.0}%"), if n == "RAM" { ram_ink(v) } else { load_ink(v) })), temp: t.map(|t| (format!("{t:.0} °C"), temp_role(t))), role, y: y(v), top: 0.0 })
+                Some(End { words: format!("{n} {v:.0}%"), pct: Some((format!("{v:.0}%"), if n == "RAM" { ram_ink(v) } else if n == "CPU" && self.full { C::Bad } else { load_ink(v) })), temp: t.map(|t| (format!("{t:.0} °C"), temp_role(if n == "CPU" { Sensor::Cpu } else { Sensor::Gpu }, t))), role, y: y(v), top: 0.0 })
             })
             .collect();
         if e.is_empty() {
@@ -596,15 +598,18 @@ impl Range {
         let x = |t: f64| self.x(r, t);
         let y = |v: f64| pt + (1.0 - (v.clamp(0.0, 100.0) / 100.0) as f32) * (pb - pt);
         let mid = |s: &Step| if self.live { s.t0 } else { (s.t0 + self.step / 2.0).min(self.to) };
-        let (warn, bad) = (LOAD.get().0 as f64, LOAD.get().1 as f64);
-        for (a, b, role) in [(warn, 0.0, C::Calm), (bad, warn, C::Warn), (100.0, bad, C::Bad)] {
+        let busy = LOAD.get().1 as f64;
+        // (where the blue ends)
+        let medium = LOW.min(busy);
+        for (a, b, role) in [(busy, 0.0, C::Calm), (100.0, busy, C::Warn)] {
             c.fill_a(R::new(x0, y(a), x1 - x0, y(b) - y(a)), role, 0.1);
         }
-        for g in [0.0, warn, bad, 100.0] {
+        for g in [0.0, medium, busy, 100.0] {
             let gy = y(g).round();
             c.fill(R::new(x0, gy, x1 - x0, 1.0), C::Line);
-            let w = measure(c.g, &format!("{g:.0}%"), XS, false);
-            c.text(&format!("{g:.0}%"), x0 - GAP - w.0, gy - w.1 / 2.0, XS, load_ink(g), false);
+            let w = measure(c.g, &format!("{g:.0}%"), XS, false); // plain: only measured
+            // (the scale is no reading: only its limit has its colour)
+            c.text(&format!("{g:.0}%"), x0 - GAP - w.0, gy - w.1 / 2.0, XS, if matches!(load_ink(g), C::Cool | C::T1) { C::T2 } else { load_ink(g) }, false);
         }
         for (a, b) in &self.games {
             let (a, b) = (a.max(self.from), b.min(self.to));
@@ -786,40 +791,96 @@ mod tests {
         let hot = Range { now: [Some(1.0), None, None], temps: [Some(84.6), None], ..Default::default() }.ends();
         assert_eq!(hot[0].temp, Some(("85 °C".into(), C::Bad)), "the colour goes by the number shown");
         assert_eq!(Range { now: [Some(1.0), None, None], temps: [Some(74.5), None], ..Default::default() }.ends()[0].temp, Some(("74 °C".into(), C::Warn)), "at an exact half too");
-        assert_eq!([59.4, 60.0, 74.4, 75.0].map(temp_role), [C::Cool, C::Warn, C::Warn, C::Bad]);
         for dark in [false, true] {
-            assert!([C::Cool, C::Warn, C::Bad].iter().all(|r| [C::S1, C::S2].iter().all(|s| contrast(r.rgb(dark), s.rgb(dark)) >= 4.5)), "a coloured number reads as text");
+            assert!([C::Cool, C::Warn, C::Bad].iter().all(|r| [C::Bg, C::S1, C::S2, C::S3].iter().all(|s| contrast(r.rgb(dark), s.rgb(dark)) >= 4.5)), "a coloured number reads as text");
             assert!(CARDS.iter().all(|k| contrast(k.0.rgb(dark), C::S1.rgb(dark)) >= 3.0));
         }
     }
     #[test]
     fn a_number_has_the_colour_of_its_band() {
         use C::*;
-        assert_eq!([0.0, 29.4, 29.6, 69.4, 69.6, 100.0].map(load_ink), [Cool, Cool, Warn, Warn, Bad, Bad], "by the number shown");
-        assert_eq!([0.0, 30.0, 70.0].map(load_role), [Calm, Warn, Bad]);
-        assert_eq!([0.0, 30.0, 70.0].map(load_word), ["light", "medium", "busy"]);
-        assert_eq!([69.0, 70.0, 84.5, 85.0].map(ram_ink), [Cool, Warn, Warn, Bad]);
-        assert_eq!([1.0, 1.6, 4.8].map(|c| part_ink(c, 16.0)), [Cool, Warn, Bad]);
-        assert_eq!([14.0, 15.0, 100.0].map(delay_ink), [Cool, Warn, Bad]);
-        assert_eq!([0.1, 0.45, 0.504, 0.51].map(|v| budget_ink(v, 0.5)), [Cool, Warn, Warn, Bad]);
+        assert_eq!([0.0, 29.6, 49.4, 49.6, 69.4, 69.6, 100.0].map(load_ink), [Cool, Cool, Cool, T1, T1, Warn, Warn], "by the number shown");
+        assert_eq!([0.0, 30.0, 70.0].map(load_role), [Calm, Calm, Warn]);
+        assert_eq!([0.0, 30.0, 70.0].map(load_word), ["light", "light", "busy"]);
+        assert_eq!([49.4, 49.6, 69.4, 69.6].map(load_word), ["light", "medium", "medium", "busy"]);
+        assert_eq!([0.0, 49.4, 49.6, 70.0, 84.5, 85.0, 94.0, 95.0].map(ram_ink), [Cool, Cool, T1, T1, T1, Warn, Warn, Bad]);
+        assert_eq!([0.0, 49.4, 49.6, 69.4, 69.6, 100.0].map(|v| level_ink(v, 70)), [Cool, Cool, T1, T1, Warn, Warn]);
+        assert_eq!([30.0, 45.0].map(|v| level_ink(v, 40)), [Cool, Warn], "a limit under 50 comes first");
+        assert_eq!([1.0, 1.6, 4.8].map(|c| part_ink(c, 16.0)), [T1, Warn, Bad], "a program's part is no reading of the PC");
+        assert_eq!([14.0, 15.0, 100.0].map(delay_ink), [T1, Warn, Bad]);
+        assert_eq!([0.1, 0.25, 0.45, 0.504, 0.51].map(|v| budget_ink(v, 0.5)), [Cool, T1, Warn, Warn, Bad]);
         let t = format!("RAM {} of 32 GB ({}).", ink(Bad, "30 GB"), ink(Warn, "71%"));
         let p: Vec<_> = pieces(&t).into_iter().map(|r| (r.text, r.role)).collect();
         assert_eq!(p, [("RAM ".into(), None), ("30 GB".into(), Some(Bad)), (" of 32 GB (".into(), None), ("71%".into(), Some(Warn)), (").".to_string(), None)]);
         let n = text(t.clone(), SM, T1).name(t.clone()).tip(t);
         assert_eq!((n.words().as_str(), n.name.as_str(), n.tip.as_str()), ("RAM 30 GB of 32 GB (71%).", "RAM 30 GB of 32 GB (71%).", "RAM 30 GB of 32 GB (71%)."));
     }
+    /// Owner 2027-01-01: "did you check everywhere?" A percentage or a temperature is written into a text only through the rule
+    /// (`ink`, a role, `load_pct`), or its line says why it is plain or what draws it. places.md of the release lists them.
+    #[test]
+    fn no_reading_is_drawn_without_the_rule() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app/window");
+        let files = [dir.clone(), dir.join("pages")].into_iter().flat_map(|d| std::fs::read_dir(d).unwrap()).map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "rs"));
+        let (mut seen, mut bad) = (0, Vec::new());
+        for f in files {
+            let t = std::fs::read_to_string(&f).unwrap();
+            let code = t.split("#[cfg(test)]\nmod tests").next().unwrap().split("#[cfg(test)]\r\nmod tests").next().unwrap();
+            for (i, l) in code.lines().enumerate().filter(|(_, l)| (l.contains("}%") || l.contains("} \u{b0}C")) && !l.trim_start().starts_with("//")) {
+                seen += 1;
+                if !["ink(", "_role(", "load_pct(", "// plain: ", "// drawn with "].iter().any(|w| l.contains(w)) {
+                    bad.push(format!("{}:{}: {}", f.file_name().unwrap().to_string_lossy(), i + 1, l.trim()));
+                }
+            }
+        }
+        assert!(seen > 20 && bad.is_empty(), "{seen} seen, without the rule: {bad:#?}");
+    }
     #[test]
     fn a_limit_moves_and_a_wrong_saved_one_is_the_standard_one() {
-        assert_eq!(LOAD.moved((30, 70), true, false), Some((30, 65)));
-        assert_eq!((LOAD.moved((30, 40), true, false), LOAD.moved((30, 40), false, true)), (None, None), "never on or over each other");
-        assert_eq!((LOAD.moved((10, 90), false, false), LOAD.moved((10, 90), true, true)), (None, None), "inside the chart");
-        assert_eq!(TEMP.moved((60, 75), false, true), Some((61, 75)));
+        assert_eq!((LOAD.moved((30, 70), false), LOAD.moved((30, 40), false)), (Some((30, 65)), Some((25, 35))), "the first number gives way");
+        assert_eq!((LOAD.moved((10, 20), false), LOAD.moved((10, 90), true)), (None, None), "inside the chart");
+        assert_eq!(RAM.moved((70, 85), true), Some((70, 90)));
         let j = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
-        assert_eq!(TEMP.read(&j(r#"{"colourLimits":{"temperature":[65,80]}}"#)), (65, 80));
-        for t in ["{}", "null", r#"{"colourLimits":7}"#, r#"{"colourLimits":{"temperature":[80,65]}}"#, r#"{"colourLimits":{"temperature":["a",80]}}"#, r#"{"colourLimits":{"temperature":[4294967295,4294967295]}}"#, r#"{"colourLimits":{"temperature":[4294967295,80]}}"#, r#"{"colourLimits":{"temperature":[60]}}"#] {
-            assert_eq!(TEMP.read(&j(t)), (60, 75), "{t}");
+        assert_eq!(RAM.read(&j(r#"{"colourLimits":{"memory":[65,80]}}"#)), (65, 80));
+        for t in ["{}", "null", r#"{"colourLimits":7}"#, r#"{"colourLimits":{"memory":[80,65]}}"#, r#"{"colourLimits":{"memory":["a",80]}}"#, r#"{"colourLimits":{"memory":[4294967295,4294967295]}}"#, r#"{"colourLimits":{"memory":[4294967295,80]}}"#, r#"{"colourLimits":{"memory":[60]}}"#] {
+            assert_eq!(RAM.read(&j(t)), (70, 85), "{t}");
         }
-        assert_eq!(TEMP.words(), ["under 60 °C", "60 to 75 °C", "75 °C or more"]);
+        assert_eq!(RAM.from(), "85% or more");
+    }
+    /// Every pair 0.4.19 could save by its controls: one control reaches the lowest and highest limit 0.4.19 reached with two.
+    /// A pair written by hand, which it also reads: at least as far.
+    #[test]
+    fn one_control_goes_as_far_as_the_two_of_0_4_19() {
+        for b in [&LOAD, &RAM] {
+            let old = |v: (u32, u32), high: bool, up: bool| {
+                let m = |x: u32| if up { x + b.step } else { x.saturating_sub(b.step) };
+                Some(if high { (v.0, m(v.1)) } else { (m(v.0), v.1) }).filter(|n| b.fits(*n))
+            };
+            let reach = |from: (u32, u32)| {
+                let (mut seen, mut next) = (std::collections::HashSet::from([from]), vec![from]);
+                while let Some(v) = next.pop() {
+                    next.extend([(false, false), (false, true), (true, false), (true, true)].into_iter().filter_map(|(h, u)| old(v, h, u)).filter(|n| seen.insert(*n)));
+                }
+                seen
+            };
+            let saved = reach(b.std);
+            let mut pairs = 0;
+            for start in (0..=100).flat_map(|x| (0..=100).map(move |y| (x, y))).filter(|v| b.fits(*v)) {
+                pairs += 1;
+                let seen = reach(start);
+                for up in [false, true] {
+                    let mut v = start;
+                    while let Some(n) = b.moved(v, up) {
+                        assert!(b.fits(n), "{} {start:?}: {n:?} is no pair of 0.4.19", b.key);
+                        v = n;
+                    }
+                    let far = seen.iter().map(|v| v.1);
+                    let far = if up { far.max() } else { far.min() }.unwrap();
+                    let as_far = if saved.contains(&start) { v.1 == far } else if up { v.1 >= far } else { v.1 <= far };
+                    assert!(as_far, "{} {start:?} up {up}: {v:?}, 0.4.19 reached {far}", b.key);
+                }
+            }
+            assert!(pairs > 2000 && saved.len() > 100, "{pairs} {}", saved.len());
+        }
     }
     #[test]
     fn a_gap_says_why() {

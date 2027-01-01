@@ -485,7 +485,7 @@ impl Index {
         if log == 1 {
             let Ok(c) = serde_json::from_slice::<Clean>(l) else { return false };
             let kind = if c.left_out { "shadow" } else { "live" };
-            let reason: Arc<str> = if c.left_out { "left out on purpose, to measure whether cleaning helps".into() } else { format!("memory {:.0}% in use", c.used_pct).into() };
+            let reason: Arc<str> = if c.left_out { "left out on purpose, to measure whether cleaning helps".into() } else { format!("memory {:.0}% in use", c.used_pct).into() }; // plain: why something was done, a sentence of then
             let did = self.text(if c.left_out { "left the memory as it is" } else { "dropped cached files from memory" });
             let w = What { kind: kind.into(), feature: "memory".into(), exe: "system".into(), reason, did, cat: if c.left_out { 5 } else { 4 }, by_handle: false };
             let what = self.whats.push(w);

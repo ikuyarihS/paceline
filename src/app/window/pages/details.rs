@@ -130,7 +130,7 @@ fn rooms(a: &App) -> Option<Node> {
         list.push(Room { title: cores_words(&[i]), free: false, cpus: c.1.clone() });
     }
     let mean = |v: &[f32], c: &[usize]| c.iter().filter_map(|i| v.get(*i)).sum::<f32>() / c.len().max(1) as f32;
-    let words = list.iter().map(|r| format!("{} {:.0}%", r.title, mean(&now, &r.cpus))).collect::<Vec<_>>().join(", ");
+    let words = list.iter().map(|r| format!("{} {:.0}%", r.title, mean(&now, &r.cpus))).collect::<Vec<_>>().join(", "); // plain: for a screen reader
     let wide = a.inner();
     let small = list.len() - split as usize;
     let per = ((wide + 8.0) / (104.0 + 8.0)) as usize;
@@ -157,9 +157,9 @@ fn rooms(a: &App) -> Option<Node> {
                 R::new(x0 + (k % cols) as f32 * (cw + 8.0), y0 + (k / cols) as f32 * (one + 8.0), cw, one)
             };
             let p = mean(v, &room.cpus);
-            let num = format!("{p:.0}%");
+            let (num, role) = (format!("{p:.0}%"), level_ink(p as f64, LOAD.get().1));
             let s = measure(c.g, &num, SM, true);
-            c.text(&num, b.right() - 2.0 - s.0, b.y, SM, C::T1, true);
+            c.text(&num, b.right() - 2.0 - s.0, b.y, SM, role, true);
             let f = Font { size: SM, role: C::T1, strong: true, wrap: false, al: Al::Left, tab: false };
             c.layout(&c.g.lay(&[Run { text: room.title.clone(), strong: false, role: None }], &f, b.w - 12.0 - s.0), b.x + 2.0, b.y, C::T1);
             let b = R::new(b.x, b.y + top, b.w, b.h - top);
@@ -196,7 +196,7 @@ fn cost(a: &App, st: &Value) -> Node {
     }
     let p = series(&a.d.reply["history"], "self");
     if p.len() > 1 {
-        v.push(Line { points: p, max: 1.0, height: 72.0, role: C::Acc, budget: Some(overview::BUDGET_CPU), empty: String::new(), label: |v| format!("{v:.2}%") }.node("Paceline's own CPU, 1-minute average, against its 0.5 percent budget".into()).top(SP2));
+        v.push(Line { points: p, max: 1.0, height: 72.0, role: C::Acc, budget: Some(overview::BUDGET_CPU), empty: String::new(), label: |v| format!("{v:.2}%") }.node("Paceline's own CPU, 1-minute average, against its 0.5 percent budget".into()).top(SP2)); // drawn with budget_ink (Line)
     }
     if c.is_some() && r.is_some() {
         v.push(if yes(&st["over_budget"]) { said("Over budget:", "Paceline already samples less often to get back under. If this stays for hours, report it.", SM, C::T2) } else { said("Nothing to do:", "Paceline stays inside its budget.", SM, C::T2) }.top(SP3));

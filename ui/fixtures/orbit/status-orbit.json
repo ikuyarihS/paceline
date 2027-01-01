@@ -285,6 +285,18 @@
  "recent": [],
  "disk": 12,
  "states": {
+    "calm": {
+     "disk": 12,
+     "status": {}
+    },
+    "busy": {
+     "disk": 34,
+     "status": {
+      "cpu_total": 82.4,
+      "temp_cpu": 68,
+      "ram": {"ts": 1798349820, "used_mb": 28490, "total_mb": 32372, "standby_mb": 2000, "free_mb": 1882, "pct": 88.0}
+     }
+    },
   "full": {
    "disk": 97,
    "status": {

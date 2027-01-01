@@ -11,8 +11,8 @@ pub fn signal(name: &str, v: &Value) -> Option<(String, String)> {
     let is = |y: &str, n: &str| v.as_bool().map_or("-".into(), |b| if b { y.to_string() } else { n.to_string() });
     let known = |t: String| if v.is_null() { "Not known".into() } else { t };
     let (k, t) = match name {
-        "temps.cpu" => ("CPU temperature", known(num(v).map_or("-".into(), |t| ink(charts::temp_role(t), format!("{t:.0} °C"))))),
-        "temps.gpu" => ("GPU temperature", known(num(v).map_or("-".into(), |t| ink(charts::temp_role(t), format!("{t:.0} °C"))))),
+        "temps.cpu" => ("CPU temperature", known(num(v).map_or("-".into(), |t| ink(charts::temp_role(charts::Sensor::Cpu, t), format!("{t:.0} °C"))))),
+        "temps.gpu" => ("GPU temperature", known(num(v).map_or("-".into(), |t| ink(charts::temp_role(charts::Sensor::Gpu, t), format!("{t:.0} °C"))))),
         "fans.profile" => ("Fan profile", or(v, "Not known").into()),
         "fans.speeds" => ("Fan speeds", v.as_object().filter(|o| !o.is_empty()).map_or("None reported".into(), |o| o.iter().map(|(k, x)| format!("{k} {} rpm", num(x).map_or("-".into(), |r| format!("{r:.0}")))).collect::<Vec<_>>().join(", "))),
         "fans.warnings" => {

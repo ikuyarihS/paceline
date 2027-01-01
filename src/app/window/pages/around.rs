@@ -2,6 +2,7 @@
 //! listed before (overview.rs, busy.rs, care.rs, rules.rs) in its place; Back returns. Pressing a program shows what can be
 //! done with it, and pulling it to another ring sets its rule (rules.rs `plan`). The last 24 hours are behind the tile "Last hour".
 use super::super::blocks::{self, Kind, Level};
+use super::super::charts::Sensor;
 use super::super::choice::{Page, Tile};
 use super::super::history::helps;
 use super::super::ring::{Act, Dial, Outer, Ring};
@@ -187,7 +188,7 @@ fn outer(a: &App) -> Outer {
     let disk = a.d.disk;
     match a.l.ring {
         Ring::Nothing => Outer { ring: Ring::Nothing, ..Default::default() },
-        Ring::Gauges => Outer { ring: Ring::Gauges, dials: vec![Dial::percent("Graphics", num(&st["gpu"]), busy), Dial::heat("Graphics heat", num(&st["temp_gpu"])), Dial::heat("CPU heat", num(&st["temp_cpu"])), Dial::percent("Disk", disk, busy)], ..Default::default() },
+        Ring::Gauges => Outer { ring: Ring::Gauges, dials: vec![Dial::percent("Graphics", num(&st["gpu"]), busy), Dial::heat("Graphics heat", charts::Sensor::Gpu, num(&st["temp_gpu"])), Dial::heat("CPU heat", charts::Sensor::Cpu, num(&st["temp_cpu"])), Dial::percent("Disk", disk, busy)], ..Default::default() },
         Ring::Fullest => {
             let l = [("CPU", load_now(a), busy), ("Memory", num(&st["ram"]["pct"]), full), ("Graphics", num(&st["gpu"]), busy), ("Disk", disk, busy)];
             // the one that is on show stays until another one is clearly fuller: two alike ones do not take turns
@@ -286,6 +287,41 @@ pub fn model(a: &App, r: R) -> Model {
     }
     m
 }
+/// The colour of the state's word (owner 2027-01-01); the word says the state, the colour only repeats it.
+fn word_ink(m: Mood, load: Option<f64>) -> C {
+    match m {
+        Mood::Off | Mood::Down => C::T2,
+        Mood::Full => C::Bad,
+        Mood::Helped => C::Acc,
+        Mood::Calm => match load {
+            None => C::T2,
+            Some(v) if charts::load_word(v) == "busy" => C::Warn,
+            Some(_) => C::T1,
+        },
+    }
+}
+/// The colour of the CPU's number, by the number as shown: blue while it is low, orange from "Busy from", red while the CPU is
+/// what is full.
+fn cpu_ink(st: &Value, m: Mood, load: Option<f64>) -> C {
+    let full = m == Mood::Full && cpu_full(st);
+    match load {
+        None => C::T1,
+        Some(_) if full => C::Bad,
+        Some(v) => load_level(v),
+    }
+}
+/// Is the CPU what is full now? Then its number of this moment is red, on every page.
+pub fn cpu_full(st: &Value) -> bool {
+    full_now(st).is_some_and(|c| list(&c["kinds"]).iter().any(|k| s(k) == "cpu"))
+}
+/// How much the CPU, the graphics card or the disk has to do.
+fn load_level(v: f64) -> C {
+    charts::level_ink(v, charts::LOAD.get().1)
+}
+/// The same for the memory in use.
+fn memory_ink(pct: Option<f64>) -> C {
+    pct.map_or(C::T1, charts::ram_ink)
+}
 /// The state in one or two words, and one line about it.
 pub fn words(a: &App, m: &Model) -> (String, String) {
     let st = status(a);
@@ -315,7 +351,7 @@ pub fn words(a: &App, m: &Model) -> (String, String) {
         }
         Mood::Calm => {
             let load = load_now(a);
-            let busy = load.is_some_and(|v| charts::load_ink(v) == C::Bad);
+            let busy = load.is_some_and(|v| charts::load_word(v) == "busy");
             // (the numbers of the tile Programs, the program in the middle among them)
             let of = crowd(a).of.map(|l| l.len());
             let (slowed, paused) = (of[Kind::Slowed as usize], of[Kind::Paused as usize]);
@@ -465,7 +501,7 @@ impl Parts<'_> {
     }
     /// The state in a word with one line about it, and the card of what happened. The line stands beside a short word.
     fn head(&self, w: f32) -> Vec<Node> {
-        let big = text(self.big.clone(), 30.0, C::T1).strong().head(1).live();
+        let big = text(self.big.clone(), 30.0, word_ink(self.m.mood, load_now(self.a))).strong().head(1).live().tag("tint word");
         let room = measure(&self.a.g, &self.big, 30.0, true).0;
         let mut v = vec![if room < 0.36 * w { row(SP3, vec![big.one().hug(), text(self.small.clone(), MD, C::T2).star().mid()]) } else { col(vec![big, text(self.small.clone(), MD, C::T2)]) }];
         v.extend(event(self.a, &self.m));
@@ -479,11 +515,11 @@ impl Parts<'_> {
     fn rest(&self) -> Option<Node> {
         let st = status(self.a);
         let (gpu, hot) = (num(&st["gpu"]).filter(|_| !self.has("Graphics")), num(&st["temp_gpu"]).filter(|_| !self.has("Graphics heat")));
-        let one = |k: &str, v: String| row(SP2, vec![text(k, XS, C::T2).one().mid(), text(v, MD, C::T1).strong().one().tab().mid()]).star();
+        let one = |k: &str, tag: &'static str, v: String| row(SP2, vec![text(k, XS, C::T2).one().mid(), text(v, MD, C::T1).strong().one().tab().tag(tag).mid()]).star();
         let mut v = Vec::new();
-        let card: Vec<String> = gpu.map(|x| format!("{x:.0}%")).into_iter().chain(hot.map(degrees)).collect();
-        v.extend((!card.is_empty()).then(|| one("Graphics", card.join(", "))));
-        v.extend(self.a.d.disk.filter(|_| !self.has("Disk")).map(|x| one("Disk", format!("{x:.0}%"))));
+        let card: Vec<String> = gpu.map(|x| ink(load_level(x), format!("{x:.0}%"))).into_iter().chain(hot.map(|t| degrees(Sensor::Gpu, t))).collect();
+        v.extend((!card.is_empty()).then(|| one("Graphics", if gpu.is_some() { "tint graphics" } else { "tint graphics heat" }, card.join(", "))));
+        v.extend(self.a.d.disk.filter(|_| !self.has("Disk")).map(|x| one("Disk", "tint disk", ink(load_level(x), format!("{x:.0}%")))));
         (!v.is_empty()).then(|| row(SP3, v).bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, SP2))
     }
     /// The column beside the orbit (or under it). `pic`: the height of the charts; `sea`: with the programs, so high.
@@ -498,11 +534,12 @@ impl Parts<'_> {
     /// The column beside the programs when they have the place of the orbit: what the orbit told is in tiles.
     fn sea_column(&self, w: f32, pic: f32) -> Node {
         let (a, m, st) = (self.a, &self.m, status(self.a));
-        let (busy, late) = (charts::LOAD.get().1 as f64, m.late);
-        let pct = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0}%"));
+        let late = m.late;
+        let pct = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0}%")); // drawn with load_level
         let part = |v: Option<f64>| v.map(|v| (v / 100.0) as f32);
-        let hot = |v: Option<f64>| if v.is_some_and(|v| v.round() >= busy) { C::Warn } else { C::Cool };
-        let one = |id: &str, big: String, right: String, under: &str, much: Option<f32>, role: C| {
+        // (the bar has a colour when its number is high)
+        let one = |id: &str, big: String, ink: C, tags: [&'static str; 2], right: String, under: &str, much: Option<f32>| {
+            let role = if matches!(ink, C::Warn | C::Bad) { ink } else { C::Calm };
             let bar = draw(4.0, move |c, r, _| {
                 c.round(r, 2.0, C::S3);
                 if let Some(v) = much {
@@ -510,17 +547,18 @@ impl Parts<'_> {
                 }
             }).from((much.map(|v| (v * 200.0) as i32), role));
             let name = format!("{under}: {big}{}. Show what uses the PC", if right.is_empty() { String::new() } else { format!(", {}", plain(right.clone())) });
-            col(vec![row(SP2, vec![text(big, LG, C::T1).strong().one().tab().star(), text(right, SM, C::T2).one().hug().mid()]), text(under, XS, C::T2).one(), bar.top(SP1)]).bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, 10.0).id(id).name(name).click(|a| open(a, LOAD))
+            col(vec![row(SP2, vec![text(big, LG, ink).strong().one().tab().tag(tags[0]).star(), text(right, SM, C::T2).one().tag(tags[1]).hug().mid()]), text(under, XS, C::T2).one(), bar.top(SP1)]).bg(C::S1).rad(8.0).pad(SP3, SP2, SP3, 10.0).id(id).name(name).click(|a| open(a, LOAD))
         };
-        let heat = |k: &str| num(&st[k]).map_or(String::new(), degrees);
+        let level = |v: Option<f64>| v.map_or(C::T1, load_level);
+        let heat = |k: &str, of: Sensor| num(&st[k]).map_or(String::new(), |t| degrees(of, t));
         let (cpu, gpu) = (load_now(a), num(&st["gpu"]));
         let mut v = self.head(w);
         // (four of them: in one row or two by two)
         v.push(tiles(if w < 640.0 { (w - SP2) / 2.0 - 1.0 } else { 140.0 }, SP2, vec![
-            one("now-cpu", pct(cpu), heat("temp_cpu"), "CPU", part(cpu), hot(cpu)),
-            one("now-graphics", pct(gpu), heat("temp_gpu"), "Graphics", part(gpu), hot(gpu)),
-            one("now-disk", pct(a.d.disk), String::new(), "Disk", part(a.d.disk), hot(a.d.disk)),
-            one("now-answer", m.big.clone(), m.under.clone(), &m.who, late.map(|v| (v / 50.0) as f32), if late.is_some_and(|v| v >= 15.0) { C::Warn } else { C::Cool }),
+            one("now-cpu", pct(cpu), cpu_ink(st, m.mood, cpu), ["tint cpu", "tint cpu heat"], heat("temp_cpu", Sensor::Cpu), "CPU", part(cpu)),
+            one("now-graphics", pct(gpu), level(gpu), ["tint graphics", "tint graphics heat"], heat("temp_gpu", Sensor::Gpu), "Graphics", part(gpu)),
+            one("now-disk", pct(a.d.disk), level(a.d.disk), ["tint disk", ""], String::new(), "Disk", part(a.d.disk)),
+            one("now-answer", m.big.clone(), late.map_or(C::T1, charts::delay_ink), ["tint answer", ""], m.under.clone(), &m.who, late.map(|v| (v / 50.0) as f32)),
         ]));
         v.push(self.memory(20.0, false));
         v.push(self.cpu(pic));
@@ -544,19 +582,21 @@ impl Parts<'_> {
         let load = load_now(a);
         let sea = a.l.layout == Page::Sea;
         let alone = sea || self.has("CPU");
-        let heat = num(&st["temp_cpu"]).filter(|_| !sea && !self.has("CPU heat")).map_or(String::new(), degrees);
+        let heat = num(&st["temp_cpu"]).filter(|_| !sea && !self.has("CPU heat")).map_or(String::new(), |t| degrees(Sensor::Cpu, t));
         let none = if a.d.on && !a.d.tried { "no reading yet" } else { "no reading now" };
         let top = if sea {
             text("CPU, last hour", XS, C::T2).one()
         } else {
             let (big, under) = match load {
                 Some(_) if alone => ("CPU".into(), "last hour"),
-                Some(v) => (format!("{v:.0}%"), "CPU, last hour"),
+                Some(v) => (format!("{v:.0}%"), "CPU, last hour"), // drawn with cpu_ink
                 None => ("-".into(), "CPU, last hour"),
             };
-            facts(big, if load.is_none() { none.into() } else { heat }, under)
+            // (where the word "CPU" stands in its place, the number is elsewhere)
+            let ink = if alone { C::T1 } else { cpu_ink(st, self.m.mood, load) };
+            facts(if alone { "tint cpu name" } else { "tint cpu" }, big, ink, if load.is_none() { none.into() } else { heat }, under)
         };
-        press(col(vec![top, last_hour(a, h).top(SP1)]), LOAD, format!("Last hour, {}", load.map_or(none.into(), |v| format!("CPU {v:.0}%"))))
+        press(col(vec![top, last_hour(a, h).top(SP1)]), LOAD, format!("Last hour, {}", load.map_or(none.into(), |v| format!("CPU {v:.0}%")))) // plain: for a screen reader
     }
     /// The memory in use. `names`: with the programs that hold most of it.
     fn memory(&self, h: f32, names: bool) -> Node {
@@ -565,11 +605,12 @@ impl Parts<'_> {
         let none = if a.d.on && !a.d.tried { "no reading yet" } else { "no reading now" };
         let of = used.zip(total).map(|(u, t)| format!("{:.0} of {:.0} GB", u / 1024.0, t / 1024.0));
         let pct = num(&ram["pct"]).or(used.zip(total).map(|(u, t)| 100.0 * u / t.max(1.0)));
+        let ink = memory_ink(pct);
         let top = match (pct, used.zip(total)) {
             // (its percent is on the ring)
-            (Some(_), Some((u, t))) if self.has("Memory") => facts(format!("{:.0} GB", u / 1024.0), format!("of {:.0} GB", t / 1024.0), "Memory in use"),
-            (Some(v), _) => facts(format!("{v:.0}%"), of.unwrap_or_default(), "Memory"),
-            (None, _) => facts("-".into(), none.into(), "Memory"),
+            (Some(_), Some((u, t))) if self.has("Memory") => facts("tint memory size", format!("{:.0} GB", u / 1024.0), ink, format!("of {:.0} GB", t / 1024.0), "Memory in use"),
+            (Some(v), _) => facts("tint memory", format!("{v:.0}%"), ink, of.unwrap_or_default(), "Memory"), // drawn with memory_ink
+            (None, _) => facts("tint memory", "-".into(), ink, none.into(), "Memory"),
         };
         // (a name needs a line: as many as the height has)
         let lines = if names { ((h - 26.0) / 20.0).floor().clamp(0.0, 16.0) as usize } else { 0 };
@@ -582,13 +623,12 @@ impl Parts<'_> {
         press(col(v), MEMORY, format!("Memory, {}", used.zip(total).map_or(none.into(), |(u, t)| format!("{:.1} of {:.0} GB", u / 1024.0, t / 1024.0))))
     }
 }
-fn degrees(t: f64) -> String {
-    let role = charts::temp_role(t);
-    if role == C::Cool { format!("{t:.0} °C") } else { ink(role, format!("{t:.0} °C")) }
+fn degrees(of: Sensor, t: f64) -> String {
+    ink(charts::temp_role(of, t), format!("{t:.0} °C"))
 }
-/// A number, what stands at its right, and what it is.
-fn facts(big: String, right: String, under: &str) -> Node {
-    col(vec![row(SP2, vec![text(big, LG, C::T1).strong().one().tab().star(), text(right, XS, C::T2).one().hug().mid()]), text(under, XS, C::T2).one()])
+/// A number, what stands at its right, and what it is. `tag`: the value, for the memory of its colour.
+fn facts(tag: &'static str, big: String, ink: C, right: String, under: &str) -> Node {
+    col(vec![row(SP2, vec![text(big, LG, ink).strong().one().tab().tag(tag).star(), text(right, XS, C::T2).one().tag(if tag.starts_with("tint cpu") { "tint cpu heat" } else { "" }).hug().mid()]), text(under, XS, C::T2).one()])
 }
 /// A tile that opens a page.
 fn press(n: Node, i: usize, name: String) -> Node {
@@ -596,7 +636,7 @@ fn press(n: Node, i: usize, name: String) -> Node {
 }
 fn share(v: f32) -> String {
     let p = v as f64 * 100.0;
-    if p >= 0.95 { format!("{p:.0}%") } else if p > 0.0 { "under 1%".into() } else { "0%".into() }
+    if p >= 0.95 { format!("{p:.0}%") } else if p > 0.0 { "under 1%".into() } else { "0%".into() } // plain: a program's part, no reading of the PC
 }
 /// A control of the orbit: where it is follows the picture (mod.rs `place`).
 fn spot(id: &str, name: String, act: impl Fn(&mut App) + 'static) -> Node {
@@ -1882,12 +1922,12 @@ mod tests {
         };
         let g = of(&mut a, Ring::Gauges);
         assert_eq!(g.dials.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Graphics", "Graphics heat", "CPU heat", "Disk"]);
-        assert!(g.acts.is_empty() && g.dials[3].role == C::Warn && g.dials[3].said == "97%" && g.dials[2].role == C::Warn && g.dials[1].role == C::Cool);
+        assert!(g.acts.is_empty() && g.dials[3].role == C::Warn && g.dials[3].said == "97%" && g.dials[2].role == C::Cool && g.dials[1].role == C::Cool);
         // one heat has one colour, on the ring and in the numbers
-        for (t, role) in [(59.5, C::Warn), (61.0, C::Warn), (74.5, C::Warn), (79.0, C::Bad), (48.0, C::Cool)] {
+        for (t, role) in [(59.5, C::Cool), (61.0, C::Cool), (74.5, C::Warn), (79.0, C::Bad), (48.0, C::Cool)] {
             a.d.reply["status"]["temp_cpu"] = t.into();
             a.build();
-            assert_eq!((outer(&a).dials[2].role, charts::temp_role(t)), (role, role), "{t}");
+            assert_eq!((outer(&a).dials[2].role, charts::temp_role(Sensor::Cpu, t)), (role, role), "{t}");
             assert!(outer(&a).dials[2].said == format!("{t:.0} °C") && !read(&a).contains(" °C"), "{t}: the gauge says it, the column not again");
         }
         of(&mut a, Ring::Nothing);
@@ -2161,6 +2201,157 @@ mod tests {
             open_rows(&mut a, vec![row("editor.exe"), row("chat.exe"), row("ended.exe")]);
             let o = read(&a);
             assert!(o.contains("3 programs run slowed") && !o.contains("Slowed 4") && !o.contains("2 more") && !o.contains("2 programs") && !o.contains("4 programs"), "{o}");
+        }
+    }
+    /// The colours of a page's tinted texts: the state's word, then the numbers.
+    fn tints(a: &mut App) -> Vec<(String, C)> {
+        a.build();
+        let mut v = Vec::new();
+        a.root.walk(&mut |n| {
+            if let (true, K::Text { font, .. }) = (n.tag.starts_with(super::super::super::TINT), &n.k) {
+                v.push((n.words(), font.role));
+            }
+            true
+        });
+        v
+    }
+    /// Owner 2027-01-01: the word and the numbers say how high they are, in every layout, by the number as shown.
+    #[test]
+    fn the_state_word_and_the_numbers_are_colour_coded() {
+        for layout in [Page::Tidy, Page::Wide, Page::Sea] {
+            for w in [368.0, 1040.0] {
+                let mut a = app();
+                a.l.layout = layout;
+                a.w = w;
+                let mut set = |cpu: f64, ram: f64, full: &[&str]| {
+                    a.d.reply["status"]["cpu_total"] = cpu.into();
+                    a.d.reply["status"]["ram"] = json!({"pct": ram, "used_mb": ram * 320.0, "total_mb": 32000});
+                    a.d.reply["status"]["choke"] = json!({"now": if full.is_empty() { Value::Null } else { json!({"ts": 5, "words": "full", "kinds": full, "calmed": []}) }});
+                    let v = tints(&mut a);
+                    let ink = |p: &dyn Fn(&str) -> bool| v.iter().find(|x| p(&x.0)).unwrap_or_else(|| panic!("{layout:?} {w} {v:?}")).1;
+                    (v[0].0.clone(), v[0].1, ink(&|t| t == format!("{:.0}%", cpu)), ink(&|t| t == format!("{:.0}%", ram)))
+                };
+                let (t1, cool, warn, bad) = (C::T1, C::Cool, C::Warn, C::Bad);
+                assert_eq!(set(24.0, 61.0, &[]), ("Calm".into(), t1, cool, t1), "{layout:?} {w}");
+                assert_eq!(set(49.4, 49.3, &[]), ("Calm".into(), t1, cool, cool), "{layout:?} {w}");
+                assert_eq!(set(49.6, 50.6, &[]), ("Calm".into(), t1, t1, t1), "{layout:?} {w}: shown as 50%");
+                assert_eq!(set(69.4, 84.4, &[]), ("Calm".into(), t1, t1, t1), "{layout:?} {w}");
+                // (shown as 70% and 85%: from the line)
+                assert_eq!(set(69.5001, 84.5001, &[]), ("Busy".into(), warn, warn, warn), "{layout:?} {w}");
+                assert_eq!(set(40.0, 94.6, &[]), ("Calm".into(), t1, cool, bad), "{layout:?} {w}");
+                assert_eq!(set(90.0, 70.0, &["cpu"]), ("Full".into(), bad, bad, t1), "{layout:?} {w}");
+                // (full of memory: a CPU that is not busy is not red)
+                assert_eq!(set(20.0, 90.0, &["memory"]), ("Full".into(), bad, cool, warn), "{layout:?} {w}");
+            }
+        }
+        assert_eq!((word_ink(Mood::Helped, Some(90.0)), word_ink(Mood::Off, None), word_ink(Mood::Down, Some(90.0)), word_ink(Mood::Calm, None)), (C::Acc, C::T2, C::T2, C::T2));
+    }
+    /// Every page, every layout and every sheet of the Overview with low, middle and high readings: each temperature and each
+    /// percentage that is seen has its colour, and no name, label or sentence has the blue.
+    #[test]
+    fn every_reading_on_every_page_has_its_colour() {
+        // (the limits themselves, and the engine's own sentence about when it was full)
+        let limit = |t: &str| ["or more", "or less", "under ", "over ", " to ", " budget", " is full ("].iter().any(|w| t.contains(w));
+        let mut bad = Vec::new();
+        let mut seen = [0; 2];
+        for (name, v, role) in [("temps.cpu", 41.0, C::Cool), ("temps.gpu", 70.0, C::T1), ("temps.gpu", 82.0, C::Bad), ("load", 12.0, C::Cool), ("load", 75.0, C::Warn)] {
+            let t = super::super::plugins::signal(name, &json!(v)).unwrap().1;
+            assert_eq!(super::super::super::ui::pieces(&t)[0].role, Some(role), "{name} {v}");
+        }
+        for (cpu, ram, gpu, hot) in [(12.0, 21.0, 5.0, 41.0), (56.0, 57.0, 58.0, 55.0), (91.0, 92.0, 93.0, 82.0)] {
+            let mut a = app();
+            let st = &mut a.d.reply["status"];
+            for (k, v) in [("cpu_total", cpu), ("gpu", gpu), ("temp_cpu", hot), ("temp_gpu", hot + 1.0)] {
+                st[k] = v.into();
+            }
+            st["ram"] = json!({"pct": ram, "used_mb": ram * 320.0, "total_mb": 32000});
+            a.d.disk = Some(gpu);
+            a.d.bus = Some(json!({"plugins": {"fans": {"age_s": 1, "signals": {"temps.cpu": hot, "load": cpu}}}}));
+            let mut p = (*a.d.procs).clone();
+            (p.total_pct, p.core_pct) = (cpu, vec![cpu; 16]);
+            a.d.procs = std::sync::Arc::new(p);
+            let mut views: Vec<(usize, Option<usize>, Page)> = [Page::Tidy, Page::Wide, Page::Sea].map(|l| (0, None, l)).into();
+            views.extend((0..SHEETS.len()).map(|i| (0, Some(i), Page::Tidy)));
+            views.extend((1..super::super::super::PAGES.len()).map(|i| (i, None, Page::Tidy)));
+            for (page, sheet, layout) in views {
+                (a.page, a.l.sheet, a.l.layout) = (page, sheet, layout);
+                a.build();
+                a.root.walk(&mut |n| {
+                    let K::Text { runs, font, .. } = &n.k else { return true };
+                    for r in runs {
+                        let role = r.role.unwrap_or(font.role);
+                        let number = |t: &str| t.trim().parse::<f64>().ok();
+                        let what = format!("{page} {sheet:?} {layout:?}: {:?} in {:?}", r.text, n.words());
+                        if let Some(v) = r.text.strip_suffix(" \u{b0}C").and_then(number) {
+                            seen[0] += 1;
+                            if ![Sensor::Cpu, Sensor::Gpu].iter().any(|s| role == charts::temp_role(*s, v)) {
+                                bad.push(format!("{what} is {role:?}"));
+                            }
+                        } else if let Some(v) = r.text.strip_suffix('%').filter(|_| !n.words().contains(&format!("{} of the time", r.text))).and_then(number) {
+                            seen[1] += 1;
+                            let low = [charts::load_ink(v), charts::level_ink(v, 70), charts::ram_ink(v), charts::level_ink(v, 85), if v >= 90.0 { C::Bad } else { charts::ram_ink(v) }];
+                            if !low.contains(&role) {
+                                bad.push(format!("{what} is {role:?}"));
+                            }
+                        } else if role == C::Cool && !r.text.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                            bad.push(format!("{what} is blue and no number"));
+                        } else if r.role.is_none() && !limit(&r.text) && (r.text.contains("% ") || r.text.contains("%)") || r.text.contains(" \u{b0}C")) {
+                            bad.push(format!("{what} has a number in it"));
+                        }
+                    }
+                    true
+                });
+            }
+        }
+        bad.sort();
+        bad.dedup();
+        assert!(seen[0] >= 6 && seen[1] > 40 && bad.is_empty(), "{seen:?} {} {bad:#?}", bad.len());
+    }
+    /// Owner 2027-01-01: one rule for the same reading on every page (the busy page had orange from 30%).
+    #[test]
+    fn the_busy_page_and_the_overview_colour_a_percent_alike() {
+        for (v, role, m, of) in [(30.0, C::Cool, 75.0, C::T1), (45.0, C::Cool, 86.0, C::Warn), (49.0, C::Cool, 47.0, C::Cool), (60.0, C::T1, 72.0, C::T1), (75.0, C::Warn, 96.0, C::Bad)] {
+            let mut a = app();
+            let st = &mut a.d.reply["status"];
+            st["cpu_total"] = v.into();
+            st["ram"] = json!({"pct": m, "used_mb": m * 320.0, "total_mb": 32000});
+            let mut p = (*a.d.procs).clone();
+            (p.total_pct, p.core_pct, p.cores) = (v, vec![v; 16], 16);
+            a.d.procs = std::sync::Arc::new(p);
+            for page in [None, Some(LOAD)] {
+                a.l.sheet = page;
+                a.build();
+                for (v, role) in [(v, role), (m, of)] {
+                    let (mut seen, want) = (Vec::new(), format!("{v:.0}%"));
+                    a.root.walk(&mut |n| {
+                        if let K::Text { runs, font, .. } = &n.k {
+                            seen.extend(runs.iter().filter(|r| r.text == want).map(|r| r.role.unwrap_or(font.role)));
+                        }
+                        true
+                    });
+                    assert!(!seen.is_empty() && seen.iter().all(|r| *r == role), "sheet {page:?}, {v}%: {seen:?}");
+                }
+            }
+        }
+    }
+    /// Each of these colours is read on the page and on a tile, also pointed at and pressed.
+    #[test]
+    fn the_colours_can_be_read_on_both_themes() {
+        let light = |c: u32| {
+            let l = |s: u32| {
+                let v = (c >> s & 255) as f64 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * l(16) + 0.7152 * l(8) + 0.0722 * l(0)
+        };
+        for dark in [false, true] {
+            for ink in [C::T1, C::T2, C::Cool, C::Warn, C::Bad, C::Acc] {
+                for bg in [C::Bg, C::S1, C::S2, C::S3] {
+                    let (x, y) = (light(ink.rgb(dark)), light(bg.rgb(dark)));
+                    let ratio = (x.max(y) + 0.05) / (x.min(y) + 0.05);
+                    assert!(ratio >= 4.5, "{ink:?} on {bg:?}, dark {dark}: {ratio:.2}");
+                }
+            }
         }
     }
     /// Nothing is made up without readings.

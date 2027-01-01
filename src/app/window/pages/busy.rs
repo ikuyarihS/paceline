@@ -87,6 +87,7 @@ pub fn page(a: &App) -> Node {
         did: d.ov.clone(),
         now: [num(&st["cpu_total"]), num(&st["ram"]["pct"]), num(&st["gpu"])],
         temps: [num(&st["temp_cpu"]), num(&st["temp_gpu"])],
+        full: super::around::cpu_full(st),
         cards: list(&st["gpus"]).iter().take(2).map(|g| (g["label"].as_str().unwrap_or("GPU").to_string(), num(&g["pct"]))).collect(),
         older: i != 0 && l.older,
         empty: if i != 0 { "No samples stored for this range yet. Paceline stores one about every 2 seconds while it runs." } else if d.up { "Collecting: the chart fills in as Paceline takes samples, one every 1 to 2 seconds." } else { "No live samples: Paceline's engine is not running. Pick 1h, 24h or 7d to see what it stored." }.into(),
@@ -102,7 +103,7 @@ pub fn page(a: &App) -> Node {
     } else {
         let avg = c.steps.iter().map(|s| s.avg * s.n as f64).sum::<f64>() / n;
         let sat = c.steps.iter().map(|s| s.sat * s.n as f64).sum::<f64>() / n * 100.0;
-        (format!("Average {} ({}),", load_pct(avg), load_word(avg)), format!("maxed out (over 85%) {} of the time. {tail}{}", ink(if sat >= 10.0 { C::Bad } else if sat.round() >= 1.0 { C::Warn } else { C::Cool }, format!("{sat:.0}%")), c.gap_words()))
+        (format!("Average {} ({}),", load_pct(avg), load_word(avg)), format!("maxed out (over 85%) {} of the time. {tail}{}", ink(if sat >= 10.0 { C::Bad } else if sat.round() >= 1.0 { C::Warn } else { C::T1 }, format!("{sat:.0}%")), c.gap_words()))
     };
     let now_words = c.ends().iter().map(End::all).collect::<Vec<_>>().join(", ");
     let name = format!("Whole PC CPU load, RAM in use and GPU load over {}. {bold} {rest} Now: {now_words}.", SUBS[i].0);
@@ -110,12 +111,12 @@ pub fn page(a: &App) -> Node {
         a.l.range = k;
         data::set_range(k);
     }).on(k == i).name(format!("Show {}", SUBS[k].0))).collect();
-    let [l, m, h] = LOAD.words();
-    let (l, m, h) = (format!("Light ({l})"), format!("Medium ({m})"), format!("Busy ({h})"));
-    let mut marks = vec![(C::Calm, l.as_str(), "box"), (C::Warn, m.as_str(), "box"), (C::Bad, h.as_str(), "box"), (C::Pc, "Low to high range", "box"), (C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change", "up"), (C::T3, "Paceline undo", "down")];
+    let busy = LOAD.get().1;
+    let (l, h) = (format!("Light or medium (under {busy}%)"), format!("Busy ({})", LOAD.from())); // plain: the limits themselves
+    let mut marks = vec![(C::Calm, l.as_str(), "box"), (C::Warn, h.as_str(), "box"), (C::Pc, "Low to high range", "box"), (C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change", "up"), (C::T3, "Paceline undo", "down")];
     let names: Vec<String> = list(&st["gpus"]).iter().take(2).map(|g| g["name"].as_str().unwrap_or("GPU").to_string()).collect();
     if let [a, b] = &names[..] {
-        marks.splice(5..6, [(CARDS[0].0, a.as_str(), "dots"), (CARDS[1].0, b.as_str(), "far dots")]);
+        marks.splice(4..5, [(CARDS[0].0, a.as_str(), "dots"), (CARDS[1].0, b.as_str(), "far dots")]);
     }
     let mut marks: Vec<Node> = marks.into_iter().map(|(r, w, s)| overview::swatch(r, w, s).hug_text()).collect();
     marks.push(link("acted-from-load", "See everything Paceline did", move |a| super::super::acted::open(a, [0, 0, 2, 3][i], None, None, None)).m(-SP2, -6.0, 0.0, -6.0));
@@ -153,6 +154,12 @@ fn live_games(h: &Value) -> Vec<(f64, f64)> {
     v.retain(|x| x.1 > x.0);
     v
 }
+/// The CPU's load of this moment: its colour (red while the CPU is what is full, as on the Overview) and its percent.
+fn now_load(a: &App) -> (C, String) {
+    let p = a.d.procs.total_pct;
+    let role = if super::around::cpu_full(status(a)) { C::Bad } else { load_ink(p) };
+    (role, ink(role, format!("{p:.0}%")))
+}
 /// What to make of it, in one line.
 fn reading(a: &App) -> String {
     let p = &a.d.procs;
@@ -160,9 +167,11 @@ fn reading(a: &App) -> String {
         return "Looking at what runs on your PC...".into();
     }
     let total = p.total_pct * p.cores as f64 / 100.0;
-    let state = if p.total_pct > MAXED { "PC maxed out" } else if load_ink(p.total_pct) == C::Bad { "PC busy" } else if load_ink(p.total_pct) == C::Warn { "PC at a medium load" } else if p.total_pct >= 10.0 { "PC lightly used" } else { "PC mostly idle" };
+    let word = load_word(p.total_pct);
+    let state = if p.total_pct > MAXED { "PC maxed out" } else if word == "busy" { "PC busy" } else if word == "medium" { "PC at a medium load" } else if p.total_pct >= 10.0 { "PC lightly used" } else { "PC mostly idle" };
     let mine = |c: f64| ink(part_ink(c, p.cores as f64), cores(c));
-    let mut t = format!("{state} ({}, {} of {} cores). ", load_pct(p.total_pct), ink(load_ink(p.total_pct), cores(total)), p.cores);
+    let (role, pct) = now_load(a);
+    let mut t = format!("{state} ({pct}, {} of {} cores). ", ink(role, cores(total)), p.cores);
     let Some(top) = p.groups.first().filter(|_| total >= 0.05) else { return t + "Nothing stands out." };
     if p.other_cores >= top.cores && p.other_cores >= 0.5 {
         t += &format!("{} short-lived processes that start and end within seconds, such as builds and compilers ({} cores); of the rest, {} uses the most ({} cores).", if p.other_cores >= total / 2.0 { "Most of it is" } else { "The largest share is" }, mine(p.other_cores), nice(top), mine(top.cores));
@@ -207,7 +216,7 @@ fn programs(a: &App) -> Node {
     }
     let (n, games) = (p.cores, game_names(a));
     let total = p.total_pct * n as f64 / 100.0;
-    v.push(text(format!("Over the last {:.0} s: {} of {n} cores in use ({}). Programs are grouped by name with how many copies run. Click one to see what Paceline did to it.", p.secs.max(1.0), ink(load_ink(p.total_pct), cores(total)), load_pct(p.total_pct)), SM, C::T2).m(0.0, SP1, 0.0, SP3));
+    v.push(text(format!("Over the last {:.0} s: {} of {n} cores in use ({}). Programs are grouped by name with how many copies run. Click one to see what Paceline did to it.", p.secs.max(1.0), ink(now_load(a).0, cores(total)), now_load(a).1), SM, C::T2).m(0.0, SP1, 0.0, SP3));
     let kinds: Vec<(C, &str, f64)> = CATS.iter().map(|c| (c.1, c.2, if c.0 == "other" { p.other_cores } else { p.groups.iter().filter(|g| kind_of(g, &games) == c.0).map(|g| g.cores).sum() })).collect();
     v.push(share_bar(kinds.iter().map(|k| (k.0, k.2)).collect(), n as f64, 14.0).name("CPU in use by kind of process, out of all cores").bot(SP2));
     let mut keys: Vec<Node> = kinds.iter().filter(|k| k.2 >= 0.05).map(|k| overview::swatch(k.0, &format!("{}: {} cores", k.1, cores(k.2)), "box").hug_text()).collect();
@@ -362,11 +371,11 @@ fn side(a: &App) -> Node {
     let p = &a.d.procs;
     let mut v = vec![text("Cores", MD, C::T1).strong().head(2)];
     if p.cores > 0 {
-        let (b, m) = (p.core_pct.iter().filter(|c| load_ink(**c) == C::Bad).count(), p.core_pct.iter().filter(|c| **c > MAXED).count());
-        let w = format!("{} of {} cores busy ({}), {} maxed out (over 85%).", ink(if b > 0 { C::Warn } else { C::Cool }, b), p.core_pct.len(), LOAD.words()[2], ink(if m > 0 { C::Bad } else { C::Cool }, m));
+        let (b, m) = (p.core_pct.iter().filter(|c| load_word(**c) == "busy").count(), p.core_pct.iter().filter(|c| **c > MAXED).count());
+        let w = format!("{} of {} cores busy ({}), {} maxed out (over 85%).", ink(if b > 0 { C::Warn } else { C::T1 }, b), p.core_pct.len(), LOAD.from(), ink(if m > 0 { C::Bad } else { C::T1 }, m));
         v.push(text(w.clone(), SM, C::T1).m(0.0, SP1, 0.0, SP3));
         v.push(core_bars(p.core_pct.clone(), format!("Load of each core. {w}")));
-        v.push(wrap(SP4, SP1, [(C::Calm, "Light"), (C::Warn, "Medium"), (C::Bad, "Busy")].into_iter().map(|(r, w)| overview::swatch(r, w, "box").hug_text()).collect()).top(SP2));
+        v.push(wrap(SP4, SP1, [(C::Calm, "Light or medium"), (C::Warn, "Busy")].into_iter().map(|(r, w)| overview::swatch(r, w, "box").hug_text()).collect()).top(SP2));
     }
     v.push(text("What uses the memory now", MD, C::T1).strong().head(2).top(SP5));
     v.extend(memory(a));
@@ -440,7 +449,7 @@ fn days(a: &App) -> Node {
             if !narrow {
                 c.push(text(if d.hour_avg < 0.0 { "-".into() } else { format!("{:02}:00 ({})", d.hour, load_pct(d.hour_avg)) }, SM, C::T1).one());
             }
-            c.push(text(mins(d.maxed_min), SM, if d.maxed_min >= 60.0 { C::Bad } else if d.maxed_min >= 1.0 { C::Warn } else { C::Cool }).one());
+            c.push(text(mins(d.maxed_min), SM, if d.maxed_min >= 60.0 { C::Bad } else if d.maxed_min >= 1.0 { C::Warn } else { C::T1 }).one());
             if !narrow {
                 let g: Vec<_> = a.d.ov.sessions.iter().filter(|x| x.a >= t0 && x.a < t1).collect();
                 c.push(text(if g.is_empty() { "none".into() } else { format!("{} ({})", g.len(), mins(g.iter().map(|x| x.b - x.a).sum::<f64>() / 60.0)) }, SM, C::T1).one());

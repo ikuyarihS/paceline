@@ -13,8 +13,8 @@ pub enum Tile {
 impl Tile {
     /// Each choice: its name in app.json, what it is called, and what it shows.
     pub const ALL: [(Tile, &'static str, &'static str, &'static str); 3] = [
-        (Tile::Quiet, "water", "Quiet water", "Bubbles as big as their CPU use, first above the water, paused at the bottom."),
-        (Tile::Floor, "floor", "Sea floor", "First rides the waves, normal floats, lowered hangs on an anchor, paused is a stone in the sand."),
+        (Tile::Quiet, "water", "Quiet water", "Bubbles as big as their CPU use, first in the surface, the others deeper, paused at the bottom."),
+        (Tile::Floor, "floor", "Sea floor", "First rides the waves, normal floats, lowered swims in the dark below, paused is a stone in the sand."),
         (Tile::Blocks, "blocks", "Blocks", "One field, shared by CPU use. The biggest program is at the top left."),
     ];
     pub const KEY: &'static str = "programsLook";

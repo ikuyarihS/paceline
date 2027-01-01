@@ -737,7 +737,7 @@ impl Blocks {
 }
 fn use_words(load: f32) -> String {
     let p = load * 100.0;
-    if p >= 0.95 { format!("{p:.0}% of the CPU over the last minute") } else if p >= 0.05 { "under 1% of the CPU over the last minute".into() } else { "no CPU use over the last minute".into() }
+    if p >= 0.95 { format!("{p:.0}% of the CPU over the last minute") } else if p >= 0.05 { "under 1% of the CPU over the last minute".into() } else { "no CPU use over the last minute".into() } // plain: a program's part, no reading of the PC
 }
 /// What a state looks like: its colour, what is written on it, and the line around it.
 pub fn colours(k: Kind) -> (C, C, Option<C>) {

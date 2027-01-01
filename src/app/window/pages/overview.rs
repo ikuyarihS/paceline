@@ -362,7 +362,7 @@ fn full_now(c: &Value, cur: &Value) -> String {
     let began = format!("Seen so far: {}.", s(&cur["words"]));
     let on = names(&c["active"]);
     let v: Vec<String> = on.iter().map(|k| match k.as_str() {
-        "cpu" => format!("the CPU{}", num(&c["cpu"]).map_or(String::new(), |p| format!(" ({p:.0}% in use)"))),
+        "cpu" => format!("the CPU{}", num(&c["cpu"]).map_or(String::new(), |p| format!(" ({} in use)", ink(level_ink(p, LOAD.get().1), format!("{p:.0}%"))))),
         "disk" => format!("the disk{}", num(&c["disk_queue"]).map_or(String::new(), |q| format!(" ({})", count2(q as usize, "request waits", "requests wait")))),
         _ => format!("memory{}", num(&c["free_mb"]).map_or(String::new(), |m| format!(" ({} free, {} pages a second read back from disk)", gb(m), many_of(num(&c["pageins"]).unwrap_or(0.0) as usize)))),
     }).collect();
@@ -752,7 +752,7 @@ pub fn health(a: &App) -> Node {
     };
     let none = if on { "No readings in the last hour yet." } else { "No readings: Paceline is off." };
     let line = |pick: fn(&(f64, f64, f64)) -> (f64, f64), max, budget, label| Line { points: m.iter().map(pick).collect(), max, height: 72.0, role: C::Acc, budget: Some(budget), empty: none.into(), label };
-    let cpu = line(|x| (x.0, x.1), 1.0, BUDGET_CPU, |v| format!("{v:.2}%")).node("Paceline's own CPU, 1-minute average, last hour, against its 0.5 percent budget".into());
+    let cpu = line(|x| (x.0, x.1), 1.0, BUDGET_CPU, |v| format!("{v:.2}%")).node("Paceline's own CPU, 1-minute average, last hour, against its 0.5 percent budget".into()); // drawn with budget_ink (Line)
     let ram = line(|x| (x.0, x.2), 120.0, BUDGET_RAM, |v| format!("{v:.0} MB")).node("Paceline's own memory, last hour, against its 80 MB budget".into());
     card("Health at a glance", vec![text(sub, SM, C::T2).m(0.0, -SP2, 0.0, SP3), two(0.5, col(vec![text("CPU, 1-minute average", SM, C::T2), cpu]), col(vec![text("Memory", SM, C::T2), ram])).gap(SP4, 520.0)])
 }
@@ -773,17 +773,22 @@ pub fn swatch(role: C, word: &str, shape: &'static str) -> Node {
     }).w(w).mid(), text(word, SM, C::T2).star().mid()])
 }
 pub fn legend() -> Node {
-    let bands = |b: &charts::Band, w: [&str; 3]| b.words().into_iter().zip(w).map(|(t, w)| format!("{w}: {t}")).collect::<Vec<_>>();
-    let (load, temp, ram) = (bands(&charts::LOAD, ["Light", "Medium", "Busy"]), bands(&charts::TEMP, ["Cool", "Warm", "Hot"]), bands(&charts::RAM, ["Fine", "Filling up", "Nearly full"]));
+    let (busy, full) = (charts::LOAD.get().1, charts::RAM.get().1);
+    let load = [format!("Light or medium: under {busy}%"), format!("Busy: {}", charts::LOAD.from())]; // plain: the limits themselves
+    // (a limit of 50 or less leaves nothing plain between blue and orange, one of 95 nothing orange under red)
+    let mut ram = vec![(C::Cool, format!("Low: under {}%", full.min(50)))]; // plain: the limits themselves
+    ram.extend((full > 50).then(|| (C::T1, format!("Fine: 50 to {full}%")))); // plain: the limits themselves
+    ram.extend((full < 95).then(|| (C::Warn, format!("Nearly full: {}", charts::RAM.from()))));
+    ram.push((C::Bad, "Full: 95% or more".to_string()));
     let groups: Vec<(&str, Vec<(C, &str, &'static str)>)> = vec![
         ("Parts and plugins", vec![(C::Acc, "Acting: changes how apps run", "dot"), (C::Pc, "Watching only: logs, changes nothing", "dot"), (C::Warn, "Not running or not responding", "dot"), (C::Ctrl, "Off", "dot")]),
         ("Lists", vec![(C::Warn, "Needs your action (!)", "dot"), (C::Pc, "Needs your attention (i)", "dot"), (C::Acc, "Fine (check mark)", "dot")]),
-        ("How busy", vec![(C::Calm, &load[0], "box"), (C::Warn, &load[1], "box"), (C::Bad, &load[2], "box")]),
-        ("Temperatures", vec![(C::Cool, &temp[0], "box"), (C::Warn, &temp[1], "box"), (C::Bad, &temp[2], "box")]),
-        ("Memory in use", vec![(C::Cool, &ram[0], "box"), (C::Warn, &ram[1], "box"), (C::Bad, &ram[2], "box")]),
-        ("One program's part of the PC", vec![(C::Cool, "Small: under 10%", "box"), (C::Warn, "Large: 10 to 30%", "box"), (C::Bad, "Very large: 30% or more", "box")]),
-        ("Delay before a turn", vec![(C::Cool, "Not felt: under 15 ms", "box"), (C::Warn, "Felt: 15 to 100 ms", "box"), (C::Bad, "Stuck: 100 ms or more", "box")]),
-        ("Paceline's own cost", vec![(C::Cool, "Inside its budget", "box"), (C::Warn, "Close to it: from 80%", "box"), (C::Bad, "Over it", "box")]),
+        ("How busy", vec![(C::Calm, &load[0], "box"), (C::Warn, &load[1], "box"), (C::Bad, "Red number: the CPU is full", "box"), (C::Cool, "Blue number: little to do", "box")]),
+        ("Temperatures, by your fan app's limits", vec![(C::Cool, "Cool: 10 degrees or more under the limit", "box"), (C::T1, "Normal: to 5 degrees under it", "box"), (C::Warn, "Warm: from 5 degrees under it", "box"), (C::Bad, "Hot: from 3 degrees over it, or at the safety temperature", "box")]),
+        ("Memory in use", ram.iter().map(|(r, w)| (*r, w.as_str(), "box")).collect()),
+        ("One program's part of the PC", vec![(C::T1, "Small: under 10%", "box"), (C::Warn, "Large: 10 to 30%", "box"), (C::Bad, "Very large: 30% or more", "box")]),
+        ("Delay before a turn", vec![(C::T1, "Not felt: under 15 ms", "box"), (C::Warn, "Felt: 15 to 100 ms", "box"), (C::Bad, "Stuck: 100 ms or more", "box")]),
+        ("Paceline's own cost", vec![(C::Cool, "Under half of its budget", "box"), (C::T1, "Inside its budget", "box"), (C::Warn, "Close to it: from 80%", "box"), (C::Bad, "Over it", "box")]),
         ("Kinds of process", CATS.iter().map(|c| (c.1, c.2, "box")).collect()),
         ("On the timelines", vec![(C::CatSystem, "RAM in use", "dash"), (C::Gpu, "GPU", "dots"), (C::Gpu2, "Second GPU", "far dots"), (C::CatGames, "Game running", "box"), (C::Acc, "Paceline change (done)", "up"), (C::T3, "Paceline undo", "down"), (C::Pc, LOGGED_LONG, "box")]),
     ];

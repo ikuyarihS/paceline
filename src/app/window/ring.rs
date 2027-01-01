@@ -46,16 +46,16 @@ pub struct Dial {
     /// 0 to 1 of its line
     pub value: Option<f32>,
     pub said: String,
-    /// its colour, as anywhere else on the page (charts.rs): Cool = nothing to say
+    /// its colour, as anywhere else on the page (charts.rs)
     pub role: C,
 }
 impl Dial {
     pub fn percent(name: &str, v: Option<f64>, high: u32) -> Dial {
-        Dial { name: name.into(), value: v.map(|v| (v / 100.0).clamp(0.0, 1.0) as f32), said: v.map_or("no reading".into(), |v| format!("{v:.0}%")), role: if v.is_some_and(|v| v.round() >= high as f64) { C::Warn } else { C::Cool } }
+        Dial { name: name.into(), value: v.map(|v| (v / 100.0).clamp(0.0, 1.0) as f32), said: v.map_or("no reading".into(), |v| format!("{v:.0}%")), role: v.map_or(C::T1, |v| super::charts::level_ink(v, high)) }
     }
     /// A temperature: its line goes from 30 to 95 degrees.
-    pub fn heat(name: &str, v: Option<f64>) -> Dial {
-        Dial { name: name.into(), value: v.map(|v| ((v - 30.0) / 65.0).clamp(0.0, 1.0) as f32), said: v.map_or("no reading".into(), |v| format!("{v:.0} °C")), role: v.map_or(C::Cool, super::charts::temp_role) }
+    pub fn heat(name: &str, of: super::charts::Sensor, v: Option<f64>) -> Dial {
+        Dial { name: name.into(), value: v.map(|v| ((v - 30.0) / 65.0).clamp(0.0, 1.0) as f32), said: v.map_or("no reading".into(), |v| format!("{v:.0} °C")), role: v.map_or(C::T1, |t| super::charts::temp_role(of, t)) }
     }
 }
 /// Something Paceline did to a program.
@@ -181,8 +181,9 @@ pub fn ground(c: &Canvas, g: &Geo, ring: Ring) {
         c.circle(g.cx, g.cy, g.rr - 2.0, C::Line, 1.5, &[]);
     }
 }
+/// The colour of its line: only what is high has one.
 pub fn ink(d: &Dial) -> C {
-    if d.role == C::Cool { C::Pc } else { d.role }
+    if matches!(d.role, C::Cool | C::T1) { C::Pc } else { d.role }
 }
 /// The number of a gauge with its name, in its box.
 pub fn say(c: &Canvas, g: &Geo, ring: Ring, i: usize, d: &Dial) {
@@ -195,7 +196,7 @@ pub fn say(c: &Canvas, g: &Geo, ring: Ring, i: usize, d: &Dial) {
         c.layout(&l, r.x + (r.w - s.0) * side, y, role);
         s.1
     };
-    let h = one(&d.said, r.y, big, if none { C::T2 } else if d.role == C::Cool { C::T1 } else { d.role }, !none);
+    let h = one(&d.said, r.y, big, if none { C::T2 } else { d.role }, !none);
     one(&d.name, r.y + h, small, C::T2, false);
 }
 /// In place of the actions, when there is none.
@@ -284,9 +285,9 @@ mod tests {
     #[test]
     fn a_reading_that_is_missing_is_no_zero() {
         let d = Dial::percent("Disk", None, 70);
-        assert!(d.value.is_none() && d.said == "no reading" && d.role == C::Cool);
-        let d = Dial::heat("CPU heat", Some(30.0));
+        assert!(d.value.is_none() && d.said == "no reading" && d.role == C::T1);
+        let d = Dial::heat("CPU heat", super::super::charts::Sensor::Cpu, Some(30.0));
         assert_eq!((d.value, d.said.as_str(), d.role), (Some(0.0), "30 °C", C::Cool));
-        assert!(Dial::heat("CPU heat", Some(75.0)).role == C::Bad && Dial::percent("Disk", Some(140.0), 70).value == Some(1.0));
+        assert!(Dial::heat("CPU heat", super::super::charts::Sensor::Cpu, Some(78.0)).role == C::Bad && Dial::percent("Disk", Some(140.0), 70).value == Some(1.0));
     }
 }

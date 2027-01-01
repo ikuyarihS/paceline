@@ -232,6 +232,10 @@ fn orbit_states(s: &mut Set) {
     let (full, helped, many, bare) = (own("full"), own("helped"), own("many"), own("bare"));
     let states: Vec<(&str, Box<dyn Fn(&mut App)>)> = vec![
         ("orbit-calm", Box::new(|_| {})),
+        ("orbit-busy", Box::new(|a| {
+            a.d.reply["status"]["cpu_total"] = 82.4.into();
+            a.d.reply["status"]["ram"]["pct"] = 88.into();
+        })),
         ("orbit-full", Box::new(full)),
         ("orbit-helped", Box::new(helped)),
         ("orbit-many", Box::new(many)),
@@ -289,7 +293,7 @@ fn orbit_states(s: &mut Set) {
     ];
     for (n, t) in &states {
         for (dark, w, dpi) in [(true, WIN_W, 96.0), (true, WIN_W, 120.0), (true, WIN_W, 144.0), (true, NARROW, 96.0), (true, SMALLEST, 96.0), (true, 720.0, 96.0), (true, 900.0, 96.0), (true, 1400.0, 96.0), (false, WIN_W, 96.0), (false, NARROW, 96.0)] {
-            let main = matches!(*n, "orbit-calm" | "orbit-full" | "orbit-helped" | "orbit-off" | "orbit-not-running");
+            let main = matches!(*n, "orbit-calm" | "orbit-busy" | "orbit-full" | "orbit-helped" | "orbit-off" | "orbit-not-running");
             // (the tile "Programs" at its narrowest and at every scale too)
             let main = main || *n == "orbit-programs-14" || *n == "orbit-programs-400" || n.starts_with("orbit-ring-");
             if main || w == WIN_W && dpi == 96.0 && dark || w == NARROW && dark {
@@ -299,6 +303,20 @@ fn orbit_states(s: &mut Set) {
     }
     looks(s);
     long_names(s);
+    // the two waters while the PC is calm, busy, full and while a game runs
+    for k in ["calm", "busy", "full", "helped"] {
+        for tile in [choice::Tile::Quiet, choice::Tile::Floor] {
+            for (w, h) in [(977.0, 764.0), (368.0, 692.0)] {
+                for (dark, dpi) in [(true, 96.0), (false, 96.0), (true, 144.0)] {
+                    let t = move |a: &mut App| {
+                        own(k)(a);
+                        (a.l.tile, a.view_h) = (tile, h);
+                    };
+                    s.shot(Shot { name: &format!("orbit-water-{k}-{}", if tile == choice::Tile::Floor { "floor" } else { "quiet" }), page: OVERVIEW, dark, w, dpi, range: 1, off: false, tweak: Some(&t) });
+                }
+            }
+        }
+    }
     let rooms = |a: &mut App| own("helped")(a);
     for (n, t) in [("details-rooms", None), ("details-rooms-helped", Some(&rooms as Tweak))] {
         for (dark, w, dpi) in [(true, WIN_W, 96.0), (true, WIN_W, 144.0), (true, NARROW, 96.0), (false, WIN_W, 96.0)] {

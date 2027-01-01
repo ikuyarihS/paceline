@@ -156,6 +156,7 @@ fn reader(rx: Receiver<()>) {
     let mut seen: (Option<Instant>, Arc<procs::Usage>) = Default::default();
     let mut cores = Vec::new();
     let mut disk = Disk::default();
+    let mut heat = super::heat::Watch::default();
     loop {
         let t = Instant::now();
         while rx.try_recv().is_ok() {}
@@ -182,6 +183,8 @@ fn reader(rx: Receiver<()>) {
             });
             first = false;
         }
+        // the limits the temperatures are coloured by
+        heat.look();
         let stamp = store_stamp();
         if stamp != ov.0 || ov.1.elapsed().as_secs() >= 60 {
             ov = (stamp, Instant::now(), Arc::new(store.overview(&data_dir(), now)));

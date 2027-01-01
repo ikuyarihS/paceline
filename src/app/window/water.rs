@@ -1,11 +1,14 @@
 //! The tile "Programs" as water, in two looks that share all of this: "Quiet water" and "Sea floor".
 //!
 //! A bubble is a program, as big as its CPU use over the last minute; how deep it is says whether it goes first, runs as it
-//! likes, is lowered, slowed or paused (`Level`). The biggest of each depth are bubbles, every other process is a speck at its
-//! depth. In "Sea floor" the first ones ride the waves, and the lowered and slowed ones hang on a line from an anchor. A
-//! paused program is a dark stone at the bottom in both looks, with a pause mark, its name and the number of its processes.
-//! Every bubble has its name clearly at it, shortened with three dots where all of it has no room; one with no room for that
-//! either is shown as specks, but never the biggest of its depth.
+//! likes, is lowered, slowed or paused (`Level`). The biggest of each state are bubbles, every other process is a speck in its
+//! layer. What goes first swims in the surface, half under it, its name above. In "Quiet water" one slow current moves all of
+//! it and a paused program lies still at the bottom; in "Sea floor" what is lowered or slowed swims in a darker layer, and a
+//! paused one is half in the sand. Every bubble has its name clearly at it, shortened with three dots where all of it has no
+//! room; one with no room for that either is shown as specks, but never the biggest of its state.
+//!
+//! Each state has a layer as high as it needs, and what is left is shared by how many processes there are: the water is full
+//! to its bottom. A state without a program gives its room away, and the others glide there (`Sea::lay`).
 //!
 //! It stays calm: a program keeps its place from reading to reading and only makes room when it must. Everything goes by the
 //! clock alone (`Way`: a soft way from any place and speed), so a new plan for Windows' compositor goes on exactly where the
@@ -25,20 +28,27 @@ const GO: f32 = 5.0;
 const FADE: f32 = 7.0;
 /// One round of the bobbing, seconds.
 const ROUND: f64 = 6.0;
-/// The waves repeat after this many points; the front ones go this fast to the left, the ones behind to the right.
+/// The waves repeat after this many points and go this fast to the left.
 const LONG: f32 = 336.0;
 const FRONT: f64 = 16.0;
-const BEHIND: f64 = 9.0;
-/// How far under the surface line the strip of the waves goes.
-const UNDER: f32 = 10.0;
+/// One round of the current in "Quiet water", seconds.
+const CURRENT: f64 = 16.0;
+/// How much of what goes first is under the surface line more than half of it.
+const DIP: f32 = 0.05;
+/// How much the water hides of what is under it in the surface.
+const VEIL: f32 = 0.66;
 /// The most air bubbles.
-const AIR: usize = 14;
+const AIR: usize = 5;
+/// The most specks that lie in the surface: each of them goes with the waves.
+const BEADS: usize = 16;
 /// Without a compositor this program draws the water itself, this many seconds apart: a step of it costs several times what
 /// one of the orbit costs.
 pub const STEP: f64 = 0.25;
 /// How far a name is from every bubble that is not its own: it is seen whose it is.
-const CLEAR: f32 = 7.0;
+const CLEAR: f32 = 5.0;
 const NAME_H: f32 = 15.0;
+/// The room of the words of the states at the right.
+const WORDS: f32 = 56.0;
 
 fn mix(a: f32, b: f32, k: f32) -> f32 {
     a + (b - a) * k
@@ -46,6 +56,11 @@ fn mix(a: f32, b: f32, k: f32) -> f32 {
 fn soft(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+/// How far `t` is in a round of this many seconds, as an angle. (Quicker than the rest of a division: it is asked for very often.)
+fn angle(t: f64, round: f64) -> f32 {
+    let n = t / round;
+    ((n - n.floor()) * TAU) as f32
 }
 /// A number from 0 to 1 that is always the same for the same thing.
 fn chance(of: &str, i: u32) -> f32 {
@@ -60,6 +75,11 @@ struct Way {
     s: f32,
     to: f32,
     w: f32,
+}
+impl Default for Way {
+    fn default() -> Way {
+        Way::at_rest(0.0, GO)
+    }
 }
 impl Way {
     fn at_rest(v: f32, w: f32) -> Way {
@@ -99,9 +119,16 @@ struct Sea {
     floor: bool,
     /// nothing moves
     still: bool,
-    /// the surface, and the middle of each depth
+    /// the surface
     top: f32,
-    deep: [f32; 5],
+    /// from where to where each state has its layer; that of the first ones is for those with no room in the surface
+    zone: [(f32, f32); 5],
+    /// there are programs in this state
+    has: [bool; 5],
+    /// more go first than have room in the surface
+    over: bool,
+    /// the edge of the sand
+    bed: f32,
     /// how high the waves are
     swell: f32,
     /// how much larger than in the usual tile everything is
@@ -109,26 +136,120 @@ struct Sea {
     /// pixels per point
     k: f32,
 }
-/// Between the values for a height of 88, 140 and 196; above that they grow with it.
+/// Between the values for a height of 88, 140 and 196; above that it is the last one.
 fn by_height(h: f32, v: [f32; 3]) -> f32 {
-    if h >= 196.0 { v[2] * h / 196.0 } else if h >= 140.0 { mix(v[1], v[2], (h - 140.0) / 56.0) } else { mix(v[0], v[1], ((h - 88.0) / 52.0).max(-0.8)) }
+    if h >= 196.0 { v[2] } else if h >= 140.0 { mix(v[1], v[2], (h - 140.0) / 56.0) } else { mix(v[0], v[1], ((h - 88.0) / 52.0).max(-0.8)) }
+}
+/// What there is in each state: how many processes, how many of the first ones have no room in the surface, and the size of
+/// the biggest bubble.
+#[derive(Clone, Copy, Default, Debug)]
+struct Crowd {
+    n: [usize; 5],
+    over: usize,
+    r: [f32; 5],
 }
 impl Sea {
     fn of(w: f32, h: f32, floor: bool, still: bool, k: f32) -> Sea {
-        let f = |v: [[f32; 3]; 5]| v.map(|v| by_height(h, v));
-        let deep = if floor { f([[23.0, 41.0, 46.0], [46.0, 67.0, 88.0], [62.0, 98.0, 138.0], [66.0, 103.0, 146.0], [78.0, 127.0, 178.0]]) } else { f([[12.0, 16.0, 21.0], [44.0, 66.0, 80.0], [64.0, 97.0, 124.0], [74.0, 115.0, 153.0], [83.0, 131.0, 181.0]]) };
-        Sea { w, h, floor, still, top: by_height(h, [23.0, 41.0, 46.0]), deep, swell: by_height(h.min(196.0), [0.5, 0.75, 1.0]) * if floor { 1.25 } else { 0.9 }, big: (h / 196.0).min(w / 380.0).clamp(1.0, 2.2), k }
+        let big = (h / 196.0).min(w / 380.0).clamp(1.0, 2.2);
+        let mut s = Sea { w, h, floor, still, swell: by_height(h, [0.5, 0.75, 1.0]) * if floor { 1.25 } else { 1.1 }, big, k, ..Default::default() };
+        s.lay(&Crowd::default(), None);
+        s
+    }
+    /// Shares the height among the states that have programs. `was`: the picture before, whose layers stay as they are while
+    /// they nearly fit.
+    fn lay(&mut self, c: &Crowd, was: Option<&Sea>) {
+        let (big, small, crest) = (self.big, self.small(), self.crest());
+        self.has = c.n.map(|n| n > 0);
+        self.over = c.over > 6 || c.over > 0 && was.is_some_and(|w| w.over);
+        self.top = if self.has[0] { self.high() } else { (crest + 6.0).min(self.high()) };
+        let paused = self.has[4];
+        let there = [self.over, self.has[1], self.has[2], self.has[3], paused && !self.floor];
+        // (the sand: a thin one, or as high as the stones with their names, or much of the picture when there is nothing else)
+        let sand = if !paused { 9.0 } else if small { 11.0 } else { 23.0 + 3.6 * big };
+        self.bed = self.h - if paused && !there.contains(&true) { sand.max(0.42 * self.h) } else { sand };
+        let from = self.top + crest + 3.0;
+        let to = if self.floor { self.bed - if !paused { 6.0 } else if small { 18.0 } else { 14.0 * big } } else { self.h - 2.0 };
+        let all = (to - from).max(4.0);
+        // what each needs at least, and what it would like for its biggest
+        let least = if small { [9.0, 30.0, 16.0, 17.0, 20.0] } else { [12.0, 46.0, 40.0, 20.0, 37.0].map(|v| v * big) };
+        let name = |r: f32| if r < 20.0 { NAME_H + 3.0 } else { 0.0 };
+        let like = if small { [9.0, 2.0 * c.r[1] + 4.0, 2.0 * c.r[2] + 3.0, 2.0 * c.r[3] + 2.0, 20.0] } else { [12.0, 2.0 * c.r[1] + 6.0 + name(c.r[1]), 2.0 * c.r[2] + 22.0, 2.0 * c.r[3] + 5.0, 2.0 * c.r[4] + 20.0] };
+        let most = [0.1, if small { 0.5 } else { 0.62 }, 0.45, 0.35, 0.4];
+        let mut need = [0.0f32; 5];
+        for i in (0..5).filter(|i| there[*i]) {
+            need[i] = least[i].max(like[i].min(most[i] * all));
+        }
+        let asked = need;
+        let (floor, sum) = ((0..5).filter(|i| there[*i]).map(|i| least[i]).sum::<f32>(), need.iter().sum::<f32>());
+        if floor > all {
+            (0..5).filter(|i| there[*i]).for_each(|i| need[i] = least[i] * all / floor);
+        } else if sum > all {
+            (0..5).filter(|i| there[*i]).for_each(|i| need[i] = least[i] + (need[i] - least[i]) * (all - floor) / (sum - floor));
+        } else {
+            // (the rest by how many there are)
+            let n = |i: usize| if !there[i] { 0.0 } else if i == 0 { c.over as f32 } else { c.n[i] as f32 }.sqrt();
+            let many: f32 = (0..5).map(n).sum();
+            (0..5).for_each(|i| need[i] += if many > 0.0 { (all - sum) * n(i) / many } else { 0.0 });
+        }
+        let mut y = from;
+        for i in 0..5 {
+            self.zone[i] = (y, y + need[i]);
+            y += need[i];
+        }
+        // one process more or less moves nobody
+        let Some(w) = was.filter(|w| (w.w, w.h, w.floor, w.has, w.over, w.bed) == (self.w, self.h, self.floor, self.has, self.over, self.bed)) else { return };
+        let near = (0.06 * self.h).max(9.0);
+        if (0..5).all(|i| (w.zone[i].1 - self.zone[i].1).abs() < near && (need[i] + 4.0 < asked[i] || asked[i] <= w.zone[i].1 - w.zone[i].0 + 5.0)) {
+            self.zone = w.zone;
+        }
+    }
+    /// Where something at `y` in the layer of `l` comes to be when the layers were those of `was`.
+    fn moved(&self, was: &Sea, l: Level, y: f32) -> f32 {
+        let ((a, b), (c, d)) = (was.zone[l as usize], self.zone[l as usize]);
+        if b - a < 1.0 { mix(c, d, 0.5) } else { c + (y - a) * (d - c) / (b - a) }
+    }
+    /// The surface with something that goes first in it.
+    fn high(&self) -> f32 {
+        by_height(self.h, [20.0, 32.0, 20.0 + 26.0 * self.big])
     }
     /// No names under the bubbles and no words at the side: there is no room for them.
     fn low(&self) -> bool {
         self.h < 110.0
     }
     fn small(&self) -> bool {
-        self.h < 170.0
+        self.h < 196.0
     }
-    /// Kept free at the right, for the words of the depths.
-    fn side(&self) -> f32 {
-        if self.floor || self.low() { 4.0 } else { 56.0 }
+    /// How far the current takes things to the side.
+    fn sway(&self) -> f32 {
+        if self.floor { 0.0 } else { 6.0 * ((self.h - self.high()) / 240.0).clamp(0.45, 1.0) }
+    }
+    /// The word of this state stands at the right.
+    fn says(&self, l: Level) -> bool {
+        !self.low() && self.has[l as usize] && (!self.floor || matches!(l, Level::Lowered | Level::Slowed))
+    }
+    /// How high the word of a state stands: in the middle of its layer, and never on the word of the next one.
+    fn word(&self, l: Level) -> f32 {
+        let mut y = Level::ALL.map(|l| {
+            let z = self.zone[l as usize];
+            if l == Level::First { (0.42 * self.top).max(9.0) } else { (z.0 + z.1) / 2.0 }
+        });
+        let mut under = self.h - 1.0 + NAME_H / 2.0;
+        for i in (0..5).rev().filter(|i| self.says(Level::ALL[*i])) {
+            y[i] = y[i].min(under - NAME_H);
+            under = y[i];
+        }
+        let mut over = f32::MIN;
+        for i in (0..5).filter(|i| self.says(Level::ALL[*i])) {
+            y[i] = y[i].max(over + NAME_H);
+            over = y[i];
+        }
+        y[l as usize]
+    }
+    /// From where to where the bubbles and the names of a state can be.
+    fn ends(&self, l: Level) -> (f32, f32) {
+        let by = self.sway();
+        let words = !self.low() && (!self.floor || matches!(l, Level::Lowered | Level::Slowed));
+        (1.0 + by, self.w - by - if words { WORDS } else { 4.0 })
     }
     /// The biggest bubble's size for a part of the whole CPU.
     fn size(&self, load: f32) -> f32 {
@@ -137,55 +258,109 @@ impl Sea {
     }
     /// How many programs of a level are bubbles.
     fn most(&self, l: Level) -> usize {
-        let n = match (self.floor, self.small(), l) {
-            // (as many stones as lie beside each other)
-            (_, _, Level::Paused) => return ((self.w / 40.0).round() as usize).max(6),
-            (true, _, Level::First) => 4,
-            (true, _, Level::Normal) => 7,
-            (true, _, Level::Lowered) => 5,
-            (true, _, Level::Slowed) => 2,
-            (_, _, Level::First) => 3,
-            (_, true, Level::Normal) => 4,
-            (_, false, Level::Normal) => 5,
-            (_, _, Level::Lowered) => 3,
-            (_, _, Level::Slowed) => 2,
+        let n = match (self.small(), l) {
+            // (as many as lie beside each other)
+            (_, Level::Paused) => return ((self.w / 60.0).round() as usize).max(5),
+            (_, Level::First) => 3,
+            (true, Level::Normal) => 4,
+            (false, Level::Normal) => 6,
+            (_, Level::Lowered) => 3,
+            (_, Level::Slowed) => 2,
         };
         let room = (self.w * self.h / (380.0 * 196.0)).clamp(1.0, 2.5).sqrt();
         (n as f32 * room).round() as usize
     }
-    /// The front waves over the surface line at `x`, the drawing of them moved by `on`.
+    /// The waves over the surface line at `x`, the drawing of them moved by `on`.
     fn shape(&self, x: f32) -> f32 {
         let (a, b) = (std::f32::consts::TAU * x / 168.0, std::f32::consts::TAU * x / 67.2);
         self.swell * (1.7 * a.sin() + 0.9 * b.sin())
     }
     fn wave(&self, x: f32, t: f64) -> f32 {
-        self.shape(x + if self.still { 0.0 } else { (FRONT * t).rem_euclid(LONG as f64) as f32 })
+        self.shape(x + if self.still { 0.0 } else { angle(t, LONG as f64 / FRONT) * LONG / std::f32::consts::TAU })
     }
     /// The highest a wave gets.
     fn crest(&self) -> f32 {
         2.6 * self.swell
     }
-    /// The sand's edge.
+    /// Where the current takes what is at (x, y): less the deeper it is, and all that is near goes together.
+    fn flow(&self, x: f32, y: f32, t: f64) -> (f32, f32) {
+        if self.still || self.floor {
+            return (0.0, 0.0);
+        }
+        let q = ((y - self.top) / (self.h - self.top).max(1.0)).clamp(0.0, 1.0);
+        let a = angle(t, CURRENT);
+        let by = self.sway();
+        (by * (1.0 - q) * (a - 0.8 * q).sin(), 0.34 * by * (1.0 - 0.75 * q) * (std::f32::consts::TAU * x / (3.0 * self.w).max(900.0) - 2.0 * a - 1.6 * q).sin())
+    }
+    /// The specks that go together: those at a place of this kind.
+    fn group(&self, key: &str, l: Level, x: f32, y: f32) -> u8 {
+        if l == Level::Paused {
+            STILL
+        } else if self.floor {
+            (chance(key, 3) * 3.0) as u8 % 3
+        } else {
+            let q = (y - self.top) / (self.h - self.top).max(1.0);
+            ((q * 4.0).clamp(0.0, 3.0) as u8) * 2 + (x > self.w / 2.0) as u8
+        }
+    }
+    /// Where a group of specks is, seen from its place; `x`: of one in the surface.
+    fn drift(&self, group: u8, x: f32, t: f64) -> (f32, f32) {
+        if group == BEAD {
+            let dx = self.flow(x, self.top, t).0;
+            return (dx, self.wave(x + dx, t));
+        }
+        if self.still || group == STILL {
+            return (0.0, 0.0);
+        }
+        if self.floor {
+            let a = angle(t, ROUND + 1.3 * group as f64) + 2.1 * group as f32;
+            return (0.9 * a.cos(), 0.7 * a.sin());
+        }
+        self.flow((0.25 + 0.5 * (group % 2) as f32) * self.w, self.top + (0.125 + 0.25 * (group / 2) as f32) * (self.h - self.top), t)
+    }
+    /// From where to where there are specks in the surface: also under the word.
+    fn row(&self) -> (f32, f32) {
+        (1.0 + self.sway(), self.w - self.sway() - 3.0)
+    }
+    /// The size of a speck in the surface, and how many of them have room there.
+    fn bead(&self) -> (f32, usize) {
+        let r = if self.small() { 2.0 } else { 2.5 } * self.big.sqrt();
+        let (a, b) = self.row();
+        (r, ((0.62 * (b - a).max(0.0) / (2.0 * r + 3.5)) as usize).min(BEADS))
+    }
+    /// The sand's edge, seen from its middle.
+    fn ridge(&self, x: f32) -> f32 {
+        let k = if self.small() { 0.25 } else { 1.0 };
+        k * (3.0 * (x / 38.0).sin() + 1.5 * (x / 15.0).sin())
+    }
     fn sand(&self, x: f32) -> f32 {
-        let k = if self.small() { 0.75 } else { 1.0 };
-        self.deep[4] + k * (3.0 * (x / 38.0).sin() + 1.5 * (x / 15.0).sin())
+        self.bed + self.ridge(x)
     }
-    /// Where the middle of a stone is: it stands in the sand with its foot, or on the bottom of the picture.
+    /// How far the middle of a stone is over the sand: in a low picture its name is beside it, and over the sand.
+    fn sunk(&self, r: f32) -> f32 {
+        if self.small() { (0.95 * r).max(NAME_H / 2.0 + 1.5) } else { 0.6 * r }
+    }
+    /// Where the middle of a stone in the sand is.
     fn stands(&self, x: f32, r: f32) -> f32 {
-        if self.floor { self.sand(x) - 0.8 * r } else { self.h - 3.0 - r }
+        self.sand(x) - self.sunk(r)
     }
-    /// Where the strip of the waves ends and the still water under it begins: on a whole pixel.
-    fn seam(&self) -> f32 {
-        ((self.top + UNDER) * self.k).round() / self.k
+    /// How far under the surface line the water is drawn over what is in it.
+    fn veil(&self) -> f32 {
+        (self.high() - 19.0).max(8.0) * 1.12 + self.crest() + 3.0
     }
 }
+/// A speck in the surface, and one that does not move.
+const BEAD: u8 = 10;
+const STILL: u8 = 9;
 
 /// How something moves about its place.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ride {
     Bob,
+    /// with the current
+    Flow,
+    /// in the surface
     Wave,
-    Hang,
     Lie,
 }
 /// Where the name of a bubble is.
@@ -227,9 +402,6 @@ struct Thing {
     name: Option<Name>,
     name_a: Way,
     old_name: Option<(Name, Way)>,
-    /// since when its line stands, and the line it had
-    line: f64,
-    old_line: Option<(f32, f32, f64)>,
 }
 /// A process that is no bubble.
 #[derive(Clone, Debug)]
@@ -242,7 +414,57 @@ struct Speck {
     x: Way,
     y: Way,
     a: Way,
+    /// how far it still is from its place, together with all of its layer
+    lift: Way,
+    /// what it moves with, what it moved with before, and how much it is with the new one
     group: u8,
+    from: u8,
+    turn: Way,
+}
+impl Speck {
+    fn at(&self, t: f64, s: &Sea) -> (f32, f32) {
+        let (x, y) = (self.x.at(t), self.y.at(t) + self.lift.at(t));
+        let (n, k) = (s.drift(self.group, x, t), self.turn.at(t));
+        let d = if k >= 1.0 { n } else {
+            let o = s.drift(self.from, x, t);
+            (mix(o.0, n.0, k), mix(o.1, n.1, k))
+        };
+        (x + d.0, y + d.1)
+    }
+    /// Seconds until it is at its place.
+    fn moves(&self, t: f64) -> f64 {
+        self.x.left(t).max(self.y.left(t)).max(self.turn.left(t))
+    }
+}
+/// What is drawn of the water itself, on its way when the layers change: the surface, the sand, the dark layer with how
+/// much of it is there, and the words.
+#[derive(Clone, Copy, Debug, Default)]
+struct Shore {
+    top: Way,
+    bed: Way,
+    dark: Way,
+    dark_a: Way,
+    words: [(Way, Way); 5],
+}
+impl Shore {
+    fn go(&mut self, s: &Sea, t: f64, now: bool) {
+        self.top.go(s.top, t, now);
+        self.bed.go(s.bed, t, now);
+        let any = s.has[2] || s.has[3];
+        // (what is not seen is at its place at once)
+        self.dark.go(if any { s.zone[2].0 - 2.0 } else { s.bed }, t, now || any && self.dark_a.to == 0.0 && self.dark_a.left(t) == 0.0);
+        self.dark_a.go(any as u8 as f32, t, now);
+        for (l, (y, a)) in Level::ALL.into_iter().zip(&mut self.words) {
+            let says = s.says(l);
+            if says || now {
+                y.go(s.word(l), t, now || a.to == 0.0 && a.left(t) == 0.0);
+            }
+            a.go(says as u8 as f32, t, now);
+        }
+    }
+    fn left(&self, t: f64) -> f64 {
+        self.words.iter().flat_map(|w| [w.0, w.1]).chain([self.top, self.bed, self.dark, self.dark_a]).map(|w| w.left(t)).fold(0.0, f64::max)
+    }
 }
 
 /// Where a part is: its picture's (0, 0), its angle, its size and how much of it is there.
@@ -270,6 +492,12 @@ struct Part {
     /// it is only seen inside the picture of the tile
     clip: bool,
 }
+impl Part {
+    /// How much further than the tile it is seen: what has the colour of the tile covers the edge of the water on half a pixel too.
+    fn over(&self) -> f32 {
+        if self.key == "sky" { 1.0 } else { 0.0 }
+    }
+}
 
 /// What the pointer or the keyboard is on.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -282,6 +510,7 @@ pub struct Marks {
 #[derive(Default)]
 pub struct Water {
     sea: Sea,
+    shore: Shore,
     /// its corner on the page, on a whole pixel
     at: (f32, f32),
     things: Vec<Thing>,
@@ -293,6 +522,8 @@ pub struct Water {
     lead: [Option<(String, f64)>; 5],
     /// how wide each name is
     wide: std::cell::RefCell<HashMap<String, f32>>,
+    /// those that found no room as a bubble, and among whom that was: they look again when that is another picture
+    full: (u64, HashSet<String>),
     /// the time the last plan was made for
     planned: std::cell::Cell<Option<f64>>,
 }
@@ -338,41 +569,41 @@ const DOTS: &str = "...";
 /// One that is the biggest of its level this long, seconds, is a bubble, however little bigger it is.
 const LEADS: f64 = 5.0;
 
-/// What a bubble takes: its circle and the box of its name, both with what they move, and the line it hangs on.
+/// What a bubble takes: its circle and the box of its name, both with what they move.
 #[derive(Clone, Copy, Debug)]
 struct Room {
     x: f32,
     y: f32,
     r: f32,
     name: Option<R>,
-    line: Option<R>,
     /// all of that: left, top, right, bottom
     ends: [f32; 4],
 }
+/// Between two names beside each other, and over each other (the letters are lower than their box).
+const BESIDE: f32 = 7.0;
+const OVER: f32 = 1.0;
 impl Room {
     fn meets(&self, o: &Room) -> bool {
         // (most are far from each other: that is seen at once)
-        let (a, b, far) = (&self.ends, &o.ends, CLEAR + 0.01);
+        let (a, b, far) = (&self.ends, &o.ends, CLEAR.max(BESIDE) + 0.01);
         if a[2] + far < b[0] || b[2] + far < a[0] || a[3] + far < b[1] || b[3] + far < a[1] {
             return false;
         }
-        let to = |c: &Room, b: &R, gap: f32| {
+        let near = |c: &Room, b: &R| {
             let (dx, dy) = (c.x - within(c.x, b.x, b.right()), c.y - within(c.y, b.y, b.bottom()));
-            dx.hypot(dy) < c.r + gap
+            dx.hypot(dy) < c.r + CLEAR
         };
-        let near = |c: &Room, b: &R| to(c, b, CLEAR);
-        // the line of one that hangs goes through nobody
-        let cuts = |a: &Room, b: &Room| a.line.is_some_and(|l| to(b, &l, 2.0) || b.name.is_some_and(|n| n.grown(2.0).meets(&l)));
-        cuts(self, o) || cuts(o, self) || (self.x - o.x).hypot(self.y - o.y) < self.r + o.r + 1.5 || o.name.is_some_and(|b| near(self, &b)) || self.name.is_some_and(|b| near(o, &b)) || matches!((self.name, o.name), (Some(a), Some(b)) if R::new(a.x - 7.0, a.y - 5.0, a.w + 14.0, a.h + 10.0).meets(&b))
+        (self.x - o.x).hypot(self.y - o.y) < self.r + o.r + 1.5 || o.name.is_some_and(|b| near(self, &b)) || self.name.is_some_and(|b| near(o, &b)) || matches!((self.name, o.name), (Some(a), Some(b)) if R::new(a.x - BESIDE, a.y - OVER, a.w + 2.0 * BESIDE, a.h + 2.0 * OVER).meets(&b))
     }
-}
-impl Room {
+    /// A word that stands there.
+    fn of_word(b: R) -> Room {
+        Room { x: b.x + b.w / 2.0, y: b.y + b.h / 2.0, r: 0.0, name: Some(b), ends: [b.x, b.y, b.right(), b.bottom()] }
+    }
     /// Where this one, worked out for x = 0, cannot be in its row because of `o`: from, to. `play`: how much higher and lower it
     /// can come to be. (The same as `meets`, a hair wider.)
-    fn bars(&self, o: &Room, play: (f32, f32), s: &Sea, out: &mut Vec<(f32, f32)>) {
-        let far = CLEAR + 0.01;
-        let foot = if self.line.is_some() { s.deep[4] + 4.5 } else { self.ends[3] + play.1 };
-        if self.ends[1] + play.0 - far > o.ends[3] || foot + far < o.ends[1] {
+    fn bars(&self, o: &Room, play: (f32, f32), out: &mut Vec<(f32, f32)>) {
+        let far = CLEAR.max(BESIDE) + 0.01;
+        if self.ends[1] + play.0 - far > o.ends[3] || self.ends[3] + play.1 + far < o.ends[1] {
             return;
         }
         let mut bar = |from: f32, to: f32| out.push((from - 0.01, to + 0.01));
@@ -385,28 +616,13 @@ impl Room {
         if let Some(b) = &o.name {
             circle(r + CLEAR, b.x, b.right(), gap(self.y, self.y, b.y, b.bottom()));
         }
-        if let Some(b) = &o.line {
-            circle(r + 2.0, b.x, b.right(), gap(self.y, self.y, b.y, b.bottom()));
-        }
         if let Some(a) = &self.name {
             circle(o.r + CLEAR, o.x - a.right(), o.x - a.x, gap(a.y, a.bottom(), o.y, o.y));
         }
-        if let Some(a) = &self.line {
-            circle(o.r + 2.0, o.x - a.right(), o.x - a.x, gap(a.y, foot, o.y, o.y));
-        }
-        let mut boxes = |a: R, to: f32, b: &R, wide: f32, high: f32| {
-            if gap(a.y, to, b.y, b.bottom()) <= high {
-                bar(b.x - a.right() - wide, b.right() - a.x + wide);
-            }
-        };
         if let (Some(a), Some(b)) = (self.name, &o.name) {
-            boxes(a, a.bottom(), b, 7.0, 5.0);
-        }
-        if let (Some(a), Some(b)) = (self.name, &o.line) {
-            boxes(a, a.bottom(), b, 2.0, 2.0);
-        }
-        if let (Some(a), Some(b)) = (self.line, &o.name) {
-            boxes(a, foot, b, 2.0, 2.0);
+            if gap(a.y, a.bottom(), b.y, b.bottom()) <= OVER {
+                bar(b.x - a.right() - BESIDE, b.right() - a.x + BESIDE);
+            }
         }
     }
 }
@@ -418,48 +634,47 @@ fn chord(r: f32) -> f32 {
 impl Thing {
     fn ride(l: Level, floor: bool) -> Ride {
         match l {
-            _ if !floor => Ride::Bob,
             Level::First => Ride::Wave,
-            Level::Normal => Ride::Bob,
-            Level::Lowered | Level::Slowed => Ride::Hang,
             Level::Paused => Ride::Lie,
+            _ if floor => Ride::Bob,
+            _ => Ride::Flow,
         }
     }
-    /// How far it moves about its place at the most.
+    /// How far it moves about its place at the most, seen from what is beside it.
     fn reach(l: Level, amp: f32, s: &Sea) -> f32 {
         match Thing::ride(l, s.floor) {
-            Ride::Bob => amp,
+            Ride::Bob | Ride::Flow => amp,
             Ride::Wave => s.crest(),
-            Ride::Hang => 1.6,
             Ride::Lie => 0.0,
         }
     }
     fn riding(&self, ride: Ride, t: f64, s: &Sea) -> (f32, f32) {
         let (x, y) = (self.x.at(t), self.y.at(t));
-        if s.still {
-            return (x, if ride == Ride::Wave { y + s.wave(x, 0.0) } else { y });
-        }
-        let o = |m: f64| ((t / ROUND * TAU * m).rem_euclid(TAU) as f32 + self.ph).sin();
         match ride {
+            Ride::Bob if s.still => (x, y),
             Ride::Bob => {
+                let o = |m: f64| (angle(t, ROUND / m) + self.ph).sin();
                 let a = self.amp.at(t);
-                (x + a * 0.5 * (((t / ROUND * TAU).rem_euclid(TAU)) as f32 + 2.0 * self.ph).sin(), y + a * o(if self.twice { 2.0 } else { 1.0 }))
+                (x + a * 0.5 * (angle(t, ROUND) + 2.0 * self.ph).sin(), y + a * o(if self.twice { 2.0 } else { 1.0 }))
             }
-            Ride::Wave => (x, y + s.wave(x, t)),
-            Ride::Hang => {
-                let (len, turn) = ((s.sand(x) - y).max(1.0), self.lean(t, s).to_radians());
-                (x + len * turn.sin(), s.sand(x) - len * turn.cos())
+            Ride::Flow => {
+                let (dx, dy) = s.flow(x, y, t);
+                (x + dx, y + dy)
+            }
+            Ride::Wave => {
+                let dx = s.flow(x, s.top, t).0;
+                (x + dx, y + s.wave(x + dx, t))
             }
             Ride::Lie => (x, y),
         }
     }
-    /// How far its line leans, degrees.
-    fn lean(&self, t: f64, s: &Sea) -> f32 {
-        if s.still {
-            return 0.0;
+    /// What moves its name, which does not bob and not go with the waves: it is read.
+    fn names(ride: Ride, x: f32, y: f32, t: f64, s: &Sea) -> (f32, f32) {
+        match ride {
+            Ride::Flow => s.flow(x, y, t),
+            Ride::Wave => (s.flow(x, s.top, t).0, 0.0),
+            _ => (0.0, 0.0),
         }
-        let len = (s.sand(self.x.to) - self.y.to).max(12.0);
-        ((1.6 / len) * ((t / ROUND * TAU).rem_euclid(TAU) as f32 + self.ph).sin()).to_degrees()
     }
     /// Its middle at a time.
     fn spot(&self, t: f64, s: &Sea) -> (f32, f32) {
@@ -485,13 +700,12 @@ impl Thing {
     /// What it takes at (x, y): the place of its name is beyond all that it moves.
     fn room(l: Level, x: f32, y: f32, r: f32, amp: f32, name: Option<&Name>, s: &Sea) -> Room {
         let reach = Thing::reach(l, amp, s);
-        let line = (Thing::ride(l, s.floor) == Ride::Hang).then(|| R::new(x - 1.0, y, 2.0, (s.sand(x) - y).max(0.0)));
         let (r, name) = (r + reach, name.filter(|n| n.side != Side::In).map(|n| Thing::name_box(n, x, y, r + reach)));
         let mut ends = [x - r, y - r, x + r, y + r];
-        for b in name.iter().chain(&line) {
+        if let Some(b) = &name {
             ends = [ends[0].min(b.x), ends[1].min(b.y), ends[2].max(b.right()), ends[3].max(b.bottom())];
         }
-        Room { x, y, r, name, line, ends }
+        Room { x, y, r, name, ends }
     }
     fn left(&self, t: f64) -> f64 {
         let mut l = [&self.x, &self.y, &self.r, &self.a, &self.amp, &self.name_a].map(|w| w.left(t)).into_iter().fold(0.0, f64::max);
@@ -501,7 +715,7 @@ impl Thing {
         if self.was.is_some() {
             l = l.max(self.since + 1.0 - t);
         }
-        l.max(self.line + 1.6 - t)
+        l
     }
 }
 
@@ -519,8 +733,9 @@ impl Water {
     #[allow(clippy::too_many_arguments)]
     pub fn take(&mut self, g: &Gfx, progs: &[Prog], r: R, k: f32, t: f64, floor: bool, still: bool) {
         let k = if k > 0.0 { k } else { 1.0 };
-        let sea = Sea::of(r.w, r.h, floor, still, k);
-        let was = std::mem::replace(&mut self.sea, sea);
+        let mut sea = Sea::of(r.w, r.h, floor, still, k);
+        let was = self.sea;
+        self.sea = sea;
         self.put(r, k);
         self.planned.set(None);
         if !self.begun || was.floor != floor {
@@ -531,17 +746,10 @@ impl Water {
         // (the specks of what is paused, as they were)
         let lay: HashSet<String> = self.specks.iter().filter(|x| x.a.to > 0.0 && x.level == Level::Paused).map(|x| x.key.clone()).collect();
         // another size of the tile: everything is where it was, seen from its corner, and at once
-        let now = !self.begun || still || (was.w, was.h) != (sea.w, sea.h);
-        if self.begun && (was.w, was.h) != (sea.w, sea.h) {
-            let (fx, fy) = ((sea.w - sea.side()) / (was.w - was.side()).max(1.0), sea.h / was.h.max(1.0));
-            for x in &mut self.things {
-                (x.x, x.y) = (Way::at_rest(x.x.to * fx, GO), Way::at_rest(x.y.to * fy, GO));
-            }
-            self.specks.clear();
-        }
+        let size = (was.w, was.h) != (sea.w, sea.h);
+        let now = !self.begun || still || size;
         self.things.retain(|x| !still && (x.a.to > 0.0 || x.a.left(t) > 0.0) || still && x.a.to > 0.0);
         self.specks.retain(|x| !still && (x.a.to > 0.0 || x.a.left(t) > 0.0) || still && x.a.to > 0.0);
-
         let mut all: Vec<Want> = Vec::new();
         for p in progs {
             let mut by: [Vec<&Block>; 5] = Default::default();
@@ -573,10 +781,102 @@ impl Water {
             best.push(first);
             chosen.extend(v.into_iter().take(sea.most(l)));
         }
+        // the layers, as high as all of these need
+        let mut crowd = Crowd::default();
+        for (i, w) in all.iter().enumerate() {
+            let l = w.level as usize;
+            crowd.n[l] += w.blocks.len();
+            crowd.over += if l == 0 && !chosen.contains(&i) { w.blocks.len() } else { 0 };
+            if chosen.contains(&i) {
+                crowd.r[l] = crowd.r[l].max(self.first_size(w));
+            }
+        }
+        crowd.over = crowd.over.saturating_sub(sea.bead().1);
+        sea.lay(&crowd, self.begun.then_some(&was));
+        self.sea = sea;
+        self.shore.go(&sea, t, now);
+        if self.begun {
+            self.relay(&was, size, t, now);
+        }
+        // (one that found no room among the same ones has none now: it is no bubble one time and a speck the next)
+        let among = {
+            let mut ids: Vec<String> = chosen.iter().map(|i| id_of(&all[*i].p.key, all[*i].level)).collect();
+            ids.sort();
+            number_of((ids, sea.zone.map(|z| (z.0.to_bits(), z.1.to_bits())), sea.w.to_bits(), sea.h.to_bits(), k.to_bits()))
+        };
+        if self.full.0 != among {
+            self.full = (among, HashSet::new());
+        }
+        chosen.retain(|i| best.contains(i) || !self.full.1.contains(&id_of(&all[*i].p.key, all[*i].level)));
+        let tried = chosen.clone();
         self.bubbles(g, &all, &mut chosen, &best, t, now);
+        // (a new picture is as the next reading would have it: who came first takes what the later ones left)
+        for _ in 0..if now { 3 } else { 0 } {
+            self.bubbles(g, &all, &mut chosen, &best, t, now);
+        }
+        self.full.1 = tried.into_iter().filter(|i| !chosen.contains(i)).map(|i| id_of(&all[i].p.key, all[i].level)).chain(self.full.1.drain()).collect();
         let bubbles: HashSet<usize> = chosen.into_iter().collect();
         self.dust(all.iter().enumerate().filter(|(i, _)| !bubbles.contains(i)).flat_map(|(_, w)| w.blocks.iter().map(|b| (*b, w.p, w.level))).collect(), t, now);
         self.begun = true;
+    }
+    /// The layers are others: all that is in them goes along, each in its place of its layer.
+    fn relay(&mut self, was: &Sea, size: bool, t: f64, now: bool) {
+        let s = self.sea;
+        if !size && (was.zone, was.top, was.bed) == (s.zone, s.top, s.bed) {
+            return;
+        }
+        for x in self.things.iter_mut().filter(|x| x.a.to > 0.0) {
+            if size {
+                let ((a, b), (c, d)) = (was.ends(x.level), s.ends(x.level));
+                x.x = Way::at_rest(c + (x.x.to - a) * (d - c) / (b - a).max(1.0), GO);
+            }
+            let y = match x.level {
+                Level::First => s.top + DIP * x.r.to,
+                Level::Paused if s.floor => s.stands(x.x.to, x.r.to),
+                l => s.moved(was, l, x.y.to),
+            };
+            x.y.go(y, t, now);
+        }
+        if size {
+            return self.specks.clear();
+        }
+        // (the specks are one picture for many: it goes with its layer and fades into that of their new places)
+        let mut new = Vec::new();
+        for x in self.specks.iter_mut().filter(|x| x.a.to > 0.0) {
+            let l = x.level as usize;
+            let (y, by) = if x.group == BEAD {
+                x.y.go(s.top, t, now);
+                continue;
+            } else if x.level == Level::Paused && s.floor {
+                (x.y.to + s.bed - was.bed, s.bed - was.bed)
+            } else if x.level == Level::First && !(s.over && was.over) {
+                (x.y.to + s.top - was.top, s.top - was.top)
+            } else {
+                // (the upper and the lower half of a layer go by another way)
+                let (a, b) = was.zone[l];
+                let mid = mix(a, b, if x.y.to < (a + b) / 2.0 { 0.25 } else { 0.75 });
+                (s.moved(was, x.level, x.y.to).round(), s.moved(was, x.level, mid) - mid)
+            };
+            if now {
+                x.y = Way::at_rest(y, GO);
+                x.group = s.group(&x.key, x.level, x.x.to, y);
+                continue;
+            }
+            if (by, y) == (0.0, x.y.to) {
+                continue;
+            }
+            let mut n = x.clone();
+            self.dots += 1;
+            (n.n, n.y, n.a, n.lift) = (self.dots, Way::at_rest(y, GO), Way::at_rest(0.0, FADE), Way::at_rest(-by, GO));
+            n.a.go(1.0, t, false);
+            n.lift.go(0.0, t, false);
+            let group = s.group(&x.key, x.level, x.x.to, y);
+            (n.from, n.group, n.turn) = (group, group, Way::at_rest(1.0, GO));
+            new.push(n);
+            x.a.go(0.0, t, false);
+            x.lift.go(by, t, false);
+        }
+        self.specks.extend(new);
     }
 
     /// The bubbles: who stays, who changes its depth, who is new and who goes. Whoever finds no room leaves `chosen`, but never
@@ -618,7 +918,7 @@ impl Water {
         // (then the second of each level, the third of each: where there is little room every level has some)
         let nth = |i: usize| chosen.iter().filter(|o| all[**o].level == all[i].level).position(|o| *o == i).unwrap_or(0);
         order.sort_by_key(|x| (rank(x.1), if rank(x.1) == 3 { nth(x.1) } else { 0 }));
-        let mut taken: Vec<Room> = Vec::new();
+        let mut taken: Vec<Room> = self.said(g);
         let mut out: Vec<usize> = Vec::new();
         let (big, order): (Vec<_>, Vec<_>) = order.into_iter().partition(|x| rank(x.1) < 2);
         for ((j, i), p) in big.iter().zip(self.reserve(g, &big, all)) {
@@ -651,6 +951,14 @@ impl Water {
             self.things.retain(|x| x.a.to > 0.0);
         }
     }
+    /// The words that stand in the way of names: in "Sea floor" the other layers go on over and under them.
+    fn said(&self, g: &Gfx) -> Vec<Room> {
+        let s = &self.sea;
+        Level::ALL.into_iter().filter(|l| s.floor && s.says(*l)).map(|l| {
+            let w = self.width(g, l.word());
+            Room::of_word(R::new(s.w - 5.0 - w, s.word(l) - NAME_H / 2.0, w, NAME_H))
+        }).collect()
+    }
     /// The places of the biggest of each level, which are always there. Each first gets the least there is of it: a bubble, or a
     /// stone, with the first letters of its name, and these are fitted together before one of them gets more. Then one after the
     /// other gets as much of its size and of its name as the places of the others leave.
@@ -660,7 +968,8 @@ impl Water {
         let size = |k: usize| big[k].0.map_or_else(|| self.first_size(&all[big[k].1]), |j| self.radius(&self.things[j], &all[big[k].1]));
         let from = |k: usize| big[k].0.map(|j| (self.things[j].x.to, self.things[j].y.to));
         let mut at: Vec<Option<Place>> = vec![None; n];
-        let others = |at: &[Option<Place>], k: usize| at.iter().enumerate().filter(|x| x.0 != k).filter_map(|x| x.1.as_ref()).map(|p| p.room).collect::<Vec<Room>>();
+        let said = self.said(g);
+        let others = |at: &[Option<Place>], k: usize| at.iter().enumerate().filter(|x| x.0 != k).filter_map(|x| x.1.as_ref()).map(|p| p.room).chain(said.iter().copied()).collect::<Vec<Room>>();
         // whoever can stay as it is does
         for k in 0..n {
             at[k] = big[k].0.and_then(|j| self.stay(g, j, &all[big[k].1], &others(&at, k)));
@@ -771,7 +1080,7 @@ impl Water {
     fn first_size(&self, w: &Want) -> f32 {
         let s = &self.sea;
         let r = (s.size(w.load) * 2.0).round() / 2.0;
-        // (a stone has its use from before, or none: never too small for its mark)
+        // (a paused one has its use from before, or none: never too small for its mark)
         if w.level == Level::Paused { within(r, 8.5 * s.big, 0.13 * s.h) } else { r }
     }
     /// Its size, the one it has as long as the new one is nearly the same.
@@ -779,41 +1088,42 @@ impl Water {
         let r = self.first_size(w);
         if (r - x.r.to).abs() < 0.04 * x.r.to + 0.6 { x.r.to } else { r }
     }
-    /// The biggest it can be at its depth.
+    /// The biggest it can be in its layer.
     fn cap(&self, l: Level, side: Option<Side>, r: f32) -> f32 {
         let s = &self.sea;
-        let c = s.crest();
-        match (s.floor, l, side) {
-            (true, Level::First, Some(Side::Above)) => r.min((s.top - c - NAME_H - 4.0) / 1.45),
-            (true, Level::First, _) => r.min((s.top - c - 2.0) / 1.45),
-            (false, Level::First, Some(Side::Under)) => r.min((s.top - c - NAME_H - 6.0) / 2.0),
-            (false, Level::First, _) => r.min((s.top - c - 5.0) / 2.0),
-            _ => r,
-        }
+        let high = s.zone[l as usize].1 - s.zone[l as usize].0;
+        let most = match (l, side) {
+            (Level::First, Some(Side::Above)) => r.min((s.top - s.crest() - NAME_H - 4.0) / (1.0 - DIP)),
+            (Level::First, _) => r.min((s.top - s.crest() - 2.0) / (1.0 - DIP)),
+            (Level::Paused, _) if s.floor => r,
+            (Level::Paused, _) => r.min(((high - if matches!(side, Some(Side::Under | Side::Above)) { NAME_H + 2.0 } else { 0.0 }) / 2.0).max(8.0 * s.big)),
+            (_, Some(Side::Under | Side::Above)) => r.min(((high - NAME_H - 2.0) / 2.0 - 1.0).max(4.0)),
+            _ => r.min((high / 2.0 - 1.0).max(4.0)),
+        };
+        // (in halves of a point: the same at every reading)
+        (most * 2.0).floor() / 2.0
     }
     /// Where the middle of a bubble of this level can be: the least and the most.
     fn band(&self, l: Level, r: f32, amp: f32, side: Option<Side>) -> (f32, f32) {
         let s = &self.sea;
-        let c = s.crest();
         let (above, under) = (if side == Some(Side::Above) { NAME_H + 3.0 } else { 0.0 }, if side == Some(Side::Under) { NAME_H + 2.0 } else { 0.0 });
-        let least = s.top + c + 3.0 + r + amp + above;
-        let bottom = if s.floor { s.deep[4] - 4.0 } else { s.h - 2.0 } - r - amp - under;
-        let half = |a: usize, b: usize| (s.deep[a] + s.deep[b]) / 2.0;
-        match (s.floor, l) {
-            (true, Level::First) => (s.top - 0.45 * r, s.top - 0.45 * r),
-            (_, Level::Paused) => (s.stands(0.0, r), s.stands(0.0, r)),
-            (true, Level::Normal) => (least, bottom.min(half(1, 2).max(least))),
-            (true, _) => (least.max(half(1, 2) - 2.0), (s.deep[4] - 9.0 - r - amp).min(s.deep[l as usize] + 6.0)),
-            (false, Level::First) => (r + amp + 1.0, s.top - c - 2.0 - r - amp - under),
-            (false, Level::Normal) => (least, bottom.min(half(1, 2).max(least))),
-            (false, Level::Lowered) => (least.max(half(1, 2)), bottom.min(half(2, 3))),
-            (false, Level::Slowed) => (least.max(half(2, 3)), bottom.min(half(3, 4))),
+        let (from, to) = s.zone[l as usize];
+        match l {
+            Level::First => (s.top + DIP * r, s.top + DIP * r),
+            Level::Paused if s.floor => (s.stands(0.0, r), s.stands(0.0, r)),
+            _ => {
+                let (a, b) = (from + r + amp + above, to - r - amp - under);
+                // (one that is higher than its layer is in the middle of it)
+                if a <= b { (a, b) } else { ((a + b) / 2.0, (a + b) / 2.0) }
+            }
         }
     }
     fn amp(&self, w: &Want) -> f32 {
         let a = 0.7 + 1.7 * (w.load / 0.2).sqrt().min(1.0);
         let a = match w.level {
             Level::Paused => 0.0,
+            // (the current takes all of them the same way: this is what is left between two)
+            _ if !self.sea.floor => 1.4,
             Level::Slowed => 0.4,
             _ => a,
         };
@@ -829,17 +1139,18 @@ impl Water {
     fn sides(&self, l: Level) -> &'static [Side] {
         let s = &self.sea;
         match (s.floor, l) {
-            // (in the middle of a stone is its mark)
+            // (in the middle of a paused one is its mark)
             (_, Level::Paused) if s.low() => &[],
-            (true, Level::Paused) => &[Side::Above, Side::Right],
-            (false, Level::Paused) => &[Side::Right, Side::Above],
             _ if s.low() => &[Side::In],
-            (true, Level::First) => &[Side::In, Side::Above],
-            (true, Level::Normal) => &[Side::In, Side::Under, Side::Above],
-            (true, _) => &[Side::In, Side::Above],
-            (false, Level::First) => &[Side::In, Side::Right, Side::Under],
-            // (never beside it: there it would be between two)
-            (false, _) => &[Side::In, Side::Under, Side::Above],
+            (_, Level::First) => &[Side::Above],
+            (true, Level::Paused) if s.small() => &[Side::Right, Side::Above],
+            (false, Level::Paused) if s.small() => &[Side::Right],
+            (_, Level::Paused) => &[Side::Under, Side::Right, Side::Above],
+            (_, Level::Slowed) => &[Side::In, Side::Right],
+            (_, Level::Lowered) if s.small() => &[Side::In, Side::Right],
+            (_, Level::Normal) if s.small() => &[Side::In, Side::Right, Side::Under],
+            (true, Level::Lowered) => &[Side::In, Side::Above, Side::Under],
+            _ => &[Side::In, Side::Under, Side::Above],
         }
     }
     /// What is written at it: its name, at a stone with the number of its processes.
@@ -850,8 +1161,9 @@ impl Water {
         if w.level == Level::Paused && w.blocks.len() > 1 { format!(" {}", w.blocks.len()) } else { String::new() }
     }
     /// The most a name takes: a longer one would leave the biggest of the other depths no room.
-    fn widest(&self) -> f32 {
-        (0.45 * (self.sea.w - self.sea.side())).max(130.0)
+    fn widest(&self, l: Level) -> f32 {
+        let (a, b) = self.sea.ends(l);
+        (0.45 * (b - a)).max(130.0)
     }
     /// The ways to shorten that, each with its width, from the shortest on: three or more letters, three dots, and the
     /// number.
@@ -861,9 +1173,8 @@ impl Water {
         ends.take(40).skip(2).map(|i| format!("{}{DOTS}{tail}", w.p.name[..i].trim_end())).map(|t| (self.width(g, &t), t)).take_while(|x| x.0 < full).map(|(w, t)| (t, w)).collect()
     }
     /// Its name fits there. `spare`: more room than needed, for one that is not there yet.
-    fn fits(side: Side, w: f32, r: f32, l: Level, floor: bool, spare: f32) -> bool {
-        // (in the waves the lower part of a bubble is under water: the name stays over that)
-        side != Side::In || chord(r) >= w + spare && !(floor && l == Level::First && r < 17.0)
+    fn fits(side: Side, w: f32, r: f32, spare: f32) -> bool {
+        side != Side::In || chord(r) >= w + spare
     }
     fn width(&self, g: &Gfx, t: &str) -> f32 {
         if let Some(w) = self.wide.borrow().get(t) {
@@ -886,13 +1197,13 @@ impl Water {
         // (it got big enough for its name: the name goes inside, the bubble stays)
         let title = Water::title(w);
         let wide = self.width(g, &title);
-        let inside = side != Some(Side::In) && self.sides(w.level).contains(&Side::In) && Water::fits(Side::In, wide, r, w.level, s.floor, if side.is_none() { 3.0 } else { 6.0 });
+        let inside = side != Some(Side::In) && self.sides(w.level).contains(&Side::In) && Water::fits(Side::In, wide, r, if side.is_none() { 3.0 } else { 6.0 });
         // (a shortened name stays as it is, until all of it has room without anybody making way)
         let short = x.name.as_ref().filter(|n| !inside && n.text != title && n.text.contains(DOTS) && !w.p.name.contains(DOTS));
         if let Some(n) = short {
             let all = Name { text: title.clone(), side: n.side, w: wide };
             let others = || self.things.iter().filter(|o| !std::ptr::eq(*o, x) && o.a.to > 0.0).map(|o| self.room_of(o));
-            if n.side != Side::In && wide <= self.widest() && self.sides(w.level).contains(&n.side) {
+            if n.side != Side::In && wide <= self.widest(w.level) && self.sides(w.level).contains(&n.side) {
                 if let Some(p) = self.still(x, w, r, amp, Some(all), taken).filter(|p| !others().any(|o| o.meets(&p.room))) {
                     return Some(p);
                 }
@@ -902,11 +1213,11 @@ impl Water {
             _ if inside => Some(Name { text: title, side: Side::In, w: wide }),
             Some(n) if short.is_some() => {
                 let (text, wide) = self.cuts(g, w).into_iter().rev().find(|c| c.1 <= n.w)?;
-                (if n.side == Side::In { Water::fits(n.side, wide, r, w.level, s.floor, 0.0) } else { self.sides(w.level).contains(&n.side) }).then_some(Name { text, side: n.side, w: wide })
+                (if n.side == Side::In { Water::fits(n.side, wide, r, 0.0) } else { self.sides(w.level).contains(&n.side) }).then_some(Name { text, side: n.side, w: wide })
             }
             Some(n) => {
                 let n = Name { text: title, side: n.side, w: wide };
-                (if n.side == Side::In { Water::fits(n.side, n.w, r, w.level, s.floor, 0.0) } else { self.sides(w.level).contains(&n.side) }).then_some(n)
+                (if n.side == Side::In { Water::fits(n.side, n.w, r, 0.0) } else { self.sides(w.level).contains(&n.side) }).then_some(n)
             }
             None => None,
         };
@@ -918,11 +1229,11 @@ impl Water {
         let r = self.cap(w.level, name.as_ref().map(|n| n.side), size);
         self.still(x, w, r, amp, name, taken)
     }
-    /// How high the middle of one of this size is: in the waves and at the bottom that follows from the size.
+    /// How high the middle of one of this size is: in the waves and in the sand that follows from the size.
     fn height(&self, l: Level, x: f32, y: f32, r: f32) -> f32 {
-        match Thing::ride(l, self.sea.floor) {
-            Ride::Wave => self.sea.top - 0.45 * r,
-            _ if l == Level::Paused => self.sea.stands(x, r),
+        match l {
+            Level::First => self.sea.top + DIP * r,
+            Level::Paused if self.sea.floor => self.sea.stands(x, r),
             _ => y,
         }
     }
@@ -930,16 +1241,15 @@ impl Water {
     fn still(&self, x: &Thing, w: &Want, r: f32, amp: f32, name: Option<Name>, taken: &[Room]) -> Option<Place> {
         let (lo, hi) = self.band(w.level, r, amp, name.as_ref().map(|n| n.side));
         let (x, y) = (x.x.to, self.height(w.level, x.x.to, x.y.to, r));
-        if w.level != Level::Paused && (y < lo - 0.6 || y > hi.max(lo) + 0.6) {
-            return None;
-        }
+        let stone = w.level == Level::Paused && self.sea.floor;
+        // (a little out of its layer, as after a change of its size: it goes back there)
+        let y = if stone || y >= lo - 4.0 && y <= hi + 4.0 { if stone { y } else { within(y, lo, hi) } } else { return None };
         let room = Thing::room(w.level, x, y, r, amp, name.as_ref(), &self.sea);
-        (self.inside(&room) && !taken.iter().any(|o| o.meets(&room))).then_some(Place { x, y, r, name, room })
+        (self.inside(w.level, &room) && !taken.iter().any(|o| o.meets(&room))).then_some(Place { x, y, r, name, room })
     }
-    fn inside(&self, o: &Room) -> bool {
-        let s = &self.sea;
-        let right = s.w - s.side();
-        o.x - o.r >= 1.0 && o.x + o.r <= right && o.name.is_none_or(|n| n.x >= 2.0 && n.right() <= right && n.y >= 0.0 && n.bottom() <= s.h - 1.0)
+    fn inside(&self, l: Level, o: &Room) -> bool {
+        let (left, right) = self.sea.ends(l);
+        o.x - o.r >= left && o.x + o.r <= right && o.y - o.r >= -0.5 && o.y + o.r <= self.sea.h + 0.5 && o.name.is_none_or(|n| n.x >= left + 1.0 && n.right() <= right && n.y >= 0.0 && n.bottom() <= self.sea.h - 1.0)
     }
     /// Its size and smaller ones, a few at most. (A stone is not made smaller than its mark needs.)
     fn sizes(&self, w: &Want, r: f32, n: i32) -> Vec<f32> {
@@ -955,15 +1265,12 @@ impl Water {
         if self.sea.low() {
             return self.sizes(w, r, 5).into_iter().flat_map(|r| [(r, How::Full), (r, How::Short(64.0)), (r, How::Bare)]).filter(|x| most || !matches!(x.1, How::Short(_))).collect();
         }
-        let full = self.width(g, &Water::title(w)) <= self.widest();
+        let full = self.width(g, &Water::title(w)) <= self.widest(w.level);
         let mut v: Vec<(f32, How)> = self.sizes(w, r, 5).into_iter().filter(|_| full).map(|r| (r, How::Full)).collect();
         if most || stone {
             v.extend(self.sizes(w, r, 8).into_iter().flat_map(|r| [How::Short(120.0), How::Short(90.0), How::Short(64.0), How::Least].map(|h| (r, h))));
         } else {
             v.extend(self.sizes(w, r, 3).into_iter().step_by(2).flat_map(|r| [90.0, 64.0, 44.0].map(|w| (r, How::Short(w)))));
-        }
-        if stone {
-            v.push((r, How::Bare));
         }
         v
     }
@@ -981,25 +1288,30 @@ impl Water {
         }
         let title = Water::title(w);
         let wide = self.width(g, &title);
-        let right = s.w - s.side();
-        let ride = Thing::ride(w.level, s.floor);
-        // where it would like to be
-        let like = wish.like.unwrap_or_else(|| match (wish.from, ride) {
-            (Some(f), _) => f.0,
-            (_, Ride::Wave) => 24.0 + (wish.spread as f32 * 0.618 + 0.21).fract() * (right - 48.0),
-            (_, Ride::Hang) if w.level == Level::Slowed => right - 56.0,
-            (_, Ride::Hang) => 34.0 + 74.0 * wish.spread as f32 * (right / 372.0).max(0.8),
-            _ if w.level == Level::Paused => (0.7 + [0.0, -0.4, 0.2, -0.2, -0.6][wish.spread % 5]) * right,
-            // (left and right of the middle in turns)
-            _ => right / 2.0 + [0.0, -0.27, 0.27, -0.12, 0.14, -0.4, 0.4][wish.spread % 7] * right,
-        });
-        let y = wish.from.filter(|_| ride == Ride::Bob || ride == Ride::Hang).map_or(s.deep[w.level as usize], |f| f.1);
+        let (left, right) = s.ends(w.level);
+        let z = s.zone[w.level as usize];
+        // where it would like to be: the biggest in the middle, the others around it; what is held back from the left on
+        const AROUND: [(f32, f32); 7] = [(0.0, 0.46), (0.3, 0.3), (-0.3, 0.27), (-0.36, 0.74), (0.33, 0.76), (-0.13, 0.85), (0.43, 0.52)];
+        let (ax, ay) = AROUND[wish.spread % 7];
+        let along = |from: f32, by: f32| left + (from + by * wish.spread as f32) * ((right - left) / 250.0).max(0.8);
+        let like = wish.like.unwrap_or_else(|| wish.from.map_or_else(|| match w.level {
+            Level::First => left + (wish.spread as f32 * 0.382 + 0.17).fract() * (right - left),
+            Level::Normal => mix(left, right, 0.5 + ax),
+            Level::Lowered => along(30.0, 68.0),
+            Level::Slowed => along(22.0, 76.0),
+            Level::Paused => along(30.0, 65.0),
+        }, |f| f.0));
+        let y = wish.from.map_or_else(|| mix(z.0, z.1, match w.level {
+            Level::Normal => ay,
+            Level::Lowered => [0.42, 0.56, 0.36, 0.64][wish.spread % 4],
+            _ => 0.5,
+        }), |f| f.1);
         let cuts = std::cell::OnceCell::new();
         for (size, how) in ways {
             let mut best: Option<(f32, Place)> = None;
             let sides: Vec<Option<Side>> = if *how == How::Bare { vec![None] } else { self.sides(w.level).iter().map(|x| Some(*x)).collect() };
             for (n, side) in sides.into_iter().enumerate() {
-                let size = ((self.cap(w.level, side, *size)) * 2.0).floor() / 2.0;
+                let size = self.cap(w.level, side, *size);
                 let full = || side.map(|side| Name { text: title.clone(), side, w: wide });
                 let cuts = || cuts.get_or_init(|| self.cuts(g, w));
                 let cut = |c: &(String, f32)| side.map(|side| Name { text: c.0.clone(), side, w: c.1 });
@@ -1016,11 +1328,11 @@ impl Water {
                         cut(c)
                     }
                 };
-                if size < 3.0 || name.as_ref().is_some_and(|n| !Water::fits(n.side, n.w, size, w.level, s.floor, 2.0)) {
+                if size < 3.0 || name.as_ref().is_some_and(|n| !Water::fits(n.side, n.w, size, 2.0)) {
                     continue;
                 }
                 let less = best.as_ref().map_or(f32::INFINITY, |b| b.0);
-                if let Some(b) = self.nearest(w.level, size, amp, name, (like, y, if wish.like.is_some() { 0.0 } else { 0.3 }), n as f32 * 1.5, less, taken, others) {
+                if let Some(b) = self.nearest(w.level, size, amp, name, (like, y, if wish.like.is_some() { 0.0 } else { 0.3 }), n as f32 * if w.level == Level::Paused { 12.0 } else { 1.5 }, less, taken, others) {
                     best = Some(b);
                 }
                 if side == Some(Side::In) && best.is_some() {
@@ -1043,7 +1355,7 @@ impl Water {
         if hi < lo - 0.01 {
             return None;
         }
-        let stone = l == Level::Paused;
+        let stone = l == Level::Paused && s.floor;
         let want = if stone { lo } else { within(want, lo, hi) };
         // (the rows from the wanted one on, up and down in turns)
         let step = 4.0 * s.big;
@@ -1059,17 +1371,17 @@ impl Water {
                 break;
             }
             // (on the sand a stone is higher here and lower there: what it takes in its row is as high as all of that)
-            let (up, down) = if stone && s.floor { (s.deep[4] - 4.5 - 0.8 * r, s.deep[4] + 4.5 - 0.8 * r) } else { (y, y) };
+            let (up, down) = if stone { (s.bed - 4.5 - s.sunk(r), s.bed + 4.5 - s.sunk(r)) } else { (y, y) };
             let me = Thing::room(l, 0.0, y, r, amp, name.as_ref(), s);
-            let ends = (me.ends[0].min(me.name.map_or(0.0, |n| n.x - 1.0)), me.ends[2]);
-            let (from, to) = ((1.0 - ends.0).ceil(), (s.w - s.side() - ends.1).floor());
+            let (left, right) = s.ends(l);
+            let (from, to) = ((left - me.ends[0].min(me.name.map_or(0.0, |n| n.x - 1.0))).ceil(), (right - me.ends[2]).floor());
             // at first where nobody has to go, then where only those that are sure are not in its way
             for (all, more) in [(true, 0.0), (false, 30.0)] {
                 if !all && others.is_empty() || base + more >= less {
                     continue;
                 }
                 bars.clear();
-                taken.iter().chain(others.iter().filter(|_| all)).for_each(|o| me.bars(o, (up - y, down - y), s, &mut bars));
+                taken.iter().chain(others.iter().filter(|_| all)).for_each(|o| me.bars(o, (up - y, down - y), &mut bars));
                 let start = within(like.round(), from, to);
                 let go = |right: bool| {
                     let mut x = start;
@@ -1082,7 +1394,7 @@ impl Water {
                     let y = if stone { s.stands(x, r) } else { y };
                     let room = Thing::room(l, x, y, r, amp, name.as_ref(), s);
                     let cost = base + (x - like).abs() * 0.12 + if all { 0.0 } else { 30.0 * others.iter().filter(|o| o.meets(&room)).count() as f32 };
-                    if cost < less && self.inside(&room) && !taken.iter().any(|o| o.meets(&room)) {
+                    if cost < less && self.inside(l, &room) && !taken.iter().any(|o| o.meets(&room)) {
                         less = cost;
                         best = Some((cost, Place { x, y, r, name: name.clone(), room }));
                     }
@@ -1096,22 +1408,14 @@ impl Water {
         Thing {
             ph: chance(&w.p.key, 1) * std::f32::consts::TAU, twice: chance(&w.p.key, 2) > 0.5, id, prog: w.p.key.clone(), level: w.level, job: w.p.job, load: w.load,
             x: Way::at_rest(x, GO), y: Way::at_rest(y, GO), r: Way::at_rest(r, GO), a: Way::at_rest(0.0, FADE), due: self.first_size(w), amp: Way::at_rest(self.amp(w), GO),
-            was: None, since: f64::MIN / 4.0, name: None, name_a: Way::at_rest(0.0, FADE), old_name: None, line: f64::MIN / 4.0, old_line: None,
+            was: None, since: f64::MIN / 4.0, name: None, name_a: Way::at_rest(0.0, FADE), old_name: None,
         }
     }
     /// It goes to its place, gets its size, its colour and its name.
     fn set(&mut self, j: usize, w: &Want, p: Place, t: f64, now: bool) {
-        let (s, amp, Place { x, y, r, name, .. }) = (self.sea, self.bobs(&self.things[j], w), p);
+        let (amp, Place { x, y, r, name, .. }) = (self.bobs(&self.things[j], w), p);
         let o = &mut self.things[j];
         let fresh = o.a.to == 0.0 && o.a.left(t) == 0.0;
-        // (a line that stood goes, and a new one comes when the bubble is there)
-        if s.floor && !now && !fresh && ((o.x.to - x).abs() > 0.4 || (o.y.to - y).abs() > 0.4 || o.level != w.level) {
-            o.old_line = (Thing::ride(o.level, true) == Ride::Hang && t > o.line + 1.2).then_some((o.x.to, o.y.to, t));
-            o.line = t;
-        }
-        if now {
-            (o.old_line, o.line) = (None, f64::MIN / 4.0);
-        }
         if o.level != w.level || (o.r.to - r).abs() > 0.01 {
             o.was = (!now && !fresh).then_some((o.level, o.r.to));
             o.since = if now || fresh { f64::MIN / 4.0 } else { t };
@@ -1140,32 +1444,75 @@ impl Water {
     /// Every other process: a speck that keeps its place, and gives way to a bubble.
     fn dust(&mut self, all: Vec<(&Block, &Prog, Level)>, t: f64, now: bool) {
         let s = self.sea;
-        let rooms: Vec<Room> = self.things.iter().filter(|x| x.a.to > 0.0).map(|x| Thing::room(x.level, x.x.to, x.y.to, x.r.to, x.amp.to, x.name.as_ref(), &s)).collect();
-        let free = |x: f32, y: f32| !rooms.iter().any(|o| (o.x - x).hypot(o.y - y) < o.r + 3.5 || o.name.is_some_and(|n| n.grown(2.5).has(x, y)));
+        let rooms: Vec<(Level, Room)> = self.things.iter().filter(|x| x.a.to > 0.0).map(|x| (x.level, self.room_of(x))).collect();
+        let (bead, beads) = s.bead();
+        let free = |group: u8, x: f32, y: f32| !rooms.iter().any(|(l, o)| if group == BEAD {
+            *l == Level::First && (o.x - x).abs() < o.r - s.crest() + bead + 2.0
+        } else {
+            (o.x - x).hypot(o.y - y) < o.r + 3.5 || o.name.is_some_and(|n| n.grown(3.5).has(x, y))
+        });
         let mut had: HashMap<String, usize> = self.specks.iter().enumerate().filter(|x| x.1.a.to > 0.0).map(|(i, x)| (x.key.clone(), i)).collect();
-        let mut moving = 0;
+        // whoever can stay where it is stays; the others get a place beside those, one that is not on another speck if there is one
+        let mut row: Vec<f32> = Vec::new();
+        let mut cells: HashSet<(i32, i32)> = HashSet::new();
+        let wide = 5.0 * s.big;
+        let cell = |x: f32, y: f32| ((x / wide) as i32, (y / wide) as i32);
+        let alone = |cells: &HashSet<(i32, i32)>, x: f32, y: f32| {
+            let (a, b) = cell(x, y);
+            (-1..=1).all(|i| (-1..=1).all(|k| !cells.contains(&(a + i, b + k))))
+        };
+        let mut rest = Vec::new();
         for (b, p, l) in all {
             let i = had.remove(&b.key);
             if let Some(o) = i.map(|i| &mut self.specks[i]) {
                 o.job = p.job;
-                if o.level == l && free(o.x.to, o.y.to) {
+                if o.level == l && free(o.group, o.x.to, o.y.to) {
+                    if o.group == BEAD {
+                        row.push(o.x.to);
+                    } else {
+                        cells.insert(cell(o.x.to, o.y.to));
+                    }
                     continue;
                 }
             }
-            // (where there is hardly any room left: the next free place beside one of the first few)
-            let beside = || {
-                let right = s.w - s.side() - 6.0;
-                (1..(right / 2.0) as i32).flat_map(|i| [-2.0 * i as f32, 2.0 * i as f32]).find_map(|off| {
-                    (0..8).map(|n| Water::lies(&s, &b.key, l, n)).map(|(x, y)| (x + off, if s.floor && l == Level::Paused { s.sand(x + off) - 1.0 } else { y })).find(|(x, y)| *x >= 4.0 && *x <= right && free(*x, *y))
-                })
+            rest.push((b, p, l, i));
+        }
+        let mut moving = 0;
+        for (b, p, l, i) in rest {
+            // (in the surface there is only room beside each other)
+            let (left, right) = s.row();
+            let bare = |x: &f32| *x >= left + bead && *x <= right - bead && free(BEAD, *x, s.top) && row.iter().all(|o| (o - x).abs() >= 2.0 * bead + 2.5);
+            let inside = if l == Level::First && row.len() < beads {
+                let first = mix(left + bead, right - bead, chance(&b.key, 10)).round();
+                (0..right as i32).flat_map(|i| [first + i as f32, first - i as f32]).find(bare)
+            } else {
+                None
             };
-            let (x, y) = (0..40).map(|n| Water::lies(&s, &b.key, l, n)).find(|(x, y)| free(*x, *y)).or_else(beside).unwrap_or_else(|| Water::lies(&s, &b.key, l, 0));
+            let group = if inside.is_some() { BEAD } else { 0 };
+            let (x, y) = inside.map(|x| (x, s.top)).unwrap_or_else(|| {
+                let on = |x: f32, y: f32| free(0, x, y);
+                // (where there is hardly any room left: the next free place beside one of the first few)
+                let beside = || {
+                    let (left, right) = (s.ends(l).0 + 3.0, s.ends(l).1 - 4.0);
+                    (1..(right / 2.0) as i32).flat_map(|i| [-2.0 * i as f32, 2.0 * i as f32]).find_map(|off| {
+                        (0..8).map(|n| Water::lies(&s, &b.key, l, n)).map(|(x, y)| (x + off, if s.floor && l == Level::Paused { s.sand(x + off) - 1.0 } else { y })).find(|(x, y)| *x >= left && *x <= right && on(*x, *y))
+                    })
+                };
+                let at = |n: u32| Water::lies(&s, &b.key, l, n);
+                (0..20).map(at).find(|(x, y)| alone(&cells, *x, *y) && on(*x, *y)).or_else(|| (0..30).map(at).find(|(x, y)| !cells.contains(&cell(*x, *y)) && on(*x, *y))).or_else(|| (0..40).map(at).find(|(x, y)| on(*x, *y))).or_else(beside).unwrap_or_else(|| at(0))
+            });
+            let group = if group == BEAD { row.push(x); BEAD } else { cells.insert(cell(x, y)); s.group(&b.key, l, x, y) };
             // (a few of them are seen on their way; of many that change at once each fades to its new place)
-            if let Some(i) = i.filter(|_| moving < 16 && !now) {
+            let near = |o: &Speck| (o.x.to - x).hypot(o.y.to - y) < 0.3 * s.w.max(s.h).min(700.0);
+            if let Some(i) = i.filter(|i| moving < 16 && !now && near(&self.specks[*i])) {
                 moving += 1;
                 let o = &mut self.specks[i];
                 o.x.go(x, t, false);
                 o.y.go(y, t, false);
+                if o.group != group {
+                    (o.from, o.group, o.turn) = (o.group, group, Way::at_rest(0.0, GO));
+                    o.turn.go(1.0, t, false);
+                }
                 o.level = l;
                 continue;
             }
@@ -1175,33 +1522,22 @@ impl Water {
             let mut a = Way::at_rest(0.0, FADE);
             a.go(1.0, t, now);
             self.dots += 1;
-            self.specks.push(Speck { n: self.dots, key: b.key.clone(), level: l, job: p.job, x: Way::at_rest(x, GO), y: Way::at_rest(y, GO), a, group: (chance(&b.key, 3) * 3.0) as u8 % 3 });
+            self.specks.push(Speck { n: self.dots, key: b.key.clone(), level: l, job: p.job, x: Way::at_rest(x, GO), y: Way::at_rest(y, GO), a, lift: Way::at_rest(0.0, GO), group, from: group, turn: Way::at_rest(1.0, GO) });
         }
         for i in had.into_values() {
             self.specks[i].a.go(0.0, t, now);
         }
         self.specks.retain(|x| x.a.to > 0.0 || x.a.left(t) > 0.0);
     }
-    /// The `n`th place for a speck of this level.
+    /// The `n`th place for a speck of this level, under the surface.
     fn lies(s: &Sea, key: &str, l: Level, n: u32) -> (f32, f32) {
-        let x = 4.0 + chance(key, 10 + 3 * n) * (s.w - s.side() - 10.0);
-        let deep = s.deep[l as usize];
-        // how far they spread over and under the middle of their depth
-        let to = |a: usize| (s.deep[a] - deep).abs() * 0.42;
-        let (up, down) = match l {
-            Level::First => (0.0, 0.0),
-            Level::Normal => (deep - s.top - s.crest() - 5.0, to(2)),
-            Level::Paused => (to(3), (s.h - deep - 3.5).max(1.0)),
-            _ => (to(l as usize - 1).max(2.5), to(l as usize + 1).max(2.5)),
-        };
-        let off = chance(key, 11 + 3 * n) + chance(key, 12 + 3 * n) - 1.0;
-        let y = match l {
-            Level::First if s.floor => s.top - 2.0 - s.crest() - (off + 1.0) * 5.0,
-            Level::First => (s.top - s.crest() - 4.0 - (off + 1.0) * 0.5 * (s.top - s.crest() - 8.0)).max(3.0),
-            Level::Paused if s.floor => s.sand(x) - 1.0,
-            _ => deep + if off < 0.0 { off * up } else { off * down },
-        };
-        (x.round(), (y * 2.0).round() / 2.0)
+        let (left, right) = s.ends(l);
+        let x = mix(left + 3.0, (right - 4.0).max(left + 3.0), chance(key, 10 + 3 * n));
+        if s.floor && l == Level::Paused {
+            return (x.round(), s.sand(x.round()) - 1.0);
+        }
+        let (a, b) = if l == Level::First && !s.over { (s.top + s.crest() + 1.0, s.top + s.crest() + 9.0) } else { s.zone[l as usize] };
+        (x.round(), (mix((a + 2.5).min((a + b) / 2.0), (b - 2.5).max((a + b) / 2.0), chance(key, 11 + 3 * n)) * 2.0).round() / 2.0)
     }
 
     // ---------- where things are ----------
@@ -1211,22 +1547,14 @@ impl Water {
         if self.sea.still {
             return 0.0;
         }
-        self.things.iter().map(|x| x.left(t)).chain(self.specks.iter().map(|x| x.x.left(t).max(x.y.left(t)).max(x.a.left(t)))).fold(0.0, f64::max).max(0.0)
+        self.things.iter().map(|x| x.left(t)).chain(self.specks.iter().map(|x| x.moves(t).max(x.a.left(t)).max(x.lift.left(t)))).fold(self.shore.left(t), f64::max).max(0.0)
     }
     /// Seconds until the compositor needs the next plan. None: it has none, or nothing moves.
     pub fn due(&self, t: f64) -> Option<f64> {
         self.planned.get().filter(|_| !self.sea.still).map(|p| (p + PLAN - REST - t).max(0.0))
     }
     fn speck_at(&self, x: &Speck, t: f64) -> (f32, f32) {
-        let (dx, dy) = Water::drift(x.group, t, &self.sea);
-        (x.x.at(t) + dx, x.y.at(t) + dy)
-    }
-    fn drift(group: u8, t: f64, s: &Sea) -> (f32, f32) {
-        if s.still {
-            return (0.0, 0.0);
-        }
-        let a = ((t / (ROUND + 1.3 * group as f64) * TAU).rem_euclid(TAU)) as f32 + 2.1 * group as f32;
-        (0.9 * a.cos(), 0.7 * a.sin())
+        x.at(t, &self.sea)
     }
     /// The bubble or speck that is seen at a place of the page.
     pub fn hit(&self, x: f32, y: f32, t: f64) -> Option<String> {
@@ -1278,12 +1606,16 @@ impl Water {
         let s = &self.sea;
         if n.side == Side::In {
             let (x, y) = o.spot(t, s);
-            // (in the waves the lower half is under water)
-            let up = if s.floor && o.level == Level::First { 2.0 } else { 0.0 };
-            return Thing::name_box(n, x, y - up, o.r.at(t));
+            return Thing::name_box(n, x, y, o.r.at(t));
         }
-        // it does not bob: it is read
-        Thing::name_box(n, o.x.at(t), o.y.at(t), o.r.at(t) + Thing::reach(o.level, o.amp.at(t), s))
+        let (x, y) = (o.x.at(t), o.y.at(t));
+        let to = |l: Level| Thing::names(Thing::ride(l, s.floor), x, y, t, s);
+        let (k, mut by) = (soft(((t - o.since) / 0.9) as f32), to(o.level));
+        if let Some((l, _)) = o.was.filter(|_| k < 1.0) {
+            let old = to(l);
+            by = (mix(old.0, by.0, k), mix(old.1, by.1, k));
+        }
+        Thing::name_box(n, x + by.0, y + by.1, o.r.at(t) + Thing::reach(o.level, o.amp.at(t), s))
     }
 
     // ---------- drawing ----------
@@ -1295,111 +1627,145 @@ impl Water {
         let base = number_of((s.floor, [s.w, s.h, s.k].map(f32::to_bits)));
         let fixed = |key: &str, of: u64, area: R, draw: Draws| Part { key: key.into(), of, area, draw, way: Box::new(|_| Spot::at(0.0, 0.0, 1.0)), clip: false };
         let all = R::new(0.0, 0.0, s.w, s.h);
-        v.push(fixed("ground", number_of((base, "ground", bg)), all.grown(2.0), Rc::new(move |c| c.fill(all.grown(3.0), bg))));
-        v.push(self.strip("behind", false, t, base));
-        let clear = if s.floor { 0.86 } else { 1.0 };
-        if s.floor {
-            for o in self.things.iter().filter(|o| o.level == Level::First) {
-                self.bubble_parts(o, t, marks, &mut v);
-            }
-        }
-        v.push(fixed("water", number_of((base, "water")), R::new(0.0, s.seam(), s.w, s.h - s.seam()), Rc::new(move |c| {
-            let y = s.seam();
-            c.shade(R::new(0.0, y, s.w, s.h - y), 6.0, C::WaterTop, C::WaterDeep, clear);
+        v.push(fixed("water", number_of((base, "water", bg)), all.grown(2.0), Rc::new(move |c| {
+            c.fill(all.grown(3.0), bg);
+            c.area_shade(&tub(&s, &[(0.0, 0.0), (s.w, 0.0)]), (s.high(), s.h), C::WaterTop, C::WaterDeep, 1.0);
         })));
-        v.push(self.strip("front", true, t, base));
+        // (what goes down with a layer is drawn from its edge on, and seen only inside the tile)
+        let down = |key: &str, of: u64, area: R, draw: Draws, y: Way, a: Way| Part { key: key.into(), of, area, draw, way: Box::new(move |t| Spot::at(0.0, y.at(t), a.at(t).clamp(0.0, 1.0))), clip: true };
+        let shore = self.shore;
+        if s.floor && (shore.dark_a.to > 0.0 || shore.dark_a.left(t) > 0.0) {
+            v.push(down("dark", number_of((base, "dark")), R::new(0.0, 0.0, s.w, s.h), Rc::new(move |c| {
+                // (its edge is soft: eight steps)
+                (0..8).for_each(|i| c.fill_a(R::new(0.0, 2.0 * i as f32, s.w, 2.0), C::WaterDeep, 0.78 * (i + 1) as f32 / 9.0));
+                c.fill_a(R::new(0.0, 16.0, s.w, s.h - 16.0), C::WaterDeep, 0.78);
+            }), shore.dark, shore.dark_a));
+        }
+        // over the waves is the tile; the first ones are in them, and the water goes over what of these is under it
+        v.push(self.strip("sky", t, number_of((base, bg)), s.high() + 8.0, s.crest() + 1.0, Rc::new(move |c, line| {
+            let mut p = line.to_vec();
+            p.extend([(line[line.len() - 1].0, -s.high() - 9.0), (0.0, -s.high() - 9.0)]);
+            c.area(&p, bg, 1.0);
+        })));
+        self.beads(t, &mut v);
+        for o in self.things.iter().filter(|o| o.level == Level::First) {
+            self.bubble_parts(o, t, marks, &mut v);
+        }
+        v.push(self.strip("veil", t, number_of((base, s.top.to_bits())), s.crest() + 2.0, s.veil(), Rc::new(move |c, line| {
+            let mut p = line.to_vec();
+            p.extend([(line[line.len() - 1].0, s.veil()), (0.0, s.veil())]);
+            c.area_shade(&p, (s.high() - s.top, s.h - s.top), C::WaterTop, C::WaterDeep, VEIL);
+            c.poly(line, C::Wave, 1.3);
+        })));
         self.speck_parts(t, base, &mut v);
         if s.floor {
             self.air(&mut v);
-            for o in &self.things {
-                self.line_parts(o, t, &mut v);
-            }
         }
-        for o in self.things.iter().filter(|o| !s.floor || o.level != Level::First) {
+        for o in self.things.iter().filter(|o| o.level != Level::First) {
             self.bubble_parts(o, t, marks, &mut v);
         }
         if s.floor {
-            v.push(fixed("sand", number_of((base, "sand")), R::new(0.0, s.deep[4] - 6.0, s.w, s.h - s.deep[4] + 6.0), Rc::new(move |c| {
-                let edge: Vec<(f32, f32)> = (0..=(s.w / 4.0) as usize + 1).map(|i| (i as f32 * 4.0).min(s.w)).map(|x| (x, s.sand(x))).collect();
+            let deep = 0.5 * s.h + 12.0;
+            v.push(down("sand", number_of((base, "sand")), R::new(0.0, -6.0, s.w, deep + 6.0), Rc::new(move |c| {
+                let edge: Vec<(f32, f32)> = (0..=(s.w / 4.0) as usize + 1).map(|i| (i as f32 * 4.0).min(s.w)).map(|x| (x, s.ridge(x))).collect();
                 let mut p = edge.clone();
-                for i in 0..=6 {
-                    let a = i as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
-                    p.push((s.w - 6.0 + 6.0 * a.cos(), s.h - 6.0 + 6.0 * a.sin()));
-                }
-                for i in 0..=6 {
-                    let a = i as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
-                    p.push((6.0 - 6.0 * a.sin(), s.h - 6.0 + 6.0 * a.cos()));
-                }
+                p.extend([(s.w, deep), (0.0, deep)]);
                 c.area(&p, C::Sand, 1.0);
                 c.poly(&edge, C::SandEdge, 1.0);
+            }), shore.bed, Way::at_rest(1.0, GO)));
+            // (the round corners of the tile are over it)
+            v.push(fixed("corners", number_of((base, "corners", bg)), R::new(0.0, s.h - 6.0, s.w, 6.0).grown(1.0), Rc::new(move |c| {
+                let mut p = tub(&s, &[]);
+                let right = p.split_off(p.len() / 2);
+                let (a, b) = (right, p);
+                // (the first half of the edge is the right corner)
+                for (mut l, x) in [(b, s.w + 1.0), (a, -1.0)] {
+                    l.extend(if x > 0.0 { [(l[6].0, s.h + 1.0), (x, s.h + 1.0), (x, s.h - 6.0)] } else { [(x, s.h - 6.0), (x, s.h + 1.0), (l[0].0, s.h + 1.0)] });
+                    c.area(&l, bg, 1.0);
+                }
             })));
         }
         for o in &self.things {
             self.name_parts(g, o, t, &mut v);
         }
-        if !s.floor && !s.low() {
-            v.push(fixed("words", number_of((base, "words")), R::new(s.w - s.side(), 0.0, s.side(), s.h), Rc::new(move |c| {
-                for l in Level::ALL {
+        for (l, (y, a)) in Level::ALL.into_iter().zip(shore.words) {
+            if a.to > 0.0 || a.left(t) > 0.0 {
+                v.push(Part { key: format!("word {}", l as usize), of: number_of(("word", l)), area: R::new(-WORDS, -10.0, WORDS, 20.0), clip: false, draw: Rc::new(move |c| {
                     let w = c.word(l.word(), XS, false);
                     let (tw, th) = Gfx::size(&w);
-                    c.layout(&w, s.w - 5.0 - tw, (s.deep[l as usize] - th / 2.0).round(), C::T2);
-                }
-            })));
+                    c.layout(&w, -5.0 - tw, -(th / 2.0).round(), C::T2);
+                }), way: Box::new(move |t| {
+                    let to = y.at(t);
+                    Spot::at(s.w, if y.left(t) > 0.0 { to } else { (to * s.k).round() / s.k }, a.at(t).clamp(0.0, 1.0))
+                }) });
+            }
         }
         v
     }
-    /// The surface: a strip of waves that is longer than the tile and goes on under it.
-    fn strip(&self, key: &str, front: bool, t: f64, base: u64) -> Part {
+    /// A strip along the surface that goes with the waves, longer than the tile: `up` and `deep` from the surface line, which it
+    /// is drawn from.
+    fn strip(&self, key: &str, t: f64, base: u64, up: f32, deep: f32, draw: Rc<dyn Fn(&Canvas, &[(f32, f32)])>) -> Part {
         let s = self.sea;
-        let speed = if s.still { 0.0 } else if front { FRONT } else { -BEHIND };
-        let begin = (speed * t).rem_euclid(LONG as f64) + if front { 0.0 } else { LONG as f64 };
-        let begin = if s.still { 0.0 } else { begin };
-        let long = s.w + if s.still { 0.0 } else { (if front { LONG } else { 2.0 * LONG }) + (FRONT * PLAN) as f32 };
-        let (top, seam, clear) = (s.crest() + 3.0, s.seam(), if s.floor { 0.86 } else { 1.0 });
-        let draw = move |c: &Canvas| {
-            let line: Vec<(f32, f32)> = (0..=(long / 5.0) as usize + 1).map(|i| i as f32 * 5.0).map(|x| (x, if front { s.top + s.shape(x) } else { s.top - 1.5 - 0.8 * s.shape(x + 61.0) })).collect();
-            let mut p = line.clone();
-            let end = line[line.len() - 1].0;
-            p.extend([(end, seam), (0.0, seam)]);
-            // (its lower edge is on a whole pixel: the still water begins there without a gap)
-            c.area(&p, C::WaterTop, if front { clear } else { 0.45 });
-            if front {
-                c.poly(&line, C::Wave, 1.3);
-            }
-        };
-        Part { key: key.into(), of: number_of((base, key)), area: R::new(0.0, s.top - top, long, seam - s.top + top), draw: Rc::new(draw), way: Box::new(move |x| Spot::at(-(begin + speed * (x - t)) as f32, 0.0, 1.0)), clip: true }
+        let (speed, begin) = if s.still { (0.0, 0.0) } else { (FRONT, (FRONT * t).rem_euclid(LONG as f64)) };
+        let long = s.w + if s.still { 0.0 } else { LONG + (FRONT * PLAN) as f32 };
+        let line: Vec<(f32, f32)> = (0..=(long / 5.0) as usize + 1).map(|i| i as f32 * 5.0).map(|x| (x, s.shape(x))).collect();
+        let top = self.shore.top;
+        Part { key: key.into(), of: number_of((base, key)), area: R::new(0.0, -up, long, up + deep), draw: Rc::new(move |c| draw(c, &line)), way: Box::new(move |x| Spot::at(-(begin + speed * (x - t)) as f32, top.at(x), 1.0)), clip: true }
+    }
+    /// The specks in the surface: two or three that are close to each other are one picture, which tilts with the line.
+    fn beads(&self, t: f64, v: &mut Vec<Part>) {
+        let s = self.sea;
+        let (mut rest, others): (Vec<&Speck>, Vec<&Speck>) = self.specks.iter().filter(|o| o.group == BEAD).partition(|o| o.a.to > 0.0 && o.a.left(t) == 0.0 && o.moves(t) == 0.0 && o.lift.left(t) == 0.0);
+        others.into_iter().for_each(|o| self.speck_part(o, t, v));
+        rest.sort_by(|a, b| a.x.to.total_cmp(&b.x.to));
+        let mut from = 0;
+        while from < rest.len() {
+            let n = rest[from..].iter().take_while(|o| o.x.to - rest[from].x.to <= 20.0).count();
+            let (a, b) = (rest[from].x.to, rest[from + n - 1].x.to);
+            let (mid, half, y) = ((a + b) / 2.0, ((b - a) / 2.0).max(2.0), rest[from].y);
+            let at: Vec<f32> = rest[from..from + n].iter().map(|o| o.x.to - mid).collect();
+            v.push(Part { key: format!("beads {}", rest[from].n), of: number_of(("beads", at.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), s.small(), s.big.to_bits())), area: R::new(-half, 0.0, 2.0 * half, 0.0).grown(s.bead().0 + 2.0), clip: false, draw: Rc::new(move |c| at.iter().for_each(|x| speck(c, *x, 0.0, Level::First, true, &s))), way: Box::new(move |t| {
+                let dx = s.flow(mid, s.top, t).0;
+                let (l, r) = (s.wave(mid + dx - half, t), s.wave(mid + dx + half, t));
+                Spot { x: mid + dx, y: y.at(t) + (l + r) / 2.0, turn: (r - l).atan2(2.0 * half).to_degrees(), size: 1.0, a: 1.0 }
+            }) });
+            from += n;
+        }
+    }
+    /// One speck for itself.
+    fn speck_part(&self, o: &Speck, t: f64, v: &mut Vec<Part>) {
+        let s = self.sea;
+        let (me, l, bead, fades) = (o.clone(), o.level, o.group == BEAD, o.a.left(t) > 0.0 || o.a.to == 0.0);
+        v.push(Part { key: format!("speck {}", o.n), of: number_of(("speck", l, bead, s.small(), s.big.to_bits())), area: R::new(-5.0, -5.0, 10.0, 10.0), draw: Rc::new(move |c| speck(c, 0.0, 0.0, l, bead, &s)), clip: false, way: Box::new(move |t| {
+            let (x, y) = me.at(t, &s);
+            Spot::at(x, y, if fades { me.a.at(t).clamp(0.0, 1.0) } else { 1.0 })
+        }) });
     }
     fn speck_parts(&self, t: f64, base: u64, v: &mut Vec<Part>) {
         let s = self.sea;
         type Dot = (f32, f32, Level);
-        let draw = |dots: Vec<Dot>| -> Draws {
-            Rc::new(move |c| dots.iter().for_each(|(x, y, l)| speck(c, *x, *y, *l, &s)))
-        };
-        // those at rest are one picture for each way they drift, those that come or go together one as well
-        let mut sets: Vec<((u8, Option<Way>), Vec<Dot>)> = (0..3).map(|g| ((g, None), vec![])).collect();
-        for o in &self.specks {
-            let moves = o.x.left(t).max(o.y.left(t)) > 0.0;
-            let a = (o.a.to == 0.0 || o.a.left(t) > 0.0).then_some(o.a);
-            if moves {
-                let (o, group) = (o.clone(), o.group);
-                let of = number_of(("speck", o.level, s.small(), s.big.to_bits()));
-                v.push(Part { key: format!("speck {}", o.n), of, area: R::new(-5.0, -5.0, 10.0, 10.0), draw: draw(vec![(0.0, 0.0, o.level)]), clip: false, way: Box::new(move |t| {
-                    let (dx, dy) = Water::drift(group, t, &s);
-                    Spot::at(o.x.at(t) + dx, o.y.at(t) + dy, o.a.at(t).clamp(0.0, 1.0))
-                }) });
+        // those at rest are one picture for all that move together, those that come or go together one as well
+        let mut sets: Vec<((u8, Option<Way>, Option<Way>), Vec<Dot>)> = (0..=STILL).map(|g| ((g, None, None), vec![])).collect();
+        for o in self.specks.iter().filter(|o| o.group != BEAD) {
+            if o.moves(t) > 0.0 {
+                self.speck_part(o, t, v);
                 continue;
             }
-            let k = (o.group, a);
+            let k = (o.group, (o.a.to == 0.0 || o.a.left(t) > 0.0).then_some(o.a), (o.lift.to != 0.0 || o.lift.left(t) > 0.0).then_some(o.lift));
             match sets.iter_mut().find(|x| x.0 == k) {
                 Some(x) => x.1.push((o.x.to, o.y.to, o.level)),
                 None => sets.push((k, vec![(o.x.to, o.y.to, o.level)])),
             }
         }
-        for (i, ((group, a), dots)) in sets.into_iter().enumerate().filter(|x| !x.1 .1.is_empty()) {
+        for (i, ((group, a, lift), dots)) in sets.into_iter().enumerate().filter(|x| !x.1 .1.is_empty()) {
             let of = number_of((base, "specks", dots.iter().map(|d| (d.0.to_bits(), d.1.to_bits(), d.2)).collect::<Vec<_>>()));
-            v.push(Part { key: format!("specks {i}"), of, area: R::new(0.0, 0.0, s.w, s.h), draw: draw(dots), clip: false, way: Box::new(move |t| {
-                let (dx, dy) = Water::drift(group, t, &s);
-                Spot::at(dx, dy, a.map_or(1.0, |a| a.at(t).clamp(0.0, 1.0)))
+            // (as large as they need)
+            let ends = dots.iter().fold([f32::MAX, f32::MAX, 0.0, 0.0], |e: [f32; 4], d| [e[0].min(d.0), e[1].min(d.1), e[2].max(d.0), e[3].max(d.1)]);
+            let (x, y) = ((ends[0] - 5.0).floor(), (ends[1] - 5.0).floor());
+            let area = R::new(x, y, (ends[2] + 5.0).ceil() - x, (ends[3] + 5.0).ceil() - y);
+            v.push(Part { key: format!("specks {i}"), of, area, draw: Rc::new(move |c| dots.iter().for_each(|(x, y, l)| speck(c, *x, *y, *l, false, &s))), clip: false, way: Box::new(move |t| {
+                let (dx, dy) = s.drift(group, 0.0, t);
+                Spot::at(dx, dy + lift.map_or(0.0, |l| l.at(t)), a.map_or(1.0, |a| a.at(t).clamp(0.0, 1.0)))
             }) });
         }
     }
@@ -1441,35 +1807,17 @@ impl Water {
             let (me, m) = (o.clone(), n.clone());
             let text = n.text.clone();
             let water = Water { sea: s, ..Default::default() };
+            let stands = s.still || Thing::names(Thing::ride(o.level, s.floor), o.x.to, o.y.to, t, &s) == (0.0, 0.0) && t >= o.since + 0.9;
             v.push(Part { key: format!("{what} {}", o.id), of: number_of(("name", &n.text, ink)), area: R::new(-1.0, -2.0, n.w + 3.0, NAME_H + 4.0), clip: false, draw: Rc::new(move |c| {
                 let l = c.word(&text, XS, true);
                 c.layout(&l, 0.0, (NAME_H - Gfx::size(&l).1) / 2.0, ink);
             }), way: Box::new(move |t| {
                 let r = water.name_at(&me, &m, t);
                 // (one that stands still is as sharp as on the page)
-                let q = |v: f32| if m.side == Side::In { v } else { (v * s.k * 8.0).round() / 8.0 / s.k };
-                let rest = m.side != Side::In && me.x.left(t) + me.y.left(t) + me.r.left(t) + me.amp.left(t) <= 0.0;
-                let (x, y) = if rest || s.still { ((r.x * s.k).round() / s.k, (r.y * s.k).round() / s.k) } else { (q(r.x), q(r.y)) };
+                let rest = m.side != Side::In && stands && me.x.left(t) + me.y.left(t) + me.r.left(t) + me.amp.left(t) <= 0.0;
+                let (x, y) = if rest || s.still { ((r.x * s.k).round() / s.k, (r.y * s.k).round() / s.k) } else { (r.x, r.y) };
                 Spot::at(x, y, (me.a.at(t) * a.at(t)).clamp(0.0, 1.0))
             }) });
-        }
-    }
-    /// The line of one that hangs, with its anchor: it leans about it.
-    fn line_parts(&self, o: &Thing, t: f64, v: &mut Vec<Part>) {
-        let s = self.sea;
-        let line = |x: f32, y: f32, key: String, a: Box<dyn Fn(f64) -> f32>| {
-            let (len, me) = ((s.sand(x) - y).max(1.0), o.clone());
-            Part { key, of: number_of(("line", len.to_bits())), area: R::new(-6.0, -len, 12.0, len + 6.0), clip: false, draw: Rc::new(move |c| {
-                c.line((0.0, -len), (0.0, 0.0), C::Rope, 1.0, &[]);
-                c.round(R::new(-3.5, -1.5, 7.0, 5.0), 1.5, C::Rope);
-            }), way: Box::new(move |t| Spot { x, y: s.sand(x), turn: me.lean(t, &s), size: 1.0, a: a(t) * me.a.at(t).clamp(0.0, 1.0) }) }
-        };
-        if let Some((x, y, since)) = o.old_line.filter(|l| t < l.2 + 0.4) {
-            v.push(line(x, y, format!("old line {}", o.id), Box::new(move |t| 1.0 - soft(((t - since) / 0.25) as f32))));
-        }
-        if Thing::ride(o.level, true) == Ride::Hang {
-            let since = o.line;
-            v.push(line(o.x.to, o.y.to, format!("line {}", o.id), Box::new(move |t| soft(((t - since - 0.9) / 0.5) as f32))));
         }
     }
     /// Air that rises from the busy ones, more from the busier ones.
@@ -1507,7 +1855,7 @@ impl Water {
         for p in self.parts(c.g, bg, marks, t) {
             let o = (p.way)(t);
             if o.a > 0.004 {
-                c.put((self.at.0 + o.x, self.at.1 + o.y), o.turn, o.size, o.a, p.clip.then_some(clip), p.area, &*p.draw);
+                c.put((self.at.0 + o.x, self.at.1 + o.y), o.turn, o.size, o.a, p.clip.then_some(clip.grown(p.over())), p.area, &*p.draw);
             }
         }
     }
@@ -1516,17 +1864,20 @@ impl Water {
         let (s, k) = (self.sea, dpi / 96.0);
         let (ox, oy) = ((self.at.0 * k).round(), (self.at.1 * k).round());
         self.planned.set(Some(t).filter(|_| go));
-        let n = if go && !s.still { (PLAN / TICK) as usize + 1 } else { 1 };
+        // (at rest all of it goes slowly: it needs fewer places of its way)
+        let tick = if self.left(t) > 0.0 { TICK } else { 3.0 * TICK };
+        let n = if go && !s.still { (PLAN / tick).round() as usize + 1 } else { 1 };
         self.parts(g, bg, marks, t).into_iter().filter_map(|p| {
-            let v: Vec<Spot> = (0..n).map(|i| (p.way)(t + i as f64 * TICK)).collect();
+            let v: Vec<Spot> = (0..n).map(|i| (p.way)(t + i as f64 * tick)).collect();
             if v.iter().all(|o| o.a <= 0.0) {
                 return None;
             }
-            let fit = |f: &dyn Fn(&Spot) -> f32, near: f32| if n == 1 { Track::still(f(&v[0])) } else { Track::fit(t, &v.iter().map(f).collect::<Vec<_>>(), near) };
+            let fit = |f: &dyn Fn(&Spot) -> f32, near: f32| if n == 1 { Track::still(f(&v[0])) } else { Track::fit_by(t, tick, &v.iter().map(f).collect::<Vec<_>>(), near) };
             let of = number_of((p.of, dark, dpi.to_bits()));
             let draw = p.draw.clone();
             let (pic, mid) = super::orbit::face(of, dpi, dark, p.area, move |c| draw(c));
-            let clip = p.clip.then_some([ox, oy, ox + (s.w * k).round(), oy + s.h * k]);
+            let by = p.over();
+            let clip = p.clip.then_some([ox - by, oy - by, ox + (s.w * k).round() + by, oy + s.h * k + by]);
             Some(Layer { key: format!("blocks {} {of:x}", p.key), pic, mid, x: fit(&|o| ox + o.x * k, 0.03), y: fit(&|o| oy + o.y * k, 0.03), turn: fit(&|o| o.turn, 0.02), size: fit(&|o| o.size, 0.002), a: fit(&|o| o.a, 0.006), cut: None, clip })
         }).collect()
     }
@@ -1556,9 +1907,21 @@ fn bubble(c: &Canvas, r: f32, l: Level) {
         super::orbit::pause_a(c, 0.0, 0.0, 1.2 * r, 1.0);
     }
 }
-fn speck(c: &Canvas, x: f32, y: f32, l: Level, s: &Sea) {
-    let r = if s.small() { 1.4 } else { 1.7 } * s.big.sqrt();
-    if l == Level::Paused {
+/// The edge of the tile from the lower right to the lower left corner, both round, after these points.
+fn tub(s: &Sea, from: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let turn = |i: i32| i as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
+    let mut p = from.to_vec();
+    p.extend((0..=6).map(turn).map(|a| (s.w - 6.0 + 6.0 * a.cos(), s.h - 6.0 + 6.0 * a.sin())));
+    p.extend((0..=6).map(turn).map(|a| (6.0 - 6.0 * a.sin(), s.h - 6.0 + 6.0 * a.cos())));
+    p
+}
+fn speck(c: &Canvas, x: f32, y: f32, l: Level, bead: bool, s: &Sea) {
+    let r = if s.small() { 1.3 } else { 1.6 } * s.big.sqrt();
+    if bead {
+        let r = s.bead().0;
+        c.dot(x, y, r, C::First);
+        c.circle(x, y, r - 0.4, C::FirstEdge, 0.8, &[]);
+    } else if l == Level::Paused {
         c.dot(x, y, r + 0.8, C::Stone);
         c.circle(x, y, r + 0.8, C::StoneEdge, 1.0, &[]);
     } else {
@@ -1649,7 +2012,7 @@ mod tests {
                     }
                     // the depths are in their order
                     let deep = |l: Level| rooms.iter().filter(|r| r.1 == l).map(|r| r.2 .1).collect::<Vec<_>>();
-                    assert!(deep(Level::First).iter().all(|y| *y < down) && deep(Level::Normal).iter().chain(&deep(Level::Lowered)).chain(&deep(Level::Slowed)).all(|y| *y > up), "{what}");
+                    assert!(rooms.iter().filter(|r| r.1 == Level::First).all(|r| r.2 .1 - DIP * r.2 .2 < down) && deep(Level::Normal).iter().chain(&deep(Level::Lowered)).chain(&deep(Level::Slowed)).all(|y| *y > up), "{what}");
                 }
             }
         }
@@ -1681,8 +2044,9 @@ mod tests {
                     let chat = x.things.iter().find(|o| o.id == id_of("p4", Level::Paused)).unwrap();
                     assert_eq!(chat.name.as_ref().map(|n| n.text.as_str()), Some("Chat 6"), "{what}");
                     for o in x.things.iter().filter(|o| o.level == Level::Paused) {
-                        let foot = if floor { x.sea.sand(o.x.to) } else { size.1 };
-                        assert!(o.r.to >= 8.0 && o.y.to < foot - 0.5 * o.r.to && o.y.to + o.r.to >= foot - 3.5, "{what}: {} is no stone at the bottom", o.id);
+                        let ((from, to), sand) = (x.sea.zone[4], x.sea.sand(o.x.to));
+                        let there = if floor { o.y.to < sand - 0.5 * o.r.to && o.y.to + o.r.to >= sand - 1.5 } else { o.y.to - o.r.to >= from - 0.5 && o.y.to + o.r.to <= to + 0.5 };
+                        assert!(o.r.to >= 8.0 && there, "{what}: {} is no stone at the bottom", o.id);
                     }
                 }
             }
@@ -2034,6 +2398,194 @@ mod tests {
                 assert!(got == k || x.bubble(&k).is_none(), "{k}: {got}");
             }
             assert!(x.hit(5.0, 5.0, 8.3).is_none());
+        }
+    }
+    /// Programs of all kinds of numbers: none, one of each state, 60 with long names, hundreds of small ones, one state with
+    /// nearly all of them, only paused ones, and every state missing once.
+    fn crowds() -> Vec<(String, Vec<Prog>)> {
+        let long = ["Harbor Desktop Service", "LanternMenuExperienceHost", "Wide World Weather Widgets", "Editor", "A program with a very long name", "Ab"];
+        let many = |l: Level, n: usize, from: usize| (0..n).map(|i| at_level(&format!("{}-{}", l as usize, i + from), long[(i + from) % 6], 1 + 7 * (i % 9 == 0) as usize, 0.2 / (1.0 + i as f32).powi(2), l)).collect::<Vec<_>>();
+        let mut v: Vec<(String, Vec<Prog>)> = vec![("nobody".into(), vec![]), ("sixty".into(), Level::ALL.into_iter().flat_map(|l| many(l, 12, 0)).collect()), ("a usual day".into(), usual())];
+        for l in Level::ALL {
+            v.push((format!("only one, {l:?}"), many(l, 1, 0)));
+            v.push((format!("only {l:?}"), many(l, 30, 0)));
+            v.push((format!("nobody {l:?}"), Level::ALL.into_iter().filter(|o| *o != l).flat_map(|l| many(l, 8, 1)).collect()));
+            v.push((format!("nearly all {l:?}"), Level::ALL.into_iter().flat_map(|o| many(o, if o == l { 56 } else { 1 }, 2)).chain([at_level("rest", "Small ones", 400, 0.001, l)]).collect()));
+        }
+        v
+    }
+    const HEIGHTS: [(f32, f32); 12] = [(312.0, 140.0), (264.0, 140.0), (312.0, 111.33), (370.0, 170.0), (370.0, 195.0), (370.0, 197.0), (312.0, 288.0), (340.0, 420.0), (921.0, 155.0), (569.0, 625.0), (1816.0, 210.0), (1240.0, 900.0)];
+    /// However many there are and however large the tile is: at every moment of two rounds of the current no bubble is on another
+    /// one, no name is on a bubble, a name or the word of a state, and nothing is cut. A second reading moves nobody.
+    fn all_is_apart_while_it_moves(floor: bool, sizes: &[(f32, f32)]) {
+        let g = Gfx::new().unwrap();
+        for size in sizes {
+            for (who, progs) in crowds() {
+                let what = format!("floor {floor}, {size:?}, {who}");
+                let mut x = water(&g, &progs, *size, floor, false);
+                apart(&x, &what);
+                let s = x.sea;
+                // the words are apart from each other and in the picture
+                let words: Vec<R> = Level::ALL.into_iter().filter(|l| s.says(*l)).map(|l| {
+                    let w = x.width(&g, l.word());
+                    R::new(s.w - 5.0 - w, s.word(l) - NAME_H / 2.0, w, NAME_H)
+                }).collect();
+                assert!(words.windows(2).all(|w| w[0].bottom() <= w[1].y + 1.0) && words.iter().all(|w| w.y >= 0.0 && w.bottom() <= s.h), "{what}: the words {words:?}");
+                for i in 0..80 {
+                    let t = 20.0 + 0.4 * i as f64;
+                    let all: Vec<(&str, (f32, f32), f32, Option<R>)> = x.things.iter().map(|o| (o.id.as_str(), o.spot(t, &s), o.r.to, o.name.as_ref().filter(|n| n.side != Side::In).map(|n| x.name_at(o, n, t)))).collect();
+                    let on = |c: (f32, f32), r: f32, b: &R| (c.0 - within(c.0, b.x, b.right())).hypot(c.1 - within(c.1, b.y, b.bottom())) < r;
+                    for (k, (id, c, r, name)) in all.iter().enumerate() {
+                        assert!(c.0 - r >= 0.0 && c.0 + r <= s.w && c.1 - r >= -0.5 && (c.1 + r <= s.h + 0.5), "{what}: {id} is cut at {t}");
+                        assert!(name.is_none_or(|b| b.x >= 0.0 && b.right() <= s.w && b.y >= -0.5 && b.bottom() <= s.h + 0.5), "{what}: the name of {id} is cut at {t}: {name:?}");
+                        assert!(!words.iter().any(|w| on(*c, *r, w) || name.is_some_and(|b| b.meets(w))), "{what}: {id} is on a word at {t}");
+                        for (other, d, q, title) in &all[k + 1..] {
+                            assert!((c.0 - d.0).hypot(c.1 - d.1) >= r + q, "{what}: {id} is on {other} at {t}");
+                            assert!(!name.is_some_and(|b| on(*d, *q, &b)) && !title.is_some_and(|b| on(*c, *r, &b)), "{what}: a name is on a bubble at {t}: {id}, {other}");
+                            assert!(!name.zip(*title).is_some_and(|(a, b)| a.meets(&b)), "{what}: the names of {id} and {other} at {t}");
+                        }
+                    }
+                }
+                let at = |x: &Water| x.things.iter().map(|o| (o.id.clone(), o.x.to, o.y.to, o.r.to, o.name.clone())).collect::<Vec<_>>();
+                let (was, dots) = (at(&x), x.dots());
+                x.take(&g, &progs, R::new(10.0, 20.0, size.0, size.1), 1.0, 60.0, floor, false);
+                assert!(at(&x) == was && x.dots() == dots && x.left(60.0) == 0.0, "{what}: the same programs move: {:?} {}", at(&x).into_iter().zip(&was).filter(|(a, b)| a != *b).take(2).collect::<Vec<_>>(), x.dots() == dots);
+                // the height is used: one layer follows the other, down to the bottom or to the sand
+                if s.has.iter().any(|h| *h) {
+                    let end = s.zone[4].1;
+                    assert!(s.zone.windows(2).all(|z| z[0].1 == z[1].0) && (!s.has[1..if floor { 4 } else { 5 }].contains(&true) || end >= if floor { s.bed - 14.0 * s.big - 5.0 } else { s.h - 3.0 }), "{what}: {:?}", s.zone);
+                    for l in Level::ALL.into_iter().filter(|l| !s.has[*l as usize]) {
+                        let z = s.zone[l as usize];
+                        assert!(z.1 - z.0 < 0.01, "{what}: {l:?} has room and nobody in it: {z:?}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn all_is_apart_in_quiet_water_while_it_moves() {
+        all_is_apart_while_it_moves(false, &HEIGHTS[..6]);
+    }
+    #[test]
+    fn all_is_apart_in_large_quiet_water_while_it_moves() {
+        all_is_apart_while_it_moves(false, &HEIGHTS[6..]);
+    }
+    #[test]
+    fn all_is_apart_on_the_sea_floor_while_it_moves() {
+        all_is_apart_while_it_moves(true, &HEIGHTS[..6]);
+    }
+    #[test]
+    fn all_is_apart_on_the_large_sea_floor_while_it_moves() {
+        all_is_apart_while_it_moves(true, &HEIGHTS[6..]);
+    }
+    /// A state that gets empty gives its room away: the others, their specks, the words and the edges glide there, no step of
+    /// 1/60 s is a jump, and then all of it is at rest and nothing is left over.
+    #[test]
+    fn the_room_of_an_empty_state_is_filled_without_a_jump() {
+        let g = Gfx::new().unwrap();
+        for floor in [false, true] {
+            for size in [(312.0, 140.0), (312.0, 288.0), (569.0, 625.0)] {
+                for gone in Level::ALL {
+                    let what = format!("floor {floor}, {size:?}, {gone:?}");
+                    let all = usual();
+                    let less: Vec<Prog> = usual().into_iter().filter(|p| p.blocks[0].level() != gone).collect();
+                    let mut x = water(&g, &all, size, floor, false);
+                    let parts = |x: &Water, t: f64| x.parts(&g, C::S1, &Marks::default(), t).iter().map(|p| (p.key.clone(), (p.way)(t))).filter(|p| !p.1.a.is_nan() && !p.0.starts_with("air") && p.0 != "sky" && p.0 != "veil").collect::<HashMap<_, _>>();
+                    for (from, to) in [(50.0, &less), (80.0, &all)] {
+                        let zone = x.sea.zone;
+                        let mut was = parts(&x, from);
+                        x.take(&g, to, R::new(10.0, 20.0, size.0, size.1), 1.0, from, floor, false);
+                        assert!(x.sea.zone != zone, "{what}: nobody gets the room");
+                        for i in 0..260 {
+                            let now = parts(&x, from + i as f64 / 60.0);
+                            for (k, n) in &now {
+                                // (specks that rest are another picture together than each of them on its way: its key tells nothing)
+                                let Some(o) = was.get(k).filter(|o| !k.starts_with("specks") && !k.starts_with("beads") && (o.a > 0.0 || n.a > 0.0)) else {
+                                    assert!(i == 0 || n.a < 0.15 || k.starts_with("speck") || k.starts_with("beads") || k.starts_with("bubble"), "{what}: {k} is there at once at {i}");
+                                    continue;
+                                };
+                                assert!((o.x - n.x).hypot(o.y - n.y) < 0.02 * size.0.max(size.1) + 2.0 || n.a < 0.02, "{what}: {k} jumps at {i}: {} {} to {} {}", o.x, o.y, n.x, n.y);
+                                assert!((o.a - n.a).abs() < 0.2 || k.starts_with("was") || k.starts_with("bubble") || now.contains_key(&k.replace("name", "gone")), "{what}: {k} is there or gone at once at {i}: {} {}", o.a, n.a);
+                            }
+                            was = now;
+                        }
+                        let end = from + 6.0;
+                        assert_eq!(x.left(end), 0.0, "{what}: it never ends");
+                        x.take(&g, to, R::new(10.0, 20.0, size.0, size.1), 1.0, end, floor, false);
+                        assert!(x.things.iter().all(|o| o.a.to == 1.0) && x.specks.iter().all(|o| o.a.to == 1.0), "{what}: something is left over");
+                    }
+                }
+            }
+        }
+    }
+    /// A PC as it is on a usual day: 22 processes go first, 310 run as they like, 79 are lowered, 2 slowed and 4 paused.
+    fn usual() -> Vec<Prog> {
+        let mut v = vec![at_level("g0", "Defender", 1, 0.3, Level::Normal), at_level("g1", "Browser", 24, 0.06, Level::Normal), at_level("g2", "Helper", 14, 0.012, Level::Normal), at_level("g3", "Paceline", 2, 0.009, Level::Normal), at_level("g4", "Services", 60, 0.011, Level::Normal), at_level("g5", "Chat", 6, 0.01, Level::Normal)];
+        v.extend([at_level("f0", "Desktop", 1, 0.015, Level::First), at_level("f1", "Music", 3, 0.006, Level::First), at_level("f2", "Windows", 2, 0.003, Level::First), at_level("f3", "Sound", 16, 0.0, Level::First)]);
+        v.extend([at_level("l0", "Editor", 30, 0.008, Level::Lowered), at_level("l1", "Node", 40, 0.008, Level::Lowered), at_level("l2", "Model", 9, 0.002, Level::Lowered)]);
+        v.extend([at_level("s0", "Helper", 1, 0.0005, Level::Slowed), at_level("s1", "Web view", 1, 0.0005, Level::Slowed)]);
+        v.extend(["Lock screen", "Speaker", "Shell", "System"].into_iter().enumerate().map(|(i, n)| at_level(&format!("p{i}"), n, 1, 0.0, Level::Paused)));
+        v.extend((0..203).map(|i| at_level(&format!("o{i}"), &format!("App{i}"), 1, 0.0001, Level::Normal)));
+        v
+    }
+    /// What a look costs: a number to read, not a check. `cargo test --release what_the_water -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_the_water_costs() {
+        let g = Gfx::new().unwrap();
+        for floor in [true, false] {
+            for size in [(312.0, 288.0), (312.0, 140.0), (1240.0, 900.0)] {
+                let p = usual();
+                let mut x = water(&g, &p, size, floor, false);
+                let (mut ms, mut layers) = (vec![], vec![]);
+                for i in 0..40 {
+                    let t = 10.0 + 3.0 * i as f64;
+                    let from = std::time::Instant::now();
+                    x.take(&g, &p, R::new(10.0, 20.0, size.0, size.1), 1.0, t, floor, false);
+                    layers = x.layers(&g, 96.0, true, C::S1, &Marks::default(), t, true);
+                    ms.push(from.elapsed().as_secs_f64() * 1000.0);
+                }
+                ms.sort_by(f64::total_cmp);
+                let pieces: usize = layers.iter().map(|l| [&l.x, &l.y, &l.turn, &l.size, &l.a].iter().filter(|t| t.moves()).map(|t| t.pieces.len()).sum::<usize>()).sum();
+                let px: i64 = layers.iter().map(|l| (l.pic.make)(&g).size).map(|s| s.0 as i64 * s.1 as i64).sum();
+                println!("floor {floor}, {size:?}: a reading {:.2} ms, {} layers, {} that move, {pieces} pieces, {} thousand pixels", ms[20], layers.len(), layers.iter().filter(|l| l.moves()).count(), px / 1000);
+            }
+        }
+    }
+    /// Pictures of the water to look at, without a window. PACELINE_WATER: a folder of this kind: progs.json is
+    /// [[name, [[percent of the CPU, "H" | "N" | "L" | "S" | "P"], ..]], ..]; PACELINE_FILM: so many pictures, 30 for a second.
+    #[test]
+    #[ignore]
+    fn show_the_water() {
+        let Ok(dir) = std::env::var("PACELINE_WATER") else { return };
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/progs.json")).unwrap()).unwrap();
+        let progs: Vec<Prog> = v.as_array().unwrap().iter().enumerate().map(|(i, p)| {
+            let blocks = p[1].as_array().unwrap().iter().enumerate().map(|(k, b)| {
+                let (kind, base) = match b[1].as_str().unwrap() { "H" => (Kind::Left, 13), "N" => (Kind::Left, 8), "L" => (Kind::Left, 4), "S" => (Kind::Slowed, 8), _ => (Kind::Paused, 8) };
+                Block { key: format!("{i}/{k}"), load: b[0].as_f64().unwrap() as f32 / 100.0, kind, base }
+            }).collect();
+            Prog { key: format!("{i}"), name: p[0].as_str().unwrap().into(), blocks, ..Default::default() }
+        }).collect();
+        let g = Gfx::new().unwrap();
+        let film: usize = std::env::var("PACELINE_FILM").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let sizes = if film > 0 { vec![(312.0, 288.0)] } else { vec![(312.0, 288.0), (312.0, 140.0), (569.0, 625.0), (921.0, 155.0)] };
+        for (w, h) in sizes {
+            for floor in if film > 0 { vec![false] } else { vec![false, true] } {
+                for dark in if film > 0 { vec![true] } else { vec![true, false] } {
+                    let mut x = Water::default();
+                    x.take(&g, &progs, R::new(8.0, 8.0, w, h), 2.0, 5.0, floor, false);
+                    let (pw, ph) = (((w + 16.0) * 2.0) as i32, ((h + 16.0) * 2.0) as i32);
+                    let b = super::super::Back::new(pw, ph);
+                    for i in 0..film.max(1) {
+                        let c = Canvas::on(&g, windows::Win32::Graphics::Gdi::HDC(b.dc), pw, ph, 192.0, dark).unwrap();
+                        c.clear(C::S1);
+                        x.paint(&c, C::S1, &Marks::default(), 7.0 + i as f64 / 30.0);
+                        c.end();
+                        let name = if film > 0 { format!("{dir}/film-{i:04}.png") } else { format!("{dir}/{}-{w}x{h}-{}.png", if floor { "floor" } else { "quiet" }, if dark { "dark" } else { "light" }) };
+                        std::fs::write(name, super::super::png_of(&b.pixels(), pw as usize, ph as usize)).unwrap();
+                    }
+                }
+            }
         }
     }
 }

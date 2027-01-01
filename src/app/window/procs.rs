@@ -58,7 +58,7 @@ impl Usage {
             "groups": self.groups.iter().map(|g| json!({"name": g.name, "path": g.path, "path_why": g.path_why, "priority": g.priority, "cat": g.cat, "count": g.count, "locked": g.locked, "cores": r(g.cores, 1000.0), "ram_mb": r(g.ram_mb, 10.0)})).collect::<Vec<_>>()})
     }
     pub fn from_json(o: &Value) -> Usage {
-        let groups = super::fmt::list(&o["groups"]).iter().map(|g| Group { name: s(&g["name"]).into(), path: g["path"].as_str().map(String::from), path_why: s(&g["path_why"]).into(), priority: s(&g["priority"]).into(), cat: super::fmt::or(&g["cat"], "apps").into(), count: f(&g["count"]) as usize, locked: f(&g["locked"]) as usize, cores: f(&g["cores"]), ram_mb: f(&g["ram_mb"]), pids: super::fmt::list(&g["pids"]).iter().map(|p| f(p) as u32).collect(), each: super::fmt::list(&g["pids"]).iter().map(|_| (f(&g["cores"]) / f(&g["count"]).max(1.0)) as f32).collect(), base: super::fmt::list(&g["base"]).iter().map(|p| f(p) as i32).collect() }).collect();
+        let groups = super::fmt::list(&o["groups"]).iter().map(|g| Group { name: s(&g["name"]).into(), path: g["path"].as_str().map(String::from), path_why: s(&g["path_why"]).into(), priority: s(&g["priority"]).into(), cat: super::fmt::or(&g["cat"], "apps").into(), count: f(&g["count"]) as usize, locked: f(&g["locked"]) as usize, cores: f(&g["cores"]), ram_mb: f(&g["ram_mb"]), pids: super::fmt::list(&g["pids"]).iter().map(|p| f(p) as u32).collect(), each: if g["each"].is_array() { super::fmt::list(&g["each"]).iter().map(|c| f(c) as f32).collect() } else { super::fmt::list(&g["pids"]).iter().map(|_| (f(&g["cores"]) / f(&g["count"]).max(1.0)) as f32).collect() }, base: super::fmt::list(&g["base"]).iter().map(|p| f(p) as i32).collect() }).collect();
         Usage { ts: f(&o["ts"]), secs: f(&o["secs"]), total_pct: f(&o["total_pct"]), cores: f(&o["cores"]) as usize, core_pct: super::fmt::list(&o["core_pct"]).iter().map(f).collect(), core_of: super::fmt::list(&o["core_of"]).iter().map(|v| f(v) as u8).collect(), groups, other_cores: f(&o["other_cores"]) }
     }
 }
@@ -407,7 +407,7 @@ pub fn cli(file: &str, secs: f64) -> i32 {
         eprintln!("error: {e}");
         return 1;
     }
-    println!("sampled {} exe groups over {:.2} s: total {:.1}%", r.groups.len(), r.secs, r.total_pct);
+    println!("sampled {} exe groups over {:.2} s: total {:.1}%", r.groups.len(), r.secs, r.total_pct); // plain: a line in a console
     0
 }
 

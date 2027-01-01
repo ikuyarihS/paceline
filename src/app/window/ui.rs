@@ -37,8 +37,8 @@ pub enum C { Bg, S1, S2, S3, Line, Ctrl, T1, T2, T3, Acc, OnAcc, Watch, Warn, Ba
     Run, Slow, OnRun, Held, OnHeld, Edge,
     /// the tile "Programs": what goes first with what is written on it and its edge, what is lowered with its edge, the
     /// specks of what is normal and lowered, the water at the top and at the bottom, its surface, the sand with its edge, the
-    /// lines to the anchors, the air, and a paused program as a stone with its edge
-    First, OnFirst, FirstEdge, Low, LowEdge, DotRun, DotLow, WaterTop, WaterDeep, Wave, Sand, SandEdge, Rope, Air, Stone, StoneEdge, Rgb(u32) }
+    /// air, and a paused program as a stone with its edge
+    First, OnFirst, FirstEdge, Low, LowEdge, DotRun, DotLow, WaterTop, WaterDeep, Wave, Sand, SandEdge, Air, Stone, StoneEdge, Rgb(u32) }
 impl C {
     #[rustfmt::skip]
     pub fn rgb(self, dark: bool) -> u32 {
@@ -47,14 +47,14 @@ impl C {
             C::Line => (0xd6dce0, 0x2c3339), C::Ctrl => (0x8a959e, 0x5f6b75), C::T1 => (0x13181c, 0xe8ebee), C::T2 => (0x4a5560, 0xa7b0b9),
             C::T3 => (0x5f6a74, 0x8a949e), C::Acc => (0x0b62a4, 0x6db8f2), C::OnAcc => (0xffffff, 0x08222f), C::Watch => (0x2f3a46, 0xd0d8e8),
             C::Warn => (0x7a5200, 0xf0b84a), C::Bad => (0xc2185b, 0xf56b6b), C::Pc => (0x6b7883, 0x8f9daa), C::Calm => (0x7d93a8, 0xb4c4d3),
-            // calm as words, and the lines of the graphics card and of a second one
-            C::Cool => (0x3c5468, 0xd3dee8), C::Gpu => (0xa33a93, 0xe39bd6), C::Gpu2 => (0x6a45c2, 0xb397ff),
+            // a reading that is low or cool, as a number (paler than the accent: it is no link), and the lines of the graphics card and of a second one
+            C::Cool => (0x2f6079, 0xa3cfe6), C::Gpu => (0xa33a93, 0xe39bd6), C::Gpu2 => (0x6a45c2, 0xb397ff),
             C::CatSystem => (0x5886cd, 0x4287c6), C::CatSecurity => (0xb3781b, 0xd29559), C::CatJobs => (0x6e3015, 0xb05424), C::CatGames => (0x572b83, 0xbebde8),
             C::Disc => (0xd3dbe2, 0x39434c), C::DiscAcc => (0xb9d8f1, 0x1b3f5b), C::HeartWarn => (0xf7dfb0, 0x4a3312), C::HeartAcc => (0xcfe5f7, 0x1b3447),
             C::Run => (0x5490c4, 0x3c78ac), C::Slow => (0x76828b, 0x5e6973), C::OnRun => (0x13181c, 0xffffff), C::Held => (0x39434c, 0x1d2226), C::OnHeld => (0xffffff, 0xffffff), C::Edge => (0x5f6a74, 0x7f8c97), 
             C::First => (0x8cc4f2, 0x5fa9e6), C::OnFirst => (0x13181c, 0x08222f), C::FirstEdge => (0x0b4f86, 0xffffff), C::Low => (0x2f5a80, 0x23435f), C::LowEdge => (0x1f3f5c, 0x5d8db5),
-            C::DotRun => (0x3a75a8, 0x5c9bd1), C::DotLow => (0x274d70, 0x5585ae), C::WaterTop => (0xd6e8f6, 0x1d3f5a), C::WaterDeep => (0xbcd4e6, 0x0f171e), C::Wave => (0x5490c4, 0x5490c4),
-            C::Sand => (0xe2dccf, 0x33383a), C::SandEdge => (0xb9ae98, 0x5a6164), C::Rope => (0x4a6a84, 0x6f94b3), C::Air => (0x3f7cb0, 0xbfe3ff),
+            C::DotRun => (0x3a75a8, 0x5c9bd1), C::DotLow => (0x274d70, 0x5585ae), C::WaterTop => (0xd6e8f6, 0x1f4462), C::WaterDeep => (0xbcd4e6, 0x0f171e), C::Wave => (0x5490c4, 0x7fb3dc),
+            C::Sand => (0xe2dccf, 0x33383a), C::SandEdge => (0xb9ae98, 0x5a6164), C::Air => (0x3f7cb0, 0xbfe3ff),
             C::Stone => (0x1d2226, 0x1d2226), C::StoneEdge => (0x8a959e, 0x8a959e), C::Rgb(v) => (v, v),
         };
         if dark { d } else { l }
@@ -361,6 +361,22 @@ impl<'a> Canvas<'a> {
             unsafe { self.rt.FillGeometry(&g, self.b(c, a), None) };
         }
     }
+    /// An area whose colour goes from `from` at the height `y.0` to `to` at `y.1`.
+    pub fn area_shade(&self, p: &[(f32, f32)], y: (f32, f32), from: C, to: C, a: f32) {
+        let color = |c: C| {
+            let v = c.rgb(self.dark);
+            let k = |s: u32| (v >> s & 255) as f32 / 255.0;
+            D2D1_COLOR_F { r: k(16), g: k(8), b: k(0), a }
+        };
+        let Some(g) = self.path(p, true) else { return };
+        unsafe {
+            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: color(from) }, D2D1_GRADIENT_STOP { position: 1.0, color: color(to) }];
+            let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: 0.0, y: y.0 }, endPoint: D2D_POINT_2F { x: 0.0, y: y.1 } };
+            let Ok(s) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let Ok(b) = self.rt.CreateLinearGradientBrush(&line, None, &s) else { return };
+            self.rt.FillGeometry(&g, &b, None);
+        }
+    }
     /// A ring's part from `a0` to `a1` (turns, 0 = top, clockwise).
     pub fn arc(&self, x: f32, y: f32, r: f32, a0: f32, a1: f32, c: C, w: f32) {
         let n = ((a1 - a0).abs() * 96.0).ceil().max(2.0) as usize;
@@ -370,21 +386,6 @@ impl<'a> Canvas<'a> {
         };
         let Some(g) = self.path(&(0..=n).map(at).collect::<Vec<_>>(), false) else { return };
         unsafe { self.rt.DrawGeometry(&g, self.b(c, 1.0), w, None) };
-    }
-    /// A box whose colour goes from `from` at its top to `to` at its bottom, with round lower corners.
-    pub fn shade(&self, r: R, rad: f32, from: C, to: C, a: f32) {
-        let color = |c: C| {
-            let v = c.rgb(self.dark);
-            let k = |s: u32| (v >> s & 255) as f32 / 255.0;
-            D2D1_COLOR_F { r: k(16), g: k(8), b: k(0), a }
-        };
-        unsafe {
-            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: color(from) }, D2D1_GRADIENT_STOP { position: 1.0, color: color(to) }];
-            let line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: 0.0, y: r.y }, endPoint: D2D_POINT_2F { x: 0.0, y: r.bottom() } };
-            let Ok(s) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
-            let Ok(b) = self.rt.CreateLinearGradientBrush(&line, None, &s) else { return };
-            self.clip(r, || self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: R::new(r.x, r.y - 2.0 * rad, r.w, r.h + 2.0 * rad).f(), radiusX: rad, radiusY: rad }, &b));
-        }
     }
     /// Draws a picture that has its (0, 0) at `at`, turned (degrees) and sized about it, see-through by `a`. `area`: its own
     /// box; `clip`: what is seen of the page.
@@ -553,7 +554,7 @@ pub fn text(s: impl Into<String>, size: f32, role: C) -> Node {
 }
 /// Words in a colour of their own inside a text: text(format!("RAM {}", ink(C::Bad, "91%")), ..). Names and tips drop it.
 pub fn ink(role: C, t: impl std::fmt::Display) -> String {
-    let k = match role { C::Cool => 'c', C::Warn => 'w', C::Bad => 'b', _ => return t.to_string() };
+    let k = match role { C::Cool => 'c', C::Warn => 'w', C::Bad => 'b', C::T1 => 't', _ => return t.to_string() };
     format!("\u{2}{k}{t}\u{3}")
 }
 fn inked(r: Run) -> Vec<Run> {
@@ -563,7 +564,7 @@ fn inked(r: Run) -> Vec<Run> {
     let mut v = Vec::new();
     for (i, p) in r.text.split('\u{2}').enumerate() {
         let (role, on, rest) = match p.split_once('\u{3}').filter(|_| i > 0) {
-            Some((on, rest)) => (match on.chars().next() { Some('c') => C::Cool, Some('w') => C::Warn, _ => C::Bad }, on.get(1..).unwrap_or(""), rest),
+            Some((on, rest)) => (match on.chars().next() { Some('c') => C::Cool, Some('t') => C::T1, Some('w') => C::Warn, _ => C::Bad }, on.get(1..).unwrap_or(""), rest),
             None => (C::T1, "", p),
         };
         v.extend([(on, Some(role)), (rest, r.role)].into_iter().filter(|x| !x.0.is_empty()).map(|(t, role)| Run { text: t.into(), strong: r.strong, role }));

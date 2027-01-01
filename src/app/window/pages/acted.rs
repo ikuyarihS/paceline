@@ -71,7 +71,7 @@ pub fn page(a: &App) -> Node {
 
 fn lead(a: &App, find: &str) -> Node {
     let l = &a.l.acted;
-    let reads = if l.progress > 0.0 { format!("Reading the log: {:.0}%.", l.progress * 100.0) } else { "Reading the log.".into() };
+    let reads = if l.progress > 0.0 { format!("Reading the log: {:.0}%.", l.progress * 100.0) } else { "Reading the log.".into() }; // plain: how far the reading is
     let Some(v) = &l.view else { return text(reads, MD, C::T1).strong().live().m(0.0, -SP2, 0.0, SP3) };
     // where "all" begins is said: an older file that is gone leaves no other trace
     let span = if v.ask.range + 1 == SPAN.len() { format!("{}, from {}", SPAN[v.ask.range], day_hm(v.from)) } else { SPAN[v.ask.range].into() };

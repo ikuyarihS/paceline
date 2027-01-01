@@ -63,7 +63,7 @@ fn ring_card(a: &App) -> Node {
 
 /// Where a number changes its colour: two limits each for load, temperatures and memory. A press acts and is saved at once.
 fn limits_card() -> Node {
-    use charts::{Band, LOAD, RAM, TEMP};
+    use charts::{Band, LOAD, RAM};
     fn put(a: &mut App, b: &'static Band, v: (u32, u32)) {
         let was = b.get();
         b.set(v);
@@ -78,34 +78,34 @@ fn limits_card() -> Node {
             say(a, "Could not save the colour limit: app.json cannot be read or written.");
         }
     }
-    let one = |b: &'static Band, high: bool, word: &str| {
+    let one = |b: &'static Band, word: &str| {
         let v = b.get();
-        let n = if high { v.1 } else { v.0 };
+        let n = v.1;
         let press = |up: bool| {
-            let to = b.moved(v, high, up);
-            ctl(Look::Secondary, &format!("limit-{}-{high}-{up}", b.key), if up { "+" } else { "\u{2212}" }, move |a| {
+            let to = b.moved(v, up);
+            ctl(Look::Secondary, &format!("limit-{}-{up}", b.key), if up { "+" } else { "\u{2212}" }, move |a| {
                 if let Some(v) = to {
                     put(a, b, v);
                 }
             }).off(to.is_none()).name(format!("{word} {n}{}: {}", b.unit, if up { "higher" } else { "lower" }))
         };
-        row(SP2, vec![text(word, SM, C::T2).one().w(92.0).mid(), press(false).mid(), text(ink(if high { C::Bad } else { C::Warn }, format!("{n}{}", b.unit)), MD, C::T1).strong().one().tab().al(Al::Center).w(56.0).mid().live(), press(true).mid()])
+        row(SP2, vec![text(word, SM, C::T2).one().w(92.0).mid(), press(false).mid(), text(ink(C::Warn, format!("{n}{}", b.unit)), MD, C::T1).strong().one().tab().al(Al::Center).w(56.0).mid().live(), press(true).mid()])
     };
-    let line = |b: &'static Band, name: &str, desc: &str, mid: &str, high: &str| col(vec![text(name, MD, C::T1).strong(), text(desc, SM, C::T2), wrap(SP5, SP2, vec![one(b, false, mid), one(b, true, high)]).top(SP2)]).bot(SP4);
-    let all: [&'static Band; 3] = [&LOAD, &TEMP, &RAM];
-    let std = all.iter().all(|b| b.get() == b.std);
+    let line = |b: &'static Band, name: &str, desc: &str, high: &str| col(vec![text(name, MD, C::T1).strong(), text(desc, SM, C::T2), wrap(SP5, SP2, vec![one(b, high)]).top(SP2)]).bot(SP4);
+    let all: [&'static Band; 2] = [&LOAD, &RAM];
+    let std = all.iter().all(|b| b.get().1 == b.std.1);
     card("Colour limits", vec![
-        text("Numbers are plain at first, orange from the first limit and red from the second. Only the colours change, not what Paceline does.", SM, C::T2).m(0.0, -SP2, 0.0, SP4),
-        line(&TEMP, "Temperatures", "CPU and graphics cards.", "Warm from", "Hot from"),
-        line(&LOAD, "Load", "CPU, cores and graphics cards. The chart's zones move too.", "Medium from", "Busy from"),
-        line(&RAM, "Memory in use", "Part of the PC's memory.", "Filling from", "Full from"),
+        text("Numbers are blue while low, then plain, then orange from the limit. Only the colours change, not what Paceline does.", SM, C::T2).m(0.0, -SP2, 0.0, SP4),
+        col(vec![text("Temperatures", MD, C::T1).strong(), text("The same colours as in your fan app, by the limits set there: blue while well under them, orange close to them, red over them. Without a fan app: its standard limits.", SM, C::T2)]).bot(SP4),
+        line(&LOAD, "Load", "CPU, cores and graphics cards. The chart's zones move too.", "Busy from"),
+        line(&RAM, "Memory in use", "Part of the PC's memory. Red from 95%.", "Full from"),
         secondary("limits-std", "Use the standard limits", move |a| all.iter().for_each(|b| put(a, b, b.std))).off(std),
     ])
 }
 /// The saved limits, when the window opens.
 pub fn read_limits() {
     if let Some(o) = crate::base::app_json() {
-        for b in [&charts::LOAD, &charts::TEMP, &charts::RAM] {
+        for b in [&charts::LOAD, &charts::RAM] {
             b.set(b.read(&o));
         }
     }
@@ -151,7 +151,7 @@ fn state_words(u: &Info) -> (C, String, String) {
     }
 }
 fn pct(p: f64) -> String {
-    format!("{:.0}%", p.clamp(0.0, 100.0).floor())
+    format!("{:.0}%", p.clamp(0.0, 100.0).floor()) // plain: how far the download is
 }
 
 const ARMED: Duration = Duration::from_secs(8);

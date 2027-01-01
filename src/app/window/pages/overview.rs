@@ -7,6 +7,7 @@ use super::super::history::{total, JRow};
 use super::*;
 use crate::base::{f, s};
 use crate::plugins::{all, is_on};
+use paceline::pressure::past as was;
 use std::sync::Arc;
 
 type Do = Box<dyn Fn(&mut App)>;
@@ -48,6 +49,21 @@ pub fn anti_cheat(st: &Value) -> Vec<String> {
 /// Changes in place now; with no engine a pause made by handle is over, though its row is closed only at the next start.
 pub fn open_now(a: &App) -> Vec<Arc<JRow>> {
     a.d.ov.open.iter().filter(|r| a.d.up || !r.by_handle).cloned().collect()
+}
+
+/// Nothing is known to be changed, and that is not an answer: the log is not read, or the engine says that it changed something
+/// that the log read here does not have yet.
+fn unsure(a: &App, open: usize) -> bool {
+    let st = status(a);
+    open == 0 && (a.d.ov.unread || f(&st["choke"]["held"]) > 0.0 || !paused_groups(st).is_empty())
+}
+/// What a run before this one left changed, while none runs: nothing says then that nothing is changed.
+pub fn left(a: &App) -> Option<String> {
+    match groups(&open_now(a)).len() {
+        0 if a.d.ov.unread => Some("Reading what is still changed.".into()),
+        0 => None,
+        n => Some(format!("{} still changed from the last run.", count2(n, "app is", "apps are"))),
+    }
 }
 
 // ---------- the status card ----------
@@ -107,12 +123,14 @@ pub fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
     let first = |i: &[Item], none: &str| i.first().map_or(none.to_string(), |x| x.title.clone());
     let cur = &st["choke"]["now"];
     let k = tiles(150.0, SP3, vec![
-        if a.d.ov.unread && open.is_empty() { waits("Changes in place now") } else { kpi(open.len(), "Changes in place now", if open.is_empty() { C::T1 } else { C::Acc }, if open.is_empty() { "nothing changed right now".into() } else { format!("on {}", count(apps, "app")) }) },
+        if unsure(a, open.len()) { waits("Changes in place now") } else { kpi(open.len(), "Changes in place now", if open.is_empty() { C::T1 } else { C::Acc }, if open.is_empty() { "nothing changed right now".into() } else { format!("on {}", count(apps, "app")) }) },
         kpi(acts.len(), "Need your action", if acts.is_empty() { C::T1 } else { C::Warn }, first(acts, "nothing to do")),
         kpi(notes.len(), "Need your attention", C::T1, first(notes, "all clear")),
         // how often it stepped in, not how many processes that took: one slow-down of a browser is a hundred changes
         match (num(&status(a)["choke"]["today"]["acted"]), num(&status(a)["choke"]["today"]["times"]).unwrap_or(0.0) as usize) {
             (Some(n), full) => {
+                // (the one that runs is one, whatever was counted)
+                let full = full.max(cur.is_object() as usize);
                 let games = num(&status(a)["choke"]["today"]["games"]).unwrap_or(0.0) as usize;
                 let choked = match full {
                     0 => "nothing choked your PC".into(),
@@ -124,7 +142,7 @@ pub fn hero(a: &App, acts: &[Item], notes: &[Item]) -> Node {
                     1 => ", a game ran once".into(),
                     n => format!(", a game ran {n} times"),
                 };
-                let still = if cur.is_object() { format!(", and still does since {}", hm(ts(cur))) } else { String::new() };
+                let still = if cur.is_object() && around::Pressing::now(a).any() { format!(", and still does since {}", hm(ts(cur))) } else { String::new() };
                 kpi(n as usize + games, "Times it acted today", C::T1, choked + &still + &played)
             }
             _ => kpi(day("live"), "Changes in the last 24 h", C::T1, format!("{} undone", day("undo"))),
@@ -187,9 +205,9 @@ pub fn actions(a: &App) -> Vec<Item> {
     let (d, st) = (&a.d, status(a));
     let mut v = Vec::new();
     if !d.on {
-        v.push(Item::new("Paceline is off", "Nothing on your PC is watched or changed until you turn it on.", "Turn Paceline on", |a| set_paceline(a, true)).first());
+        v.push(Item::new("Paceline is off", "Paceline watches and changes nothing until you turn it on.", "Turn Paceline on", |a| set_paceline(a, true)).first());
     } else if d.tried && !d.up {
-        v.push(if let Some(o) = &d.other { Item::new("Another Paceline runs on this PC", format!("This one shares its port with {}, so it shows no data. Turn that one off, then start this one.", engine::other_words(o)), "Start Paceline", |a| set_paceline(a, true)) } else { Item::new("Paceline is on, but its engine is not running", "Nothing is watched or changed until it starts.", "Start Paceline", |a| set_paceline(a, true)) }.first());
+        v.push(if let Some(o) = &d.other { Item::new("Another Paceline runs on this PC", format!("This one shares its port with {}, so it shows no data. Turn that one off, then start this one.", engine::other_words(o)), "Start Paceline", |a| set_paceline(a, true)) } else { Item::new("Paceline is on, but its engine is not running", "Paceline watches and changes nothing until it starts.", "Start Paceline", |a| set_paceline(a, true)) }.first());
     }
     // (without an engine nobody knows what still runs changed: the items above start one, and it settles or tries again)
     v.extend(stuck_cards(st).into_iter().map(|(t, w)| Item::new(t, w, "", |_| {})));
@@ -358,15 +376,15 @@ fn did_words(e: &Value) -> String {
     format!("{} {}{}.", if yes(&e["already"]) { "Already slowed for your game:" } else { "Slowed" }, apps_of(&c), if p > 0 { format!(", then paused {}", count2(p, "of your job", "of your jobs")) } else { String::new() })
 }
 /// What is full now, with the readings of this moment, and what was seen since it began.
-fn full_now(c: &Value, cur: &Value) -> String {
-    let began = format!("Seen so far: {}.", s(&cur["words"]));
-    let on = names(&c["active"]);
-    let v: Vec<String> = on.iter().map(|k| match k.as_str() {
-        "cpu" => format!("the CPU{}", num(&c["cpu"]).map_or(String::new(), |p| format!(" ({} in use)", ink(level_ink(p, LOAD.get().1), format!("{p:.0}%"))))),
+fn full_now(a: &App, c: &Value, cur: &Value) -> String {
+    let began = format!("Seen so far: {}.", was(s(&cur["words"])));
+    let p = around::Pressing::now(a);
+    let on = [("cpu", p.cpu || p.waits), ("disk", p.disk), ("memory", p.memory)];
+    let v: Vec<String> = on.iter().filter(|k| k.1).map(|k| match k.0 {
+        "cpu" => format!("the CPU{}", around::load_now(a).map_or(String::new(), |x| format!(" ({} in use)", ink(around::cpu_ink(a), format!("{x:.0}%"))))),
         "disk" => format!("the disk{}", num(&c["disk_queue"]).map_or(String::new(), |q| format!(" ({})", count2(q as usize, "request waits", "requests wait")))),
         _ => format!("memory{}", num(&c["free_mb"]).map_or(String::new(), |m| format!(" ({} free, {} pages a second read back from disk)", gb(m), many_of(num(&c["pageins"]).unwrap_or(0.0) as usize)))),
     }).collect();
-    // (each counts until it was fine for a while, so a reading of this moment can look fine already)
     if v.is_empty() { began } else { format!("Under pressure now: {}. {began}", v.join(" and ")) }
 }
 /// How many programs run slowed now and did since it began. An engine from before 0.4.14 does not say.
@@ -391,12 +409,14 @@ pub fn choke(a: &App, st: &Value) -> Option<Node> {
     let (already, held) = (f(&t["already"]) as usize, f(&t["held"]) as usize);
     let acted = acted.saturating_sub(held);
     let (before, after) = (num(&t["late_before"]), num(&t["late_after"]));
-    let role = if cur.is_object() { C::Bad } else if times > 0 { C::Warn } else { C::Acc };
-    let lead = if cur.is_object() { format!("Your PC is choking now, since {} ({}).", hm(ts(cur)), dur((now - ts(cur)).max(0.0))) } else if times == 0 { "No, nothing has choked your PC so far today.".into() } else { format!("Yes, {} today.", if times == 1 { "once".into() } else { format!("{times} times") }) };
+    // (it is on record until it was quiet for a while: what presses now is another question)
+    let chokes = cur.is_object() && around::Pressing::now(a).any();
+    let role = if chokes { C::Bad } else if cur.is_object() || times > 0 { C::Warn } else { C::Acc };
+    let lead = if cur.is_object() && !chokes { format!("Your PC choked from {} on and has room now.", hm(ts(cur))) } else if cur.is_object() { format!("Your PC is choking now, since {} ({}).", hm(ts(cur)), dur((now - ts(cur)).max(0.0))) } else if times == 0 { "No, nothing has choked your PC so far today.".into() } else { format!("Yes, {} today.", if times == 1 { "once".into() } else { format!("{times} times") }) };
     let mut did = if !yes(&c["on"]) {
         "Paceline only watches: background calming is switched off in the settings file (restraint or pressure, enabled), so it slows nothing.".to_string()
     } else if cur.is_object() {
-        format!("{} {}", full_now(c, cur), did_words(cur))
+        format!("{} {}", full_now(a, c, cur), did_words(cur))
     } else if times > 0 {
         let mut w = if already + held > 0 {
             let n = |n: usize| if n == 1 { "once".to_string() } else { format!("{n} times") };
@@ -467,7 +487,7 @@ pub fn choke(a: &App, st: &Value) -> Option<Node> {
             let cut = if yes(&e["cut"]) { " until Paceline ended" } else { "" };
             let when = format!("{}{}, {}{cut}", if same { String::new() } else { format!("{} ", weekday(t0)) }, hm(t0), dur((end - t0).max(1.0)));
             let delay = num(&e["late_before"]).zip(num(&e["late_after"])).map_or("not measured".into(), |(b, x)| format!("{} to {}", late(b), late(x)));
-            l.push(line([when, cap(s(&e["words"])), did_words(e), delay], false));
+            l.push(line([when, cap(&was(s(&e["words"]))), did_words(e), delay], false));
         }
         v.push(col(l).top(SP3));
     }
@@ -591,6 +611,8 @@ pub fn paused(a: &App, st: &Value) -> Option<Node> {
 
 // ---------- what it is doing ----------
 
+/// The rows that say that something was done, and what was done cannot always be undone.
+pub const DONE: [&str; 3] = ["live", "ended", "freed"];
 pub fn doing(a: &App, st: &Value) -> Node {
     let (d, now) = (&a.d, a.time());
     let modes = &st["modes"];
@@ -598,7 +620,8 @@ pub fn doing(a: &App, st: &Value) -> Node {
     for k in parts_now(modes) {
         let rows: Vec<&Arc<JRow>> = d.ov.since(now - 3600.0).iter().filter(|r| &*r.feature == k || k == "learner" && &*r.feature == "learner-kept").collect();
         let n = |kind: &str| total(rows.iter().copied().filter(|r| &*r.kind == kind));
-        let (live, would) = (n("live"), n("shadow"));
+        // (a program it ended or memory it freed is done too)
+        let (live, would) = (DONE.iter().map(|k| n(k)).sum::<usize>(), n("shadow"));
         // the rules part acts only on the owner's rules, and only with "Prioritize my games and listed apps" on
         let rd = d.rules.as_ref();
         let no_rules = k == "rules" && rd.is_some_and(|r| r["rules"].as_array().is_some_and(|l| l.is_empty()));
@@ -627,7 +650,7 @@ pub fn doing(a: &App, st: &Value) -> Node {
             g.dedup();
             Some(format!("Learning on {}, {} kept", count(g.len(), "game"), count(m.values().filter(|x| !x["kept"].is_null()).count(), "setting")))
         });
-        let slots = (0..12).map(|i| total(rows.iter().copied().filter(|r| matches!(&*r.kind, "live" | "shadow") && ((r.ts - now + 3600.0) / 300.0) as i32 == i))).collect();
+        let slots = (0..12).map(|i| total(rows.iter().copied().filter(|r| (&*r.kind == "shadow" || DONE.contains(&&*r.kind)) && ((r.ts - now + 3600.0) / 300.0) as i32 == i))).collect();
         let (name, desc) = part(k).unwrap();
         v.push(tile(name, desc, role, word, strip(slots, if role == C::Acc { C::Acc } else { C::Pc }, format!("{name}: actions per 5 minutes over the last hour")).bot(SP1), line, extra));
     }
@@ -666,7 +689,7 @@ fn groups(open: &[Arc<JRow>]) -> Vec<Group> {
 pub fn impacted(a: &App) -> Node {
     let (d, now) = (&a.d, a.time());
     let g = groups(&open_now(a));
-    let sub = if g.is_empty() && d.ov.unread {
+    let sub = if unsure(a, g.len()) {
         "Reading what is changed right now.".into()
     } else if g.is_empty() {
         if d.on { "Nothing is changed right now. Your apps run as Windows sets them.".into() } else { "Nothing: Paceline is off and every change it made is undone.".into() }
@@ -676,7 +699,7 @@ pub fn impacted(a: &App) -> Node {
         format!("{} still changed from the last run. Paceline undoes them the next time it runs.", count(g.len(), "app"))
     };
     let mut v = vec![text(sub, SM, C::T2).m(0.0, -SP2, 0.0, SP3)];
-    if g.is_empty() && !d.ov.unread {
+    if g.is_empty() && !unsure(a, 0) {
         v.push(empty("No changes in place", if d.on { "When Paceline changes an app, it shows here with what and since when." } else { "Turn Paceline on to let it act again." }));
     }
     for (i, (_, _, rows)) in g.iter().take(8).enumerate() {
@@ -893,7 +916,7 @@ mod tests {
     }
     fn overloaded(kinds: &[&str]) -> Value {
         let t = 1_800_000_000 - 7_200;
-        serde_json::json!({"modes": {"calm": "live", "restraint": "live", "hold": "live"}, "ts": 1_800_000_000, "choke": {"on": true, "active": ["cpu", "memory"], "cpu": 91, "free_mb": 3072, "pageins": 2345, "disk_queue": 0, "held": 412, "held_apps": 7, "for_game": [], "past": [],
+        serde_json::json!({"modes": {"calm": "live", "restraint": "live", "hold": "live"}, "ts": 1_800_000_000, "cpu_total": 91, "choke": {"on": true, "active": ["cpu", "memory"], "cpu": 91, "free_mb": 3072, "pageins": 2345, "disk_queue": 0, "held": 412, "held_apps": 7, "for_game": [], "past": [],
             "now": {"ts": t, "end": 1_800_000_000, "kinds": kinds, "words": "the CPU is full (92%)", "calmed": ["node.exe (9 processes): 40% CPU"], "slowed": 14_350, "nothing": "", "paused": 0},
             "today": {"times": 1, "acted": 1, "nothing": 0, "held": 0, "already": 0, "games": 0, "secs": 7200, "slowed_secs": 7200, "late_before": null, "late_after": null}}})
     }
@@ -901,20 +924,59 @@ mod tests {
     #[test]
     fn an_overload_that_lasts_is_told_with_its_numbers() {
         let o = words_of(overloaded(&["cpu", "memory"]), false);
-        for w in ["Your PC is choking now, since ", "(2h00m).", "the CPU (91% in use) and memory (3.0 GB free, 2,345 pages a second read back from disk)", "Seen so far: the CPU is full (92%).", "412 programs run slowed now, 14,350 since it began", "your PC choked once, and still does since"] {
+        for w in ["Your PC is choking now, since ", "(2h00m).", "the CPU (91% in use) and memory (3.0 GB free, 2,345 pages a second read back from disk)", "Seen so far: the CPU was full (92%).", "412 programs run slowed now, 14,350 since it began", "your PC choked once, and still does since"] {
             assert!(o.contains(w), "{w}: {o}");
         }
+        // it has room now and is on record still; then a full moment that is on no record: neither is a choke since a time
+        let mut st = overloaded(&["cpu", "memory"]);
+        st["cpu_total"] = 26.0.into();
+        st["choke"]["pressing"] = serde_json::json!([]);
+        let o = words_of(st.clone(), false);
+        assert!(o.contains("and has room now.") && o.contains("your PC choked once") && !o.contains("still does since") && !o.contains("is choking now"), "{o}");
+        st["cpu_total"] = 97.0.into();
+        st["choke"]["now"] = Value::Null;
+        let o = words_of(st, false);
+        assert!(o.contains("Yes, once today.") && !o.contains("still does since") && !o.contains("is choking now"), "{o}");
         // an engine from before this one: no made-up number
         let mut st = overloaded(&["cpu"]);
         st["choke"]["now"].as_object_mut().unwrap().remove("slowed");
         let o = words_of(st, false);
         assert!(o.contains("Your PC is choking now, since") && !o.contains("since it began"));
     }
+    /// What the log of a program says when it has no row, and when its rows are no changes of the usual kind.
+    #[test]
+    fn a_program_without_a_row_is_not_called_untouched() {
+        let row = |kind: &str| super::super::super::history::open_row(&serde_json::json!({"kind": kind, "ts": 1_799_999_000, "exe": "a.exe", "pid": 5, "feature": "calm", "action": {"restrain": "calm"}}));
+        let g = super::super::super::procs::Group { name: "a.exe".into(), ..Default::default() };
+        let says = |unread: bool, rows: Vec<Arc<JRow>>, open: Vec<Arc<JRow>>, only: bool| {
+            let mut a = App::new(true, false, 1040.0);
+            a.d.now = Some(1_800_000_000.0);
+            a.l.changes_only = only;
+            a.d.ov = Arc::new(super::super::super::history::Overview { unread, rows, ..Default::default() });
+            fn all(n: &Node) -> String {
+                n.words() + "\n" + &n.kids.iter().map(all).collect::<String>()
+            }
+            all(&busy::timeline(&a, &g, &open, ""))
+        };
+        assert!(says(true, vec![], vec![], false).contains("Reading what was done."));
+        assert!(says(false, vec![], vec![row("live")], false).contains("The change was made more than 8 days ago."));
+        assert!(says(false, vec![], vec![], false).contains("Nothing done to a.exe is on record in the last 8 days."));
+        let o = says(false, vec![row("ended")], vec![], true);
+        assert!(o.contains("1 action, 1 change ") && !o.contains("No changes"), "{o}");
+        assert!(says(false, vec![row("shadow")], vec![], true).contains("No changes: everything here was only logged"));
+    }
     /// The files are not read yet: no "0" and no "nothing" for what is not known.
     #[test]
     fn nothing_is_called_none_before_the_files_are_read() {
         let none = ["nothing changed right now", "No actions in the last hour", "No changes in place", "No changes or undos in the last 24 h", "Nothing is changed right now", "Paceline: 0 changes"];
-        let (before, after) = (words_of(overloaded(&["cpu"]), true), words_of(overloaded(&["cpu"]), false));
+        let mut st = overloaded(&["cpu"]);
+        // (412 programs run slowed, and no row says so yet)
+        let held = words_of(st.clone(), false);
+        for w in [none[0], none[2], none[4]] {
+            assert!(!held.contains(w), "{w}");
+        }
+        st["choke"]["held"] = 0.into();
+        let (before, after) = (words_of(st.clone(), true), words_of(st, false));
         for w in none {
             assert!(!before.contains(w) && after.contains(w), "{w}");
         }

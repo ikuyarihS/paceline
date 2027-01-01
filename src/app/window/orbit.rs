@@ -73,8 +73,9 @@ pub enum Mood {
 pub struct Hour {
     /// there are samples of it
     pub seen: bool,
-    /// how often the PC was full, and how often Paceline did something then
+    /// how often the PC was full, how often programs only waited for a CPU that was not, and how often Paceline did something then
     pub full: u32,
+    pub waited: u32,
     pub helped: u32,
 }
 

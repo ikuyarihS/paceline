@@ -148,7 +148,7 @@ impl Prog {
         }
         v.extend((!self.note.is_empty()).then(|| self.note.clone()));
         if v.len() == 2 {
-            v.push("Normal: nothing was done to it".into());
+            v.push("Normal: nothing of it is changed now".into());
         }
         v
     }
@@ -893,7 +893,7 @@ mod tests {
         assert!(area(&b, 0) > 1.7 * area(&b, 2) && area(&b, 2) > area(&b, 6) && area(&b, 100) >= 36.0);
         let lit = |n| blocks(&g, crowd(129, n, |_| 1.0), 312.0, 74.0).cells.iter().filter(|c| !c.tag && c.kind != Kind::Left).map(|c| c.of).collect::<HashSet<_>>().len();
         assert_eq!([0, 1, 7, 14, 60, 129].map(lit), [0, 1, 7, 14, 60, 129]);
-        assert_eq!(b.words("p0/0"), ["Brave", "12% of the CPU over the last minute", "Normal: nothing was done to it"]);
+        assert_eq!(b.words("p0/0"), ["Brave", "12% of the CPU over the last minute", "Normal: nothing of it is changed now"]);
         assert!(b.is_job("p1/0") && !b.is_job("p0/0"));
     }
     /// 60 readings with a use that jumps about by nearly half: no block changes places, and the sizes go softly. A program that

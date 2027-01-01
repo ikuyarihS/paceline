@@ -1334,8 +1334,9 @@ impl App {
     // ---------- scrolling ----------
     fn scroll_to(&mut self, y: f32) {
         let was = self.scroll;
-        self.scroll = y.clamp(0.0, (self.height - self.view_h).max(0.0)).round();
-        let si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_POS, nMin: 0, nMax: self.height.ceil() as i32 - 1, nPage: self.view_h.max(1.0) as u32, nPos: self.scroll as i32, nTrackPos: 0 };
+        let (all, page) = bar(self.height, self.view_h);
+        self.scroll = y.clamp(0.0, if all > page { (self.height - self.view_h).ceil() } else { 0.0 }).round();
+        let si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_POS, nMin: 0, nMax: all - 1, nPage: page as u32, nPos: self.scroll as i32, nTrackPos: 0 };
         unsafe { windows_sys::Win32::UI::Controls::SetScrollInfo(self.hwnd as HWND, SB_VERT, &si, 1) };
         if self.scroll != was {
             self.redraw();
@@ -2201,6 +2202,12 @@ fn zlib(d: &[u8]) -> Vec<u8> {
     o
 }
 
+/// What Windows is told for the scroll bar: (the page's height, the window's height). A page less than one unit taller than
+/// the window has nothing to scroll to: at 125 or 150% a page that fills the window exactly is a fraction off.
+fn bar(height: f32, view: f32) -> (i32, i32) {
+    let page = view.max(1.0) as i32;
+    if height - view < 1.0 { (page, page) } else { (height.ceil() as i32, page) }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3186,6 +3193,25 @@ mod tests {
                 }
             }
         }
+    }
+    /// A page that fills the window has no scroll bar, at every size in points and every scale of Windows; a longer one has it.
+    #[test]
+    fn a_page_that_fits_has_no_scroll_bar() {
+        let mut full = 0;
+        for k in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for px in (690..1300).step_by(7) {
+                let mut a = render::orbit_app(993.0);
+                (a.dpi, a.view_h) = (96.0 * k, (px as f32 * k).round() / k + 1.0 / 3.0);
+                a.build();
+                let (all, page) = bar(a.height, a.view_h);
+                let over = a.height - a.view_h;
+                assert_eq!(all > page, over >= 1.0, "{k} {px}: {} in {}", a.height, a.view_h);
+                assert!(over < 1.0 || over >= 8.0 || px < 760, "{k} {px}: {over} over");
+                full += (over.abs() < 1.0) as usize;
+            }
+        }
+        assert!(full > 200, "{full}");
+        assert_eq!([bar(800.4, 800.4), bar(801.9, 800.4), bar(0.0, 0.0)], [(800, 800), (802, 800), (1, 1)]);
     }
     /// The biggest slowed program has a long name: it is a bubble with a name on the page, and the words about it have all of it.
     #[test]

@@ -25,9 +25,9 @@ pub struct Band {
 const fn band(key: &'static str, std: (u32, u32), lo: u32, hi: u32, gap: u32, step: u32, unit: &'static str) -> Band {
     Band { key, std, lo, hi, gap, step, unit, now: [AtomicU32::new(std.0), AtomicU32::new(std.1)] }
 }
-/// Light, medium from 30%, busy from 70% (owner 2026-12-25).
+/// The load: busy, and orange, from 70%. The 30 colours nothing: 0.4.19 reads it.
 pub static LOAD: Band = band("load", (30, 70), 10, 90, 10, 5, "%");
-/// Memory in use: fine, filling up from 70, nearly full from 85%.
+/// Memory in use: nearly full, and orange, from 85%. The 70 colours nothing: 0.4.19 reads it.
 pub static RAM: Band = band("memory", (70, 85), 10, 95, 5, 5, "%");
 impl Band {
     pub fn get(&self) -> (u32, u32) {
@@ -57,8 +57,8 @@ impl Band {
         format!("{}{} or more", self.get().1, self.unit) // plain: the limit itself
     }
 }
-/// Over this a PC or a core counts as maxed out: the time and the cores counted, no band of its own.
-pub const MAXED: f64 = 85.0;
+/// From this on a PC or a core counts as maxed out: the time and the cores counted, no band of its own.
+pub use paceline::pressure::{maxed, MAXED};
 /// Under this many percent the CPU, the memory, the disk or the graphics card has little to do.
 pub const LOW: f64 = 50.0;
 /// A number's colour: red and orange by its two limits, blue under `low`, and white between (owner 2027-01-01: "that should be
@@ -363,7 +363,7 @@ pub struct Range {
     pub now: [Option<f64>; 3],
     /// CPU and graphics card temperature now, from the fan app; none = not said
     pub temps: [Option<f64>; 2],
-    /// the CPU is what is full now: its number is red
+    /// the CPU is full now, by the number in `now`: it is red
     pub full: bool,
     /// two graphics cards: what each is called and its load now, the one the temperature belongs to first; empty with one
     pub cards: Vec<(String, Option<f64>)>,
@@ -509,8 +509,9 @@ impl Range {
             .into_iter()
             .filter_map(|(n, v, t, role)| {
                 let v = v?;
-                let role = role.unwrap_or(load_role(v));
-                Some(End { words: format!("{n} {v:.0}%"), pct: Some((format!("{v:.0}%"), if n == "RAM" { ram_ink(v) } else if n == "CPU" && self.full { C::Bad } else { load_ink(v) })), temp: t.map(|t| (format!("{t:.0} °C"), temp_role(if n == "CPU" { Sensor::Cpu } else { Sensor::Gpu }, t))), role, y: y(v), top: 0.0 })
+                let full = n == "CPU" && self.full;
+                let role = role.unwrap_or(if full { C::Bad } else { load_role(v) });
+                Some(End { words: format!("{n} {v:.0}%"), pct: Some((format!("{v:.0}%"), if n == "RAM" { ram_ink(v) } else if full { C::Bad } else { load_ink(v) })), temp: t.map(|t| (format!("{t:.0} °C"), temp_role(if n == "CPU" { Sensor::Cpu } else { Sensor::Gpu }, t))), role, y: y(v), top: 0.0 })
             })
             .collect();
         if e.is_empty() {
@@ -530,6 +531,16 @@ impl Range {
     }
     fn plot(&self) -> f32 {
         RANGE_H - 34.0
+    }
+    /// The lines of the scale, and whether each has its number. Where the blue ends is a line of its own only under "Busy from",
+    /// and without its number when the two would touch.
+    fn scale(&self, busy: f64) -> Vec<(f64, bool)> {
+        const H: f64 = 16.0;
+        let mut v = vec![(0.0, true), (busy, true), (100.0, true)];
+        if LOW < busy {
+            v.insert(1, (LOW, (busy - LOW) / 100.0 * (self.plot() - 8.0) as f64 >= H));
+        }
+        v
     }
     pub fn node(self, name: String) -> Node {
         let me = std::rc::Rc::new(self);
@@ -599,14 +610,15 @@ impl Range {
         let y = |v: f64| pt + (1.0 - (v.clamp(0.0, 100.0) / 100.0) as f32) * (pb - pt);
         let mid = |s: &Step| if self.live { s.t0 } else { (s.t0 + self.step / 2.0).min(self.to) };
         let busy = LOAD.get().1 as f64;
-        // (where the blue ends)
-        let medium = LOW.min(busy);
         for (a, b, role) in [(busy, 0.0, C::Calm), (100.0, busy, C::Warn)] {
             c.fill_a(R::new(x0, y(a), x1 - x0, y(b) - y(a)), role, 0.1);
         }
-        for g in [0.0, medium, busy, 100.0] {
+        for (g, said) in self.scale(busy) {
             let gy = y(g).round();
             c.fill(R::new(x0, gy, x1 - x0, 1.0), C::Line);
+            if !said {
+                continue;
+            }
             let w = measure(c.g, &format!("{g:.0}%"), XS, false); // plain: only measured
             // (the scale is no reading: only its limit has its colour)
             c.text(&format!("{g:.0}%"), x0 - GAP - w.0, gy - w.1 / 2.0, XS, if matches!(load_ink(g), C::Cool | C::T1) { C::T2 } else { load_ink(g) }, false);
@@ -795,6 +807,29 @@ mod tests {
             assert!([C::Cool, C::Warn, C::Bad].iter().all(|r| [C::Bg, C::S1, C::S2, C::S3].iter().all(|s| contrast(r.rgb(dark), s.rgb(dark)) >= 4.5)), "a coloured number reads as text");
             assert!(CARDS.iter().all(|k| contrast(k.0.rgb(dark), C::S1.rgb(dark)) >= 3.0));
         }
+    }
+    /// The label at the chart's end and its dot: red while the CPU is full, as its number is on every page.
+    #[test]
+    fn the_end_of_the_chart_goes_with_the_state() {
+        for (full, role) in [(true, C::Bad), (false, C::Warn)] {
+            let e = Range { now: [Some(97.0), None, None], full, ..Default::default() }.ends();
+            assert_eq!((e[0].role, e[0].pct.as_ref().unwrap().1), (role, role), "{full}");
+        }
+        assert_eq!([84.4, 84.6, 85.0].map(maxed), [false, true, true], "by the number shown");
+    }
+    /// "Busy from" at 55 put "55%" and "50%" on each other, and at 50 or less the line and its label were drawn twice.
+    #[test]
+    fn the_scale_has_each_line_once_and_no_two_labels_touch() {
+        let r = Range::default();
+        for busy in (20..=90).map(f64::from) {
+            let v = r.scale(busy);
+            let y = |g: f64| (r.plot() - 8.0) as f64 * g / 100.0;
+            assert!(v.windows(2).all(|w| w[0].0 < w[1].0), "{busy}: a line twice: {v:?}");
+            let said: Vec<f64> = v.iter().filter(|x| x.1).map(|x| y(x.0)).collect();
+            assert!(said.windows(2).all(|w| w[1] - w[0] >= 16.0), "{busy}: labels touch: {v:?}");
+            assert!([0.0, busy, 100.0].iter().all(|g| v.contains(&(*g, true))) && (busy <= LOW || v.iter().any(|x| x.0 == LOW)), "{busy}: {v:?}");
+        }
+        assert_eq!(r.scale(70.0), [(0.0, true), (50.0, true), (70.0, true), (100.0, true)]);
     }
     #[test]
     fn a_number_has_the_colour_of_its_band() {

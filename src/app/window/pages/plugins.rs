@@ -15,6 +15,7 @@ pub fn signal(name: &str, v: &Value) -> Option<(String, String)> {
         "temps.gpu" => ("GPU temperature", known(num(v).map_or("-".into(), |t| ink(charts::temp_role(charts::Sensor::Gpu, t), format!("{t:.0} °C"))))),
         "fans.profile" => ("Fan profile", or(v, "Not known").into()),
         "fans.speeds" => ("Fan speeds", v.as_object().filter(|o| !o.is_empty()).map_or("None reported".into(), |o| o.iter().map(|(k, x)| format!("{k} {} rpm", num(x).map_or("-".into(), |r| format!("{r:.0}")))).collect::<Vec<_>>().join(", "))),
+        "fans.warnings" if v.is_null() => ("Fan app warnings", "Nothing to read from the fan app".into()),
         "fans.warnings" => {
             let w: Vec<&str> = list(v).iter().filter_map(|x| x["message"].as_str()).collect();
             ("Fan app warnings", match w.len() {
@@ -23,8 +24,8 @@ pub fn signal(name: &str, v: &Value) -> Option<(String, String)> {
                 n => format!("{n}: {}", w[0]),
             })
         }
-        "fans.app_running" if v.is_null() => ("Fan app", "Not found on this PC".into()),
-        "fans.app_running" => ("Fan app", is("Running", "Not seen in the last 2 minutes")),
+        "fans.app_running" if v.is_null() => ("Fan app", "Not found. Start the fan app, or turn on its \"Start with Windows\".".into()),
+        "fans.app_running" => ("Fan app", is("Running", "Wrote nothing in the last 2 minutes")),
         "fans.control" => ("Fan speed set by", fan_control(v).unwrap_or("Not known".into())),
         "game.active" => ("Game in front", or(v, "None").into()),
         "load" => ("PC load", num(v).map_or("-%".into(), charts::load_pct)),
@@ -35,6 +36,14 @@ pub fn signal(name: &str, v: &Value) -> Option<(String, String)> {
         _ => return Some((name.into(), if v.is_null() { "-".into() } else { v.to_string() })),
     };
     Some((k.into(), t))
+}
+/// The same on this page: the PC's load is the number and the colour that every page has, not the one the bus heard a moment ago.
+fn told(a: &App, name: &str, v: &Value) -> Option<(String, String)> {
+    let (k, t) = signal(name, v)?;
+    if name != "load" {
+        return Some((k, t));
+    }
+    Some((k, around::load_now(a).map_or("No reading now".into(), |p| ink(around::cpu_ink(a), format!("{p:.0}%")))))
 }
 /// Who runs the fan, in one plain sentence; None when the fan app left no log.
 fn fan_control(v: &Value) -> Option<String> {
@@ -73,7 +82,7 @@ pub fn page(a: &App) -> Node {
         } else {
             state_tag(C::Warn, "Not responding")
         };
-        let mut sees: Vec<Node> = p.publishes.iter().filter(|k| on && up && bus["signals"][k.as_str()]["from"] == p.name.as_str()).filter_map(|k| signal(k, &bus["signals"][k.as_str()]["value"])).map(|(k, t)| row2(&k, t)).collect();
+        let mut sees: Vec<Node> = p.publishes.iter().filter(|k| on && up && bus["signals"][k.as_str()]["from"] == p.name.as_str()).filter_map(|k| told(a, k, &bus["signals"][k.as_str()]["value"])).map(|(k, t)| row2(&k, t)).collect();
         if sees.is_empty() {
             sees.push(text(if !on { "Nothing: it is off." } else if up { "Nothing yet." } else { "Nothing: no word from it lately." }, SM, C::T2));
         }
@@ -85,7 +94,7 @@ pub fn page(a: &App) -> Node {
     v.push(memory_card(a));
     // a program without a plugin file may publish too: it is listed
     let quiet: Vec<&str> = all.iter().filter(|p| !(live(a, &p.name) && switches.is_on(p))).map(|p| p.name.as_str()).collect();
-    let mut sig: Vec<Node> = bus["signals"].as_object().into_iter().flatten().filter(|(_, x)| !quiet.iter().any(|n| x["from"] == *n)).filter_map(|(k, x)| Some((k, x, signal(k, &x["value"])?))).map(|(k, x, (label, t))| col(vec![said(&label, &t, MD, C::T1), text(format!("{k} from {}, {} ago", or(&x["from"], "?"), dur(f(&x["age_s"]))), SM, C::T3)]).bot(SP2)).collect();
+    let mut sig: Vec<Node> = bus["signals"].as_object().into_iter().flatten().filter(|(_, x)| !quiet.iter().any(|n| x["from"] == *n)).filter_map(|(k, x)| Some((k, x, told(a, k, &x["value"])?))).map(|(k, x, (label, t))| col(vec![said(&label, &t, MD, C::T1), text(format!("{k} from {}, {} ago", or(&x["from"], "?"), dur(f(&x["age_s"]))), SM, C::T3)]).bot(SP2)).collect();
     if sig.is_empty() {
         sig.push(text("No signal yet: plugins publish within a few seconds of starting.", SM, C::T2));
     }
@@ -329,6 +338,19 @@ fn free_now(a: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A fan app that is not found: what to do, and no good news from what was not read.
+    #[test]
+    fn a_fan_app_that_is_not_found_says_what_to_do() {
+        let v = paceline::plugins::fans::not_found();
+        let t = |k: &str| signal(k, v.get(k).unwrap()).unwrap().1;
+        let (app, warn) = (t("fans.app_running"), t("fans.warnings"));
+        assert!(app.contains("Start the fan app") && app.contains("\"Start with Windows\""), "{app}");
+        assert!(warn != "None" && warn.contains("othing to read"), "{warn}");
+        // found, and it has no status file: not read either
+        let v = paceline::plugins::fans::signals(None, None, None, None, false);
+        assert_eq!(signal("fans.warnings", &v["fans.warnings"]).unwrap().1, warn);
+        assert_eq!(signal("fans.warnings", &serde_json::json!([])).unwrap().1, "None", "read, and there is none");
+    }
     #[test]
     fn the_cleaner_names_its_own_limit_and_never_half_of_the_ram() {
         let r = |v: Value| rule(&v);

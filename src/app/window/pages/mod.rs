@@ -102,7 +102,7 @@ fn banners(a: &App) -> Vec<Node> {
     } else if d.tried && !d.up {
         let (words, start) = match d.last_ok {
             Some(t) => (format!("Lost contact with Paceline {} ago. Showing the last data it sent.", dur(t.elapsed().as_secs_f64())), !d.engine_runs),
-            None => ("Paceline is not running, so nothing on your PC is watched or changed.".into(), true),
+            None => (overview::left(a).map_or("Paceline is not running, so nothing on your PC is watched or changed.".into(), |l| format!("Paceline is not running, so nothing on your PC is watched. {l}")), true),
         };
         v.push(banner(C::Bad, words, start.then(|| start_button(a, "banner-start", "Start Paceline"))));
     }

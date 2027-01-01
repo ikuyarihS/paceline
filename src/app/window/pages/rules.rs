@@ -174,7 +174,7 @@ fn rule_row(a: &App, d: &Value, r: &Value, last: bool) -> Node {
         None if from == "list" => "On the Never touch list".into(),
         None => "Written in config.json".into(),
     };
-    let applied = if never { String::new() } else { num(&r["last_applied"]).map_or("  |  Not applied yet: it acts when the app starts".into(), |t| format!("  |  Last applied {}", ago(t, a.time()))) };
+    let applied = if never { String::new() } else { num(&r["last_applied"]).map_or(format!("  |  Not applied in the last 7 days{}", if running { "" } else { ": it acts when the app starts" }), |t| format!("  |  Last applied {}", ago(t, a.time()))) };
     let open = a.l.edit.as_ref().is_some_and(|e| e.name == name);
     let mut acts = Vec::new();
     if !never {

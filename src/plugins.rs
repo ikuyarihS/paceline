@@ -31,17 +31,92 @@ pub fn run_adapter(name: &str, every_secs: u64, mut signals: impl FnMut() -> Val
 pub mod fans {
     use super::*;
 
-    /// The fan app's folder: PACELINE_FANS_DIR, else the folder of its own Start with Windows
-    /// value (HKCU Run "FanCurveApp"), else its install folder under a fixed drive's Program Files.
-    pub fn find_dir() -> Option<PathBuf> {
+    /// The fan app's folder: PACELINE_FANS_DIR, else where it runs from now, else the folder of its own Start with Windows
+    /// value (HKCU Run "FanCurveApp"), else that of its scheduled task, else its install folder under a fixed drive's
+    /// Program Files.
+    /// `kept`: the folder it was in at the last look.
+    pub fn find_dir(kept: Option<&Path>) -> Option<PathBuf> {
         if let Ok(d) = std::env::var("PACELINE_FANS_DIR") {
             return Some(PathBuf::from(d));
         }
+        find_in(kept, || running(EXES), run_value, task, || crate::util::fixed_drives().into_iter().flat_map(|d| ["Program Files (x86)", "Program Files"].map(|f| d.join(f).join("auto-fan-curve"))).collect())
+    }
+    /// The fan app's window, and the program that runs the fans.
+    const EXES: &[&str] = &["FanCurveApp.exe", "fan-curve.exe"];
+    /// The first of these that is there: a value or a task left behind by a fan app that was moved or deleted names no folder.
+    /// Each is asked only when the ones before it gave none. A copy that runs wins over one that only lies there, so also over the
+    /// one that is kept. Of several that run: one that writes its files, then the one that was started last. So whoever asks, and
+    /// whenever it began to, gets the same one (the plugin and the window are two programs). While none runs, the kept one stays:
+    /// its files are the last ones that were written.
+    /// `running`: the paths, and when each was started.
+    pub fn find_in(kept: Option<&Path>, running: impl FnOnce() -> Vec<(String, u64)>, run: impl FnOnce() -> Option<String>, task: impl FnOnce() -> Option<String>, installed: impl FnOnce() -> Vec<PathBuf>) -> Option<PathBuf> {
+        let there = |d: Option<PathBuf>| d.map(home).filter(|d| d.exists());
+        let plain = |d: &Path| d.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        // by folder, each with the start of its first program: its window can be opened again at any time
+        let mut now: std::collections::BTreeMap<String, (u64, PathBuf)> = Default::default();
+        for (p, t) in running() {
+            if let Some(d) = there(Path::new(&p).parent().map(Path::to_path_buf)) {
+                let e = now.entry(plain(&d)).or_insert((t, d));
+                e.0 = e.0.min(t);
+            }
+        }
+        if let Some((_, d)) = now.into_values().max_by_key(|(t, d)| (["fan-status.json", "thermal-log.csv", "fan-curve.log"].iter().any(|n| new(d, n)), *t)) {
+            return Some(d);
+        }
+        if let Some(k) = kept.filter(|k| k.exists()) {
+            return Some(k.to_path_buf());
+        }
+        there(run().and_then(|v| dir_of_command(&v)))
+            .or_else(|| there(task().and_then(|x| dir_of_task(&x))))
+            .or_else(|| installed().into_iter().find(|p| p.exists()))
+    }
+    /// It was written in the last 2 minutes.
+    fn new(dir: &Path, n: &str) -> bool {
+        std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).is_ok_and(|m| m.elapsed().map_or(true, |e| e.as_secs() < 120))
+    }
+    /// The folder of the program a scheduled task starts (its XML): the fan app's own one, or the script that PowerShell runs
+    /// for an older fan app. Any other program's folder is not it.
+    fn dir_of_task(xml: &str) -> Option<PathBuf> {
+        let part = |tag: &str| {
+            let t = xml.split_once(&format!("<{tag}>"))?.1.split_once(&format!("</{tag}>"))?.0;
+            Some(t.trim().replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+        };
+        let of = |p: &str, names: &[&str]| {
+            let p = Path::new(p.trim());
+            p.file_name().and_then(|f| f.to_str()).filter(|f| names.iter().any(|n| f.eq_ignore_ascii_case(n))).and(p.parent()).map(Path::to_path_buf)
+        };
+        of(part("Command")?.trim_matches('"'), EXES).or_else(|| {
+            let a = part("Arguments")?;
+            a.split('"').chain(a.split_whitespace()).find_map(|p| of(p, &["fan-curve.ps1"]))
+        })
+    }
+    /// The full paths of the programs of these names that run now, and when each was started: one list of processes from
+    /// Windows, no new process.
+    pub fn running(names: &[&str]) -> Vec<(String, u64)> {
+        #[cfg(windows)]
+        return crate::collectors::live::processes().into_iter().filter(|p| names.iter().any(|n| p.exe.eq_ignore_ascii_case(n))).filter_map(|p| Some((crate::collectors::live::exe_path(p.pid)?, crate::collectors::live::created(p.pid)))).collect();
+        #[cfg(not(windows))]
+        {
+            let _ = names;
+            vec![]
+        }
+    }
+    /// The command of the fan app's own Start with Windows value.
+    fn run_value() -> Option<String> {
         let o = crate::util::hidden("reg.exe").args(["query", crate::startup::RUN_KEY, "/v", "FanCurveApp"]).output().ok()?;
-        let out = String::from_utf8_lossy(&o.stdout).to_string();
-        let from_run = out.lines().find_map(|l| l.trim_start().strip_prefix("FanCurveApp").map(|r| r.trim_start().trim_start_matches("REG_SZ").trim().to_string())).and_then(|v| dir_of_command(&v)).map(home);
-        // a value left behind by a fan app that was moved or deleted names no folder
-        from_run.filter(|d| d.exists()).or_else(|| crate::util::fixed_drives().into_iter().flat_map(|d| ["Program Files (x86)", "Program Files"].map(|f| d.join(f).join("auto-fan-curve"))).find(|p| p.exists()))
+        String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.trim_start().strip_prefix("FanCurveApp").map(|r| r.trim_start().trim_start_matches("REG_SZ").trim().to_string()))
+    }
+    /// The scheduled task the fan app makes for the program that runs the fans: Windows' own file of it, so nothing is started.
+    fn task() -> Option<String> {
+        let b = std::fs::read(PathBuf::from(std::env::var_os("SystemRoot")?).join(r"System32\Tasks\RazerFanCurve")).ok()?;
+        Some(match b.strip_prefix(&[0xff, 0xfe]) {
+            Some(b) => String::from_utf16_lossy(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+            None => String::from_utf8_lossy(&b).into_owned(),
+        })
+    }
+    /// What the plugin publishes while there is no fan app.
+    pub fn not_found() -> Value {
+        json!({"fans.app_running": null, "fans.warnings": null})
     }
 
     /// The Rust fan app sits in a folder of its own (`rust`) inside the one with the settings and status files.
@@ -50,24 +125,26 @@ pub mod fans {
         up.unwrap_or(dir)
     }
 
-    /// Where the fan app is. Not there: looked for again every 30 s (a look starts reg.exe), so one that is installed, or
-    /// set to start with Windows, while the plugin runs is found without switching the plugin off and on.
+    /// Where the fan app is. Looked at again every 30 s (a look may start reg.exe while none is known), however often it is
+    /// asked, so one that is started, or set to start with Windows, later is found without switching the plugin off and on, and
+    /// another copy that is started takes the place of one that does not run.
     #[derive(Default)]
     pub struct Finder {
         dir: Option<PathBuf>,
-        wait: u32,
+        /// the last look
+        at: Option<std::time::Instant>,
     }
+    const AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
     impl Finder {
-        /// Called at every publish (5 s).
-        pub fn dir(&mut self, look: impl FnOnce() -> Option<PathBuf>) -> Option<&Path> {
+        pub fn dir(&mut self, look: impl FnOnce(Option<&Path>) -> Option<PathBuf>) -> Option<&Path> {
+            self.dir_at(std::time::Instant::now(), look)
+        }
+        pub fn dir_at(&mut self, now: std::time::Instant, look: impl FnOnce(Option<&Path>) -> Option<PathBuf>) -> Option<&Path> {
             if self.dir.as_ref().is_some_and(|d| !d.exists()) {
-                (self.dir, self.wait) = (None, 0);
+                (self.dir, self.at) = (None, None);
             }
-            if self.dir.is_none() {
-                if self.wait == 0 {
-                    (self.dir, self.wait) = (look().filter(|d| d.exists()), 6);
-                }
-                self.wait -= 1;
+            if self.at.is_none_or(|t| now.saturating_duration_since(t) >= AGAIN) {
+                (self.dir, self.at) = (look(self.dir.as_deref()).filter(|d| d.exists()), Some(now));
             }
             self.dir.as_deref()
         }
@@ -91,7 +168,8 @@ pub mod fans {
 
     /// The signals from the fan app's files (contents, so tests feed real shapes):
     /// temps.cpu / temps.gpu (C), fans.speeds (header name -> rpm, headers in use), fans.profile,
-    /// fans.warnings (the fan app's own health messages), fans.app_running (its status file, log or csv fresh).
+    /// fans.warnings (the fan app's own health messages; null without a fresh status file: nothing was read, which is not
+    /// "none"), fans.app_running (its status file, log or csv fresh).
     /// Temps come from fan-live.json when present, else fan-status.json, else the newest
     /// thermal-log.csv row; a status file that is not fresh gives none (read() leaves out the other two when old).
     pub fn signals(status: Option<&str>, auto: Option<&str>, live: Option<&str>, csv: Option<&str>, status_fresh: bool) -> Value {
@@ -126,7 +204,7 @@ pub mod fans {
             _ => vec![],
         };
         let warnings: Vec<Value> = items.iter().filter_map(|h| Some(json!({"level": h["level"].as_str().unwrap_or("info"), "message": h["message"].as_str()?}))).collect();
-        json!({"temps.cpu": cpu, "temps.gpu": gpu, "fans.speeds": speeds, "fans.profile": profile, "fans.warnings": warnings, "fans.app_running": status_fresh})
+        json!({"temps.cpu": cpu, "temps.gpu": gpu, "fans.speeds": speeds, "fans.profile": profile, "fans.warnings": (status_fresh && st.is_some()).then_some(warnings), "fans.app_running": status_fresh})
     }
 
     /// Who sets the fan speed: `{"by":"app","rpm":N}` when the fan app wrote a target in its
@@ -171,7 +249,7 @@ pub mod fans {
         let rd = |n: &str| std::fs::read_to_string(dir.join(n)).ok();
         // each file by its own age: they keep the last values after the app stopped, and the log can be quiet for
         // minutes while the app runs (it gets a line only when something changes, the csv one every few seconds)
-        let new = |n: &str| std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).is_ok_and(|m| m.elapsed().map_or(true, |e| e.as_secs() < 120));
+        let new = |n: &str| new(dir, n);
         let (fresh, csv_fresh) = (new("fan-status.json"), new("thermal-log.csv"));
         // the csv grows to MBs: only its header and its last 4 KB
         let csv = std::fs::File::open(dir.join("thermal-log.csv")).ok().filter(|_| csv_fresh).and_then(|mut f| {
@@ -318,7 +396,12 @@ mod tests {
         assert_eq!((s["temps.cpu"].clone(), s["temps.gpu"].clone()), (json!(79.0), json!(42.6)), "csv's last row");
         assert_eq!(s["fans.app_running"], false);
         let s = fans::signals(None, None, None, None, false);
-        assert!(s["temps.cpu"].is_null() && s["fans.warnings"].as_array().unwrap().is_empty());
+        assert!(s["temps.cpu"].is_null());
+        // found, and no status file, a damaged one or an old one: nothing was read, which is not "no warnings"
+        for (status, fresh) in [(None, false), (None, true), (Some("{ damaged"), true), (Some(STATUS), false)] {
+            assert!(fans::signals(status, None, None, Some(CSV), fresh)["fans.warnings"].is_null(), "{status:?} {fresh}");
+        }
+        assert_eq!(fans::signals(Some("{}"), None, None, None, true)["fans.warnings"], json!([]), "read, and there is none");
     }
     #[test]
     fn fans_temperatures_come_only_from_files_written_lately() {
@@ -388,19 +471,163 @@ mod tests {
         let d = std::env::temp_dir().join(format!("paceline-fans-later-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let (mut f, mut looks) = (fans::Finder::default(), 0);
-        for _ in 0..12 {
-            assert!(f.dir(|| { looks += 1; None }).is_none());
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        for i in 0..12 {
+            assert!(f.dir_at(at(i * 5), |_| { looks += 1; None }).is_none());
         }
-        assert_eq!(looks, 2, "one look every 6 publishes");
-        assert_eq!(f.dir(|| Some(d.clone())), Some(d.as_path()));
-        assert_eq!(f.dir(|| panic!("found: no more looks")), Some(d.as_path()));
+        assert_eq!(looks, 2, "one look every 30 s");
+        assert_eq!(f.dir_at(at(60), |_| Some(d.clone())), Some(d.as_path()));
+        assert_eq!(f.dir_at(at(89), |_| panic!("not before 30 s")), Some(d.as_path()));
+        assert_eq!(f.dir_at(at(200), |k| k.map(Path::to_path_buf)), Some(d.as_path()));
         std::fs::remove_dir_all(&d).unwrap();
         // its Start with Windows value still names the folder
         looks = 0;
-        for _ in 0..12 {
-            assert!(f.dir(|| { looks += 1; Some(d.clone()) }).is_none());
+        for i in 0..12 {
+            assert!(f.dir_at(at(300 + i * 5), |_| { looks += 1; Some(d.clone()) }).is_none());
         }
-        assert_eq!(looks, 2, "taken away: looked for at once, then every 6 publishes");
+        assert_eq!(looks, 2, "taken away: looked for at once, then every 30 s");
+        // the window asks every 2 s: no more looks for that
+        let mut f = fans::Finder::default();
+        looks = 0;
+        for i in 0..30 {
+            assert!(f.dir_at(at(i * 2), |_| { looks += 1; None }).is_none());
+        }
+        assert_eq!(looks, 2, "every 30 s, however often it is asked");
+    }
+    /// A laptop, 2027-01-01: unzipped into a Downloads folder and started there, with no Start with Windows value.
+    #[test]
+    fn fans_app_is_found_by_what_runs_and_by_its_task() {
+        let d = std::env::temp_dir().join(format!("paceline-fans-run-{}", std::process::id()));
+        let (zip, old) = (d.join("Downloads & more").join("auto-fan-curve"), d.join("old"));
+        std::fs::create_dir_all(zip.join("rust")).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(zip.join("fan-curve.json"), "{}").unwrap();
+        let path = |p: PathBuf| p.display().to_string();
+        let find = |running: Vec<String>, run: Option<String>, task: Option<String>, installed: Vec<PathBuf>| fans::find_in(None, || running.into_iter().map(|p| (p, 1)).collect(), || run, || task, || installed);
+        for exe in ["rust/FanCurveApp.exe", "rust/fan-curve.exe", "FanCurveApp.exe"] {
+            assert_eq!(find(vec![path(zip.join(exe))], None, None, vec![]), Some(zip.clone()), "{exe} runs");
+        }
+        let old_run = Some(format!("\"{}\" --tray", path(old.join("FanCurveApp.exe"))));
+        assert_eq!(find(vec![path(zip.join("FanCurveApp.exe"))], old_run.clone(), None, vec![old.clone()]), Some(zip.clone()), "the one that runs, not one that was left behind");
+        let xml = |command: String, arguments: String| Some(format!("<?xml version=\"1.0\"?><Task><Actions><Exec>\r\n<Command>{}</Command>\r\n<Arguments>{}</Arguments></Exec></Actions></Task>", command.replace('&', "&amp;"), arguments.replace('&', "&amp;")));
+        assert_eq!(find(vec![], None, xml(path(zip.join("rust").join("fan-curve.exe")), "-Config x".into()), vec![]), Some(zip.clone()), "its task");
+        // the fan app before its own program: PowerShell runs the script
+        assert_eq!(find(vec![], None, xml("powershell.exe".into(), format!("-NoProfile -File \"{}\"", path(zip.join("fan-curve.ps1")))), vec![]), Some(zip.clone()));
+        assert_eq!(find(vec![], None, xml(r"C:\Windows\System32\cmd.exe".into(), "/c x".into()), vec![]), None, "another program's folder is not it");
+        assert_eq!(find(vec![], old_run, None, vec![]), Some(old.clone()), "the Start with Windows value, as before");
+        assert_eq!(find(vec![path(d.join("gone").join("FanCurveApp.exe"))], None, None, vec![d.join("none"), old.clone()]), Some(old.clone()));
+        assert_eq!(find(vec![], None, None, vec![]), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    /// An older copy lies on the disk, was found first and is kept; then a newer one is started elsewhere. The one that runs is it,
+    /// within 30 s; two that run do not take turns: it is the one that was started last; and when none runs the last one stays.
+    #[test]
+    fn a_fan_app_that_runs_wins_over_one_that_only_lies_there() {
+        let d = std::env::temp_dir().join(format!("paceline-fans-two-{}", std::process::id()));
+        let (v1, v2) = (d.join("b one"), d.join("a two"));
+        for v in [&v1, &v2] {
+            std::fs::create_dir_all(v).unwrap();
+        }
+        let exe = |v: &PathBuf| v.join("FanCurveApp.exe").display().to_string();
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let left = || format!("<Task><Command>{}</Command></Task>", exe(&v1));
+        // (found by its task, by its Run value, in its install folder, or because it ran)
+        for how in 0..4 {
+            let asked = std::cell::Cell::new(0);
+            let look = |k: Option<&Path>, runs: Vec<String>| fans::find_in(k, || runs.into_iter().map(|p| { let t = if p.eq_ignore_ascii_case(&exe(&v1)) { 1 } else { 2 }; (p, t) }).collect(), || { asked.set(asked.get() + 1); (how == 1).then(|| format!("\"{}\" --tray", exe(&v1))) }, || (how == 0).then(left), || if how == 2 { vec![v1.clone()] } else { vec![] });
+            let mut f = fans::Finder::default();
+            assert_eq!(f.dir_at(at(0), |k| look(k, if how == 3 { vec![exe(&v1)] } else { vec![] })), Some(v1.as_path()), "{how}");
+            let first = asked.get();
+            for s in (5..600).step_by(5) {
+                let dir = f.dir_at(at(s), |k| look(k, vec![exe(&v2)])).map(Path::to_path_buf);
+                assert_eq!(dir.as_ref(), Some(if s < 30 { &v1 } else { &v2 }), "{how}: {s} s");
+            }
+            // both run, in any order
+            for s in (600..900).step_by(5) {
+                let l = if s / 30 % 2 == 0 { vec![exe(&v1), exe(&v2)] } else { vec![exe(&v2), exe(&v1).to_uppercase()] };
+                assert_eq!(f.dir_at(at(s), |k| look(k, l)), Some(v2.as_path()), "{how}: {s} s");
+            }
+            // none runs: its files are the newest ones, and nobody is asked again
+            assert_eq!(f.dir_at(at(1000), |k| look(k, vec![])), Some(v2.as_path()), "{how}");
+            assert_eq!(asked.get(), first, "{how}: reg.exe is not started again");
+            assert_eq!(f.dir_at(at(1100), |k| look(k, vec![exe(&v1)])), Some(v1.as_path()), "{how}: back to the first");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    /// The plugin and the window look each for itself, and begin at their own time: of two copies that run both take the same
+    /// one, at any start time, whatever either had before.
+    #[test]
+    fn two_that_run_are_one_answer_for_everyone() {
+        let d = std::env::temp_dir().join(format!("paceline-fans-both-{}", std::process::id()));
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        // (by name the first one is once the older copy, once the newer)
+        for (i, [n1, n2]) in [["z", "a"], ["a", "z"]].into_iter().enumerate() {
+            let (one, two) = (d.join(i.to_string()).join(n1), d.join(i.to_string()).join(n2));
+            for v in [&one, &two] {
+                std::fs::create_dir_all(v.join("rust")).unwrap();
+                std::fs::write(v.join("fan-curve.json"), "{}").unwrap();
+            }
+            let wrote = |v: &Path, n: &str, secs: u64| {
+                let f = std::fs::File::create(v.join(n)).unwrap();
+                f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs)).unwrap();
+            };
+            let exe = |v: &Path, n: &str| v.join("rust").join(n).display().to_string();
+            // the first copy is started at 0 s, the second at 100 s; the first one's window is opened again at 500 s
+            let runs = |s: u64| {
+                let mut l = vec![(exe(&one, "fan-curve.exe"), 10)];
+                if s >= 100 {
+                    l.push((exe(&two, "fan-curve.exe"), 20));
+                }
+                if s >= 500 {
+                    l.push((exe(&one, "FanCurveApp.exe"), 30));
+                }
+                if s / 5 % 2 == 0 {
+                    l.reverse();
+                }
+                l
+            };
+            // everyone who asks: from before the second copy, and from after it
+            let mut all: Vec<(u64, fans::Finder)> = [0, 45, 110, 300, 520, 700].map(|s| (s, Default::default())).into();
+            for s in (0..1300).step_by(5) {
+                let want = match s {
+                    0..130 => None,
+                    // none writes, then both do by turns, then only the first one does
+                    130..1000 => Some(&two),
+                    1030.. => Some(&one),
+                    _ => None,
+                };
+                if (400..1000).contains(&s) {
+                    wrote(&one, "fan-status.json", s % 20);
+                    wrote(&two, "thermal-log.csv", 20 - s % 20);
+                } else if s >= 1000 {
+                    wrote(&one, "fan-status.json", 5);
+                    wrote(&two, "thermal-log.csv", 300);
+                }
+                for (from, f) in all.iter_mut().filter(|x| x.0 <= s) {
+                    let got = f.dir_at(at(s), |k| fans::find_in(k, || runs(s), || None, || None, Vec::new)).map(Path::to_path_buf);
+                    assert!(want.is_none_or(|w| got.as_ref() == Some(w)), "{i}: asked from {from} s on, at {s} s: {got:?}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    /// The real list of processes: a program that runs is found by its name, with its folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_program_gives_its_path() {
+        let d = std::env::temp_dir().join(format!("paceline-fans-live-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let name = format!("fan-probe-{}.exe", std::process::id());
+        let exe = d.join(&name);
+        std::fs::copy(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe"), &exe).unwrap();
+        let mut c = crate::util::hidden(&exe.display().to_string()).args(["-n", "20", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let v = fans::running(&[name.to_uppercase().as_str()]);
+        let _ = (c.kill(), c.wait());
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(v.len() == 1 && v[0].0.to_lowercase().ends_with(&name) && v[0].1 > 0, "{v:?}");
     }
     #[test]
     fn fans_dir_comes_from_the_fan_apps_run_value() {

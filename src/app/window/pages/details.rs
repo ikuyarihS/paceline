@@ -56,7 +56,10 @@ pub fn page(a: &App) -> Node {
 
 fn lead(a: &App, st: &Value, none: Option<&str>) -> Node {
     if none.is_some() {
-        let (t, b) = if !a.d.on {
+        let left = overview::left(a).filter(|_| !a.d.on && !a.d.up).map(|l| format!("Nothing on your PC is watched. {l}{}", if a.d.ov.unread { "" } else { " Paceline undoes that the next time it runs." }));
+        let (t, b) = if let Some(l) = &left {
+            ("Paceline is off", l.as_str())
+        } else if !a.d.on {
             ("Paceline is off", "Nothing on your PC is watched or changed. Every change Paceline made was undone when it was turned off.")
         } else if a.d.up {
             ("Paceline is starting", "The first sample arrives within a few seconds.")
@@ -214,8 +217,9 @@ fn decisions(a: &App, rows: &[&Value], none: Option<&str>) -> Vec<Node> {
         primary("felt", "Felt worse: undo the last change", felt_worse).off(!runs_now(a) || a.busy("felt")),
     ];
     if rows.is_empty() {
-        let m = none.unwrap_or("No decisions yet.");
-        let mut d = vec![text(none.unwrap_or("No decisions yet. Each time Paceline would change an app, or does, it is counted here."), SM, C::T2).m(0.0, -SP2, 0.0, SP3)];
+        // (the engine's list begins with the engine)
+        let m = none.unwrap_or("No decisions since Paceline started.");
+        let mut d = vec![text(none.unwrap_or("No decisions since Paceline started. Each time Paceline would change an app, or does, it is counted here."), SM, C::T2).m(0.0, -SP2, 0.0, SP3)];
         d.extend(felt);
         let one = |t: &str, m: &str| card(t, vec![text(m, SM, C::T2)]);
         return vec![two(0.5, card("What Paceline decided", d), one("Decisions over time", none.unwrap_or("Fills in as Paceline makes decisions."))), two(0.5, one("Decisions by part", m), one("Apps Paceline acted on most", m))];

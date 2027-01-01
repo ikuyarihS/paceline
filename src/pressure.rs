@@ -215,6 +215,20 @@ impl Track {
     }
 }
 
+/// From this on, by the number as it is shown, a PC or a core counts as maxed out: the time and the cores that are counted.
+pub const MAXED: f64 = 85.0;
+pub fn maxed(cpu: f64) -> bool {
+    cpu.round_ties_even() >= MAXED
+}
+/// Words of a record ("the CPU is full (100%)") as what was: they have the most that was read, not what is now.
+pub fn past(words: &str) -> String {
+    words.replace(" is full", " was full").replace(" is stuck", " was stuck")
+}
+/// This record's programs only waited for a CPU that was not full by its number, and nothing else filled the PC.
+pub fn only_waited(kinds: &[String], words: &str) -> bool {
+    matches!(kinds, [k] if k == "cpu") && words.starts_with("programs waited")
+}
+
 /// Which of the three is choking the PC, from readings about a second apart (uneven steps are fine).
 #[derive(Clone, Debug, Default)]
 pub struct Detector {
@@ -228,6 +242,8 @@ pub struct Detector {
     full_ms: Option<u64>,
     /// this look: waits on a CPU that is not full; and a CPU still about as busy as when it choked
     part_now: bool,
+    /// this look: programs wait for it, full or not by its own number, and not only as an echo of a full one
+    waits_now: bool,
     cpu_busy: bool,
     /// CPU of all background apps now, and the most of it while programs waited; something is slowed
     back: f64,
@@ -257,6 +273,7 @@ impl Detector {
         // right after a full CPU the last late turns are still those of the full one
         let echo = !full && self.looks.0 >= 2 && self.full_ms.is_some_and(|t| ms.saturating_sub(t) <= ECHO_MS);
         self.part_now = waits && !full && !echo;
+        self.waits_now = waits && !echo;
         if self.part_now {
             self.looks.1 += 1;
             self.part_full = Some(self.part_full.map_or(r.cpu, |c| c.max(r.cpu)));
@@ -291,6 +308,13 @@ impl Detector {
     pub fn active(&self) -> Vec<Kind> {
         KINDS.iter().copied().filter(|k| self.t[*k as usize].since.is_some()).collect()
     }
+    /// What presses at the last look itself. An overload is over only after it was quiet for a while, so `active` still names
+    /// what was full a moment ago, and `words` the most that was read since it began. "waits": programs wait for the CPU;
+    /// whether the CPU is full is told by the number that is shown, not here.
+    pub fn pressing(&self) -> Vec<&'static str> {
+        let now = |k: Kind| self.is(k) && self.t[k as usize].fine_since.is_none();
+        [("waits", self.is(Kind::Cpu) && self.waits_now), ("disk", now(Kind::Disk)), ("memory", now(Kind::Memory))].into_iter().filter(|x| x.1).map(|x| x.0).collect()
+    }
     /// What the background apps use together at this look, and whether any of them is slowed.
     fn background(&mut self, cpu: f64, queued: u32, slowed: bool) {
         (self.back, self.masked) = (cpu, slowed);
@@ -323,7 +347,8 @@ impl Detector {
     pub fn disk_slow(&self, cfg: &PressureCfg) -> bool {
         self.is(Kind::Disk) || self.last.disk.as_ref().is_some_and(|d| d.queue >= cfg.disk_queue && d.wait_ms() >= cfg.disk_wait_ms / 2.0)
     }
-    /// "the disk is stuck (109 requests waiting)", in the owner's words.
+    /// "the disk is stuck (109 requests waiting)", in the owner's words: for the record of it, with the worst since it began.
+    /// Never for what is full now (`pressing`).
     pub fn words(&self) -> String {
         let r = &self.last;
         let v: Vec<String> = self
@@ -2215,6 +2240,28 @@ mod tests {
         pc.games.clear();
         pc.run(30, &calm_reading(40.0), &evening(30.0, false));
         assert!(pc.c.game_now().is_none() && pc.c.ended.len() == 1 && pc.c.ended[0].game());
+    }
+
+    /// The record of an overload goes on for a while with the worst of it; what presses now is of the last look alone.
+    #[test]
+    fn what_presses_now_is_of_the_last_look() {
+        let (cfg, mut d, mut ms) = (PressureCfg::default(), Detector::default(), 1_000_000);
+        let mut look = |r: &Reading, n: u64| {
+            for _ in 0..n {
+                ms += 1_000;
+                d.note(&cfg, 85.0, r, ms);
+            }
+            (d.active(), d.pressing(), d.words())
+        };
+        let waits = Reading { late_ms: Some(500.0), late_now: Some(500.0), ..calm_reading(43.0) };
+        look(&calm_reading(100.0), 6);
+        assert_eq!(look(&calm_reading(26.0), 1), (vec![Kind::Cpu], vec![], "the CPU is full (100%)".into()), "on record still, and nothing presses");
+        look(&calm_reading(100.0), 1);
+        assert_eq!(look(&waits, 1).1, Vec::<&str>::new(), "the late turns are still those of the full CPU");
+        assert_eq!(look(&waits, 5).1, ["waits"]);
+        assert_eq!(look(&stuck(), 4).1, ["disk", "memory"], "a stuck disk, and pages read back");
+        let (on, now, _) = look(&calm_reading(20.0), 1);
+        assert_eq!((on, now), (KINDS.to_vec(), vec![]), "all quiet, all on record");
     }
 
     /// 0.3.0's own rule on the same evening: one process at 10% or more. (src/governor.rs Restrainer, unchanged.)

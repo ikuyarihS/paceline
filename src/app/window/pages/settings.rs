@@ -61,7 +61,7 @@ fn ring_card(a: &App) -> Node {
     ])
 }
 
-/// Where a number changes its colour: two limits each for load, temperatures and memory. A press acts and is saved at once.
+/// Where a number changes its colour: one limit each for load and memory (temperatures go by the fan app's). A press acts and is saved at once.
 fn limits_card() -> Node {
     use charts::{Band, LOAD, RAM};
     fn put(a: &mut App, b: &'static Band, v: (u32, u32)) {

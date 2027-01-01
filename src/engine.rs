@@ -965,7 +965,7 @@ mod win {
         }
     }
 
-    /// The samples of 20 s put together: [start, average, low, high, RAM %, GPU %, samples, samples over 85%, and
+    /// The samples of 20 s put together: [start, average, low, high, RAM %, GPU %, samples, samples at 85% or more, and
     /// with two graphics cards the GPU % of each].
     struct Step20 {
         k: u64,
@@ -986,7 +986,7 @@ mod win {
             let Some(s) = v.back_mut() else { return };
             s.cpu = (s.cpu.0 + cpu, s.cpu.1.min(cpu), s.cpu.2.max(cpu));
             s.ram = (s.ram.0 + ram.unwrap_or(0.0), s.ram.1 + ram.is_some() as u32);
-            (s.gpu, s.n, s.full) = (s.gpu + gpu, s.n + 1, s.full + (cpu > 85.0) as u32);
+            (s.gpu, s.n, s.full) = (s.gpu + gpu, s.n + 1, s.full + pressure::maxed(cpu) as u32);
             if let Some(c) = cards {
                 s.cards = ([s.cards.0[0] + c[0], s.cards.0[1] + c[1]], s.cards.1 + 1);
             }
@@ -1051,7 +1051,9 @@ mod win {
         let all = pressure::whole(past, c.now_ep.iter().chain(c.game_now()));
         let l = &c.det.last;
         let runs = c.now_ep.as_ref().map(|e| e.key());
-        json!({"on": cfg.pressure.enabled && cfg.restraint.enabled, "active": c.det.active(), "now": c.now_ep, "for_game": c.for_game,
+        // "active" and "now": the overload on record, until it was quiet for a while. "pressing": what presses at this very
+        // look; the CPU is full when the number shown is at least "full_at"
+        json!({"on": cfg.pressure.enabled && cfg.restraint.enabled, "active": c.det.active(), "pressing": c.det.pressing(), "full_at": cfg.restraint.total_cpu_pct, "now": c.now_ep, "for_game": c.for_game,
             // programs that run slowed now, of how many apps
             "held": c.held.0, "held_apps": c.held.1, "cpu": l.cpu.round(),
             "today": pressure::today(&all, &crate::util::local_day_string(now)), "past": all.iter().rev().filter(|e| !e.game() && Some(e.key()) != runs).take(8).collect::<Vec<_>>(),

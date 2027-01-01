@@ -159,7 +159,10 @@ pub struct Watch {
 }
 impl Watch {
     pub fn look(&mut self) {
-        let dir = self.finder.dir(fans::find_dir).map(Path::to_path_buf);
+        self.look_at(Instant::now(), fans::find_dir);
+    }
+    fn look_at(&mut self, now: Instant, find: impl FnOnce(Option<&Path>) -> Option<PathBuf>) {
+        let dir = self.finder.dir_at(now, find).map(Path::to_path_buf);
         self.take(dir);
     }
     fn take(&mut self, dir: Option<PathBuf>) {
@@ -242,6 +245,36 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         w.take(Some(d.clone()));
         assert_eq!(now(), Limits::STANDARD, "gone");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    /// Another copy of the fan app is started: the colours go by its limits, not by those of the copy that only lies there.
+    #[test]
+    fn the_limits_are_of_the_copy_that_runs() {
+        let d = std::env::temp_dir().join(format!("paceline-heat-two-{}", std::process::id()));
+        let of = |n: &str, l: u32| {
+            let v = d.join(n);
+            std::fs::create_dir_all(&v).unwrap();
+            std::fs::write(v.join("fan-curve.json"), format!("{{\"profiles\":{{\"Balanced\":{{\"cpuTargetC\":{l},\"gpuTargetC\":{l}}}}}}}")).unwrap();
+            v
+        };
+        let (old, new) = (of("old", 90), of("new", 70));
+        let (t, mut w) = (Instant::now(), Watch::default());
+        let at = |s: u64| t + std::time::Duration::from_secs(s);
+        let exe = (new.join("FanCurveApp.exe").display().to_string(), 1);
+        w.look_at(at(0), |k| fans::find_in(k, Vec::new, || None, || None, || vec![old.clone()]));
+        assert_eq!(now().cpu.orange, 85.0);
+        for s in (2..120).step_by(2) {
+            w.look_at(at(s), |k| fans::find_in(k, || vec![exe.clone()], || None, || None, || vec![old.clone()]));
+            assert_eq!(now().cpu.orange, if s < 30 { 85.0 } else { 65.0 }, "{s} s");
+        }
+        // the first one is started too, last: a window that was open and one that opens now go by its limits, as the plugin does
+        let both = || vec![exe.clone(), (old.join("FanCurveApp.exe").display().to_string(), 2)];
+        for mut w in [w, Watch::default()] {
+            put(Limits::STANDARD);
+            w.look_at(at(200), |k| fans::find_in(k, both, || None, || None, Vec::new));
+            assert_eq!(now().cpu.orange, 85.0);
+        }
+        put(Limits::STANDARD);
         std::fs::remove_dir_all(&d).unwrap();
     }
     fn limit_both(l: f64) -> Limits {

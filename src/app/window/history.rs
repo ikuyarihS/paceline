@@ -257,9 +257,8 @@ struct Agg {
 }
 const NONE: Agg = Agg { sum: 0.0, min: f64::MAX, max: f64::MIN, ram: 0.0, gpu: 0.0, cards: [(0.0, 0); 2], n: 0, sat: 0, ram_n: 0, gpu_n: 0, games: 0 };
 pub const STEP: i64 = 20;
-pub const SATURATED: f64 = 85.0;
 
-/// A step of a chart: the average, the lowest and highest sample, the share of samples over 85%.
+/// A step of a chart: the average, the lowest and highest sample, the share of samples at 85% or more.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Step {
     pub t0: f64,
@@ -277,7 +276,7 @@ pub struct Step {
     /// how many samples it holds
     pub n: u32,
 }
-/// One local day: its average, busiest hour and minutes over 85%.
+/// One local day: its average, busiest hour and minutes at 85% or more.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Day {
     pub day: i64,
@@ -519,9 +518,10 @@ impl Store {
         for (k, _) in self.steps(data, from, now) {
             v[super::fmt::local((k * STEP) as f64).h as usize % 24].seen = true;
         }
-        for e in self.episodes(data, now).iter().filter(|e| e.ts as f64 >= from) {
-            let h = &mut v[super::fmt::local(e.ts as f64).h as usize % 24];
-            (h.seen, h.full, h.helped) = (true, h.full + 1, h.helped + helps(e) as u32);
+        for e in self.episodes(data, now).iter().filter(|e| lasts(e, from)) {
+            let h = &mut v[hour_at(e, from)];
+            let waited = paceline::pressure::only_waited(&e.kinds, &e.words) as u32;
+            (h.seen, h.full, h.waited, h.helped) = (true, h.full + 1 - waited, h.waited + waited, h.helped + helps(e) as u32);
         }
         v
     }
@@ -532,15 +532,23 @@ impl Store {
     }
 }
 
-/// A change in place as a picture's fixture writes it: {exe, pid, n, ts, feature, action}.
+/// A change in place as a picture's fixture writes it: {exe, pid, n, ts, feature, action}, or another row with its "kind".
 pub fn open_row(o: &Value) -> Arc<JRow> {
-    let what = Texts::default().what("live", s(&o["feature"]), s(&o["exe"]), s(&o["reason"]), Arc::new(o["action"].clone()), false);
+    let what = Texts::default().what(o["kind"].as_str().unwrap_or("live"), s(&o["feature"]), s(&o["exe"]), s(&o["reason"]), Arc::new(o["action"].clone()), false);
     Arc::new(JRow { id: f(&o["ts"]) as i64, ts: f(&o["ts"]), pid: f(&o["pid"]) as u32, n: (f(&o["n"]) as u32).max(1), what })
 }
 /// The first moment of the 24 hours that end with this one.
-fn hours_from(now: f64) -> f64 {
+pub fn hours_from(now: f64) -> f64 {
     let l = super::fmt::local(now);
     now.floor() - (l.mi * 60 + l.s) as f64 - 23.0 * 3600.0
+}
+/// It was not over at `from`.
+pub fn lasts(e: &Episode, from: f64) -> bool {
+    e.end.max(e.ts) as f64 >= from
+}
+/// The hour of the day it is counted in: when it began, or the first one of these 24 when it began before them.
+pub fn hour_at(e: &Episode, from: f64) -> usize {
+    super::fmt::local((e.ts as f64).max(from)).h as usize % 24
 }
 /// Paceline did something about it.
 pub fn helps(e: &Episode) -> bool {
@@ -553,7 +561,7 @@ fn sample(b: &[u8], to: &mut BTreeMap<i64, Agg>) {
     a.sum += tot;
     a.n += 1;
     (a.min, a.max) = (a.min.min(tot), a.max.max(tot));
-    a.sat += (tot > SATURATED) as u32;
+    a.sat += paceline::pressure::maxed(tot) as u32;
     if let Some(r) = value(b, b"\"ram\":") {
         (a.ram, a.ram_n) = (a.ram + r, a.ram_n + 1);
     }
@@ -611,7 +619,7 @@ mod tests {
         let e = |ts: u64, end: u64, calmed: &str, more: &str| format!("{{\"ts\":{ts},\"end\":{end},\"kinds\":[\"cpu\"],\"words\":\"w{ts}\",\"calmed\":{calmed},\"paused\":2,\"slowed\":7{more}}}\n");
         std::fs::write(store.join(format!("chokes-{day}.jsonl")), e(t0 + 100, t0 + 160, "[\"B.exe (3 processes): 9% CPU\",\"My Tool (x86) 2.1.exe (2 processes): 5% CPU\"]", ",\"late_before\":14.0,\"late_after\":1.0") + &e(t0 + 300, t0 + 310, "[]", "") + &e(t0 + 3700, t0 + 3710, "[\"c.exe: 1% CPU\"]", "")).unwrap();
         let h = Store::default().hours(&d, now);
-        assert_eq!(h[14], Hour { seen: true, full: 2, helped: 2 });
+        assert_eq!(h[14], Hour { seen: true, full: 2, waited: 0, helped: 2 });
         assert!(h[15].seen && h[13].seen && !h[20].seen && h[20].full == 0);
     }
     #[test]
